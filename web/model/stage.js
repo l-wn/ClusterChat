@@ -18,7 +18,7 @@ import { F32, makeStorage, makeReadback, readF32, gatherEmbedNoPos, rmsnorm, mat
          withPass, counters, copyF32, topkRows, topkPairs, roundF16, GEMV_ROWS_MAX } from './kernels.js';
 import { blockSegs, blockAttnSegs, blockRound, moeFfnRoute, moeFfnExperts,
          makeSegScratch, makeCache, makeScratch, makeRecurrentState, recurrentStateBytes,
-         makeQsaState, qsaStateBytes,
+         makeQsaState, qsaStateBytes, embedExpand, endNorm,
          makePagePool, makeSessionFrame, ensurePages, freePages, pageAt,
          dropIndex, putIndex, adoptPages, refPages, unrefPages, takePage, makeReplayLayer,
          replayLayerBytes, mtpBlock, mtpChain, makeMtpScratch } from './model.js';
@@ -27,8 +27,8 @@ import { mapRead, KICK_DEFAULT } from './mapkick.js';
 import { sampleFromLogitsRow } from './generate.js';
 import { sampleFromCandidates, candidatesFor, TOPK_MAX } from './sampling.js';
 import { toF16, fromF16 } from '../f16.js';
-import { positions, blockRange, kvRowBytes, PAGE_TOKENS, IDLE_MS, WAIT_MS, LEASE_MS,
-         SNAP_SLOTS, SNAP_EVERY, SPEC_COLS } from '../split.js';
+import { positions, blockRange, kvRowBytes, rowWidth, PAGE_TOKENS, IDLE_MS, WAIT_MS,
+         LEASE_MS, SNAP_SLOTS, SNAP_EVERY, SPEC_COLS } from '../split.js';
 
 // The session id a warm-up pass runs under. Peer-minted ids are
 // `${peerId}-${base36}`, so it cannot collide with a chat.
@@ -550,14 +550,18 @@ export class Runner {
     append(weights) {
         const p = this.have;
         if (p >= this.hi) throw new Error(`nothing left to append: ${this.lo}–${this.hi - 1} is full`);
+        // The pre-head collapse: `norm`, or an hc checkpoint's mixer trio.
+        const endNames = this.d.hc ? ['mixer_norm', 'mixer_down', 'mixer_up'] : ['norm'];
         if (p === 0) {
             if (!weights?.wte) throw new Error('position 0 is the embedding and needs wte');
             this.w.wte = weights.wte;
-            // client.bin also has norm. Keep it so the head need not fetch it.
-            this.w.norm ??= weights.norm;
+            // client.bin also has the final norm. Keep it so the head need
+            // not fetch it.
+            for (const n of endNames) this.w[n] ??= weights[n];
         } else if (p === positions(this.d.n_layer) - 1) {
-            if (!weights?.norm) throw new Error('the last position is the head and needs norm');
-            this.w.norm = weights.norm;
+            if (endNames.some((n) => !weights?.[n]))
+                throw new Error('the last position is the head and needs the final norm');
+            for (const n of endNames) this.w[n] = weights[n];
             this.w.lm_head = weights.lm_head ?? weights.wte ?? this.w.wte;
         } else {
             // A full_attention block has q_proj, a linear_attention block has
@@ -586,7 +590,8 @@ export class Runner {
         if (p === 0) {
             if (!weights?.wte) throw new Error('position 0 is the embedding and needs wte');
             this.w.wte = weights.wte;
-            this.w.norm ??= weights.norm;
+            const endNames = this.d.hc ? ['mixer_norm', 'mixer_down', 'mixer_up'] : ['norm'];
+            for (const n of endNames) this.w[n] ??= weights[n];
         } else {
             if (!weights?.q_proj && !weights?.in_proj_q)
                 throw new Error(`position ${p} is a block and needs its tensors`);
@@ -933,7 +938,7 @@ export class Runner {
     // it twice for a steady-state figure.
     async warmup(from = this.lo, want = this.have) {
         const s = WARMUP;
-        const hidden = from === 0 ? null : new Float32Array(this.d.hidden);
+        const hidden = from === 0 ? null : new Float32Array(rowWidth(this.d));
         const t0 = performance.now();
         try {
             const r = await this.run(
@@ -1786,7 +1791,7 @@ export class Runner {
     // short chat uses little host RAM. Rows are half bits, as sent.
     #log(s, at, past, rows) {
         if (s === WARMUP) return;              // a warm-up hands its rows to nobody
-        const H = this.d.hidden;
+        const H = rowWidth(this.d);            // the boundary row: every hc stream
         let boundaries = this.logs.get(s);
         if (!boundaries) this.logs.set(s, boundaries = new Map());
         let log = boundaries.get(at);
@@ -1885,7 +1890,7 @@ export class Runner {
     // anything changes if the job cannot run. Returns what #pass needs.
     async #prepare(h, hidden, want, chainFrom = null) {
         const { d } = this;
-        const T = h.n, H = d.hidden;
+        const T = h.n, H = rowWidth(d);
 
         // When this peer last ran a non-warm-up job. engine.js's #growClaim()
         // backs off while jobs are arriving.
@@ -2063,7 +2068,7 @@ export class Runner {
     // { err } per job.
     async #pass(plans, queued, t0, c0) {
         const { device, d, scratch: s } = this;
-        const H = d.hidden;
+        const H = d.hidden, RW = rowWidth(d);
         const one = plans.length === 1;
         const { h: h0, at, to, first, last, head, filling, spent, gather } = plans[0];
         let T = 0, sampled = 0;
@@ -2093,7 +2098,7 @@ export class Runner {
         // writeBuffer is ordered on the queue, so these are applied before the
         // command buffer below runs.
         if (gather) device.queue.writeBuffer(this.ids, 0, Float32Array.from(plans.flatMap((p) => p.h.ids)));
-        else for (const p of plans) device.queue.writeBuffer(s.x, p.rowOff * H * F32, p.hidden);
+        else for (const p of plans) device.queue.writeBuffer(s.x, p.rowOff * RW * F32, p.hidden);
 
         // GPU timing requested by the enqueuer (gpuprof.js). Not for a replay
         // or a warm-up: neither produces a token. A job asking for it runs
@@ -2122,10 +2127,10 @@ export class Runner {
         try {
             prof?.at('embed');
             if (gather) {
-                gatherEmbedNoPos(device, pass, this.ids, this.w.wte, s.x, T, H);
-                // Rounded as block() rounds its output, so the embedding's
+                // Gathered, hc-expanded when the checkpoint has streams, and
+                // rounded as block() rounds its output, so the embedding's
                 // rows are the same f16 values whoever holds the next block.
-                roundF16(device, pass, s.x, T * H);
+                embedExpand(device, pass, d, this.w, s, this.ids, T);
             }
 
             // `w.layers` and the cache are both indexed from `blockLo`:
@@ -2159,20 +2164,24 @@ export class Runner {
             // blocks have run. A batch gathers every job's sampled rows there.
             if (head) {
                 prof?.at('head');
+                // The sampled rows are gathered at full boundary width;
+                // under hc they land in the staging buffer the collapse
+                // reads (s.down is single-stream).
+                const stagebuf = d.hc ? s.hcHead : s.down;
                 let src = s.x;
                 if (one) {
                     if (!plans[0].verify && T > 1) {
-                        copyF32(device, pass, s.x, s.down, H, (T - 1) * H, 0);
-                        src = s.down;
+                        copyF32(device, pass, s.x, stagebuf, RW, (T - 1) * RW, 0);
+                        src = stagebuf;
                     }
                 } else {
                     for (const p of plans) {
-                        copyF32(device, pass, s.x, s.down, p.sampled * H,
-                                (p.rowOff + p.T - p.sampled) * H, p.sampledOff * H);
+                        copyF32(device, pass, s.x, stagebuf, p.sampled * RW,
+                                (p.rowOff + p.T - p.sampled) * RW, p.sampledOff * RW);
                     }
-                    src = s.down;
+                    src = stagebuf;
                 }
-                rmsnorm(device, pass, src, this.w.norm, s.h, sampled, H, d.rms_eps);
+                endNorm(device, pass, d, this.w, s, src, sampled);
                 matmulNobias(device, pass, s.h, this.w.lm_head ?? this.w.wte,
                              s.logits, sampled, H, d.vocab);
                 if (topk) picked = topkRows(device, pass, s.logits, sampled, d.vocab, M,
@@ -2202,7 +2211,7 @@ export class Runner {
         // it sampled (or their top M). A prefill chunk at the end reads back
         // nothing. Any other job reads back the hidden state.
         const rowBytes = d.vocab * F32;
-        const bytes = topk ? sampled * M * 8 : head ? sampled * rowBytes : T * H * F32;
+        const bytes = topk ? sampled * M * 8 : head ? sampled * rowBytes : T * RW * F32;
         const readback = topk ? topk.readback : head && sampled > 1 ? this.#verifyReadback() : s.readback;
         if (topk) {
             enc.copyBufferToBuffer(picked, 0, readback, 0, bytes);
@@ -2326,7 +2335,7 @@ export class Runner {
     // log and hand on the rows it leaves with.
     async #finish(p, queuedAt, { out, M, topk, t0, t1, t2, t3, t4, c0, c1, gpu, batch }) {
         const { d } = this;
-        const H = d.hidden;
+        const H = rowWidth(d);                 // the boundary row's width
         const { h, T, at, to, head, filling, verify, drafts, cache, mtp, optsOf } = p;
         const tf = performance.now();
 

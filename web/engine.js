@@ -580,7 +580,11 @@ export class Engine {
                 return;
             }
             // A head holder takes the MTP draft head before widening.
-            if (this.#mtpWanted && r.head && r.have === r.hi && d.mtp && !r.mtp && this.#mtpTried !== r) {
+            // No MTP under hyper-connections: the draft head predates the
+            // stream format (its chain runs single-stream, and a qwen4 draft
+            // chain could not get PLE rows either) — converted but not loaded.
+            if (this.#mtpWanted && r.head && r.have === r.hi && d.mtp && !d.hc
+                && !r.mtp && this.#mtpTried !== r) {
                 this.#mtpTried = r;
                 await this.#loadMtp(device, d, r);
                 continue;

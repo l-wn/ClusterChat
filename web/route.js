@@ -13,7 +13,7 @@
 
 import { penaltyState } from './model/sampling.js';
 import { lookup, makeDepth, pickDepth, noteDepth, MIN_DRAFTS } from './draft.js';
-import { SPEC_COLS, DEFAULT_CTX } from './split.js';
+import { SPEC_COLS, DEFAULT_CTX, rowWidth } from './split.js';
 
 // Longest run of tokens in one job. Chosen for latency: net.js fragments a
 // message too big for one datachannel send.
@@ -715,7 +715,7 @@ export function makeRouter({
     function replay(s, key, at, upto, to) {
         const log = runner()?.logs.get(s)?.get(at);
         if (!log || log.len < upto) return false;
-        const H = runner().d.hidden;
+        const H = rowWidth(runner().d);   // the boundary row: every hc stream
         for (let i = 0; i < upto; i += T_MAX) {
             const n = Math.min(T_MAX, upto - i);
             const h = { k: 'job', s, key, from: net.id, pos: at, past: i, n, replay: true };
@@ -972,7 +972,7 @@ export function makeRouter({
         const log = sent && runner()?.logs.get(h.s)?.get(sent.pos);
         // The log must hold the job's own rows too (see replay()).
         if (log && log.len >= sent.past + sent.n) {
-            const H = runner().d.hidden;
+            const H = rowWidth(runner().d);   // the boundary row: every hc stream
             const rows = log.rows.subarray(sent.past * H, (sent.past + sent.n) * H);
             if (repair(sent, rows, null, null)) return;
         }

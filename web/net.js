@@ -84,7 +84,9 @@ export const REFUSED = { 4001: 'the signaling server did not accept this page. R
 //   [..]              f16 payload
 //
 // The header is JSON so fields can be added. It is about 200 bytes next to a
-// 10 KB payload (one Qwen3.8-27B row). The payload is half bits (f16.js): a
+// 10 KB payload (one Qwen3.8-27B row; an hc checkpoint's rows are rowWidth()
+// wide — hidden times the stream count — which only means more fragments
+// below, never another format). The payload is half bits (f16.js): a
 // Runner rounds its rows once as they leave it, so they arrive as a
 // Uint16Array and pass through unchanged. A Float32Array is rounded here.
 export function pack(header, payload = null) {
@@ -165,9 +167,10 @@ export function fragment(buf, limit = WIRE_DEFAULT, id = 0) {
 }
 
 // The largest message reassemble() will build. The largest valid one is a
-// T_MAX prefill chunk of T_MAX * hidden * 4 bytes, about 1.3 MB on the 27B
-// model. The limit stops a peer claiming a huge fragment count to make this
-// tab buffer everything that follows.
+// T_MAX prefill chunk of T_MAX * rowWidth * 2 bytes (plus a PLE row section
+// on a qwen4 checkpoint): about 1.3 MB on the 27B model, ~5.5 MB on
+// Flash-Next's four streams. The limit stops a peer claiming a huge fragment
+// count to make this tab buffer everything that follows.
 export const MAX_MESSAGE = 32 * 1024 * 1024;
 
 // The receiving half. `state` is one plain object per link, owned by #attach.

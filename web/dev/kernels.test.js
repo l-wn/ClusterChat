@@ -21,6 +21,7 @@ import {
     sigmoidMul, roundF16, causalConv1d, l2NormalizeHeads, gatedDeltaNetStep, updateConvHistory,
     moeRoute, moeGus, moeDnc, sigmoidScaleAdd,
     qsaPrep, qsaPool, qsaScore, qsaSelect,
+    hcNorm, siluScale, hcMix, hcWrite, hcExpand, zeroF32,
 } from '../model/kernels.js';
 import { sampleFromLogitsRow, sampleFromCandidates, candidatesFor } from '../model/sampling.js';
 import { toF16, fromF16 } from '../f16.js';
@@ -2062,6 +2063,132 @@ async function testQsaRowsBitwise(device, r) {
     cmp('qsa select: ragged chunks == batch', whole.sel, ragged.sel, T, stride);
 }
 
+// --- Hyper-connections ---
+// CPU references for the hc site chain (docs/model.md): grouped norm, the
+// lowrank gate sandwich, the gated mean mix, and the gated stream write.
+
+function hcNormCPU(x, weight, T, H, C, eps = 1e-6) {
+    const y = new Float32Array(T * C * H);
+    for (let t = 0; t < T; t++)
+        for (let c = 0; c < C; c++) {
+            let ms = 0;
+            for (let h = 0; h < H; h++) { const v = x[(t * C + c) * H + h]; ms += v * v; }
+            const scale = 1 / Math.sqrt(ms / H + eps);
+            for (let h = 0; h < H; h++)
+                y[(t * C + c) * H + h] = x[(t * C + c) * H + h] * scale * weight[c * H + h];
+        }
+    return y;
+}
+
+const siluScaleCPU = (a, scale) => a.map((v) => {
+    const z = v * scale;
+    return z / (1 + Math.exp(-z));
+});
+
+function hcMixCPU(gate, xn, T, H, C) {
+    const out = new Float32Array(T * H);
+    for (let t = 0; t < T; t++)
+        for (let i = 0; i < H; i++) {
+            let acc = 0;
+            for (let c = 0; c < C; c++) {
+                const g = gate[(t * C + c) * H + i];
+                acc += (1 / (1 + Math.exp(-g))) * xn[(t * C + c) * H + i];
+            }
+            out[t * H + i] = acc / C;
+        }
+    return out;
+}
+
+function hcWriteCPU(x, out, inj, T, H, C) {
+    const y = Float32Array.from(x);
+    for (let t = 0; t < T; t++)
+        for (let c = 0; c < C; c++) {
+            const g = 2 / (1 + Math.exp(-inj[t * C + c] / C));
+            for (let i = 0; i < H; i++) y[(t * C + c) * H + i] += out[t * H + i] * g;
+        }
+    return y;
+}
+
+async function testHc(device, r) {
+    const T = 5, H = 19, C = 3, W = H * C, R = 7, eps = 1e-6;
+    const rng = makeRng(53);
+    const x = randF32(T * W, rng), weight = randF32(W, rng);
+    const xb = uploadF32(device, x), wb = uploadF32(device, weight);
+    const yn = makeStorage(device, T * W * F32);
+    submit(device, 'hc_norm', (pass) => hcNorm(device, pass, xb, wb, yn, T, H, C, eps));
+    const gotN = await readF32(device, yn, T * W * F32);
+    r.close('hc_norm', gotN, hcNormCPU(x, weight, T, H, C, eps), 1e-5);
+
+    const low = randF32(T * R, rng);
+    const lb = uploadF32(device, low);
+    submit(device, 'silu_scale', (pass) => siluScale(device, pass, lb, T * R, 1 / C));
+    r.close('silu_scale', await readF32(device, lb, T * R * F32), siluScaleCPU(low, 1 / C), 1e-6);
+
+    const gate = randF32(T * W, rng);
+    const gb = uploadF32(device, gate);
+    const mixed = makeStorage(device, T * H * F32);
+    submit(device, 'hc_mix', (pass) => hcMix(device, pass, gb, yn, mixed, T, H, C));
+    r.close('hc_mix', await readF32(device, mixed, T * H * F32),
+        hcMixCPU(gate, gotN, T, H, C), 1e-6);
+
+    const out = randF32(T * H, rng), inj = randF32(T * C, rng);
+    const ob = uploadF32(device, out), ib = uploadF32(device, inj);
+    submit(device, 'hc_write', (pass) => hcWrite(device, pass, xb, ob, ib, T, H, C));
+    r.close('hc_write', await readF32(device, xb, T * W * F32),
+        hcWriteCPU(x, out, inj, T, H, C), 1e-6);
+
+    const src = randF32(T * H, rng);
+    const sb = uploadF32(device, src);
+    const ex = makeStorage(device, T * W * F32);
+    submit(device, 'hc_expand + zero_f32', (pass) => {
+        hcExpand(device, pass, sb, ex, T, H, C);
+        zeroF32(device, pass, sb, T * H);
+    });
+    const gotE = await readF32(device, ex, T * W * F32);
+    let expandBad = 0;
+    for (let t = 0; t < T; t++)
+        for (let c = 0; c < C; c++)
+            for (let i = 0; i < H; i++)
+                if (gotE[(t * C + c) * H + i] !== src[t * H + i]) expandBad++;
+    r.assert('hc_expand replicates every stream', expandBad === 0, `${expandBad} differ`);
+    const gotZ = await readF32(device, sb, T * H * F32);
+    r.assert('zero_f32', gotZ.every((v) => v === 0), '');
+
+    // The whole site chain is row-pure: one row's mixed input, inject logits
+    // and written streams are bitwise the row of a batch. (The matmuls in a
+    // real site have their own rows-bitwise guarantee; the chain here runs
+    // the hc kernels alone.)
+    {
+        const whole = { n: makeStorage(device, T * W * F32), m: makeStorage(device, T * H * F32) };
+        const one = { n: makeStorage(device, T * W * F32), m: makeStorage(device, T * H * F32) };
+        // A fresh upload: the hc_write check above mutated xb in place.
+        const xb2 = uploadF32(device, x);
+        submit(device, 'hc batch', (pass) => {
+            hcNorm(device, pass, xb2, wb, whole.n, T, H, C, eps);
+            hcMix(device, pass, gb, whole.n, whole.m, T, H, C);
+        });
+        for (let t = 0; t < T; t++) {
+            const xr = uploadF32(device, x.subarray(t * W, (t + 1) * W));
+            const gr = uploadF32(device, gate.subarray(t * W, (t + 1) * W));
+            const nr = makeStorage(device, W * F32), mr = makeStorage(device, H * F32);
+            submit(device, 'hc row', (pass) => {
+                hcNorm(device, pass, xr, wb, nr, 1, H, C, eps);
+                hcMix(device, pass, gr, nr, mr, 1, H, C);
+            });
+            const got = await readF32(device, mr, H * F32);
+            const dst = new Float32Array(got.length);
+            dst.set(got);
+            // collected row-by-row into `one.m` via CPU staging
+            device.queue.writeBuffer(one.m, t * H * F32, dst);
+        }
+        const a = new Uint32Array((await readF32(device, whole.m, T * H * F32)).buffer);
+        const b = new Uint32Array((await readF32(device, one.m, T * H * F32)).buffer);
+        let diff = 0;
+        for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) diff++;
+        r.assert('hc mix: 1-row == batch, bitwise', diff === 0, `${diff} words differ`);
+    }
+}
+
 export async function runAllTests(device) {
     const r = makeReporter();
 
@@ -2085,6 +2212,7 @@ export async function runAllTests(device) {
     await testAttentionRowsBitwise(device, r);
     await testQsa(device, r);
     await testQsaRowsBitwise(device, r);
+    await testHc(device, r);
     await testTopkRows(device, r);
     await testGpuSampling(device, r);
     await testSigmoidMul(device, r);

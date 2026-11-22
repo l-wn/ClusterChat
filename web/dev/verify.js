@@ -18,7 +18,8 @@
 
 import { F32, readF32, uploadF32, rmsnorm, matmulNobias, gatherEmbedNoPos, withPass, isQ8, q8Of,
          kvRowWords, dequantKV } from '../model/kernels.js';
-import { block, makeCache, makeScratch } from '../model/model.js';
+import { block, makeCache, makeScratch, embedExpand, endNorm } from '../model/model.js';
+import { rowWidth } from '../split.js';
 import { loadNpy } from './npy.js';
 import { generate } from '../model/generate.js';
 import { decode } from '../model/tokenizer.js';
@@ -151,7 +152,7 @@ export async function verifyAgainstOracle(device, d, w, oracle,
                                           { maxDecodeSteps = 20, dtype = 'f32' } = {}) {
     const r = makeReporter();
     const TOL = dtype === 'q8' ? TOL_Q8 : TOL_F32;
-    const H = d.hidden, D = d.head_dim;
+    const H = d.hidden, D = d.head_dim, RW = rowWidth(d);
 
     const ids = oracle.tokens.input_ids;
     const T = ids.length;
@@ -177,8 +178,12 @@ export async function verifyAgainstOracle(device, d, w, oracle,
     };
 
     // --- 1. embedding ---
-    run('embed', (pass) => gatherEmbedNoPos(device, pass, idsBuf, w.wte, s.x, T, H));
-    r.close('embeddings', await read(s.x, T * H), oracle.embeddings.data, TOL.embed);
+    // An hc checkpoint's oracle dumps the gathered rows before the stream
+    // replication, so the diff reads the single-stream gather; embedExpand
+    // then builds the real residual stream.
+    run('embed', (pass) => gatherEmbedNoPos(device, pass, idsBuf, w.wte, d.hc ? s.h : s.x, T, H));
+    r.close('embeddings', await read(d.hc ? s.h : s.x, T * H), oracle.embeddings.data, TOL.embed);
+    if (d.hc) run('expand', (pass) => embedExpand(device, pass, d, w, s, idsBuf, T));
 
     // --- 2. block 0 ---
     // A hybrid (Qwen-style) manifest skips the sub-stage diffs below, which
@@ -220,18 +225,18 @@ export async function verifyAgainstOracle(device, d, w, oracle,
             oracle.block00_after_attn_resid.data, TOL.block0);
         r.close('block_00 out', x0, oracle.block_00_out.data, TOL.block0);
     } else {
-        r.close('block_00 out', await read(s.x, T * H), oracle.block_00_out.data, TOL.block0);
+        r.close('block_00 out', await read(s.x, T * RW), oracle.block_00_out.data, TOL.block0);
     }
 
     // --- 3. the remaining blocks ---
     for (let i = 1; i < d.n_layer; i++) {
         run(`block${i}`, (pass) => block(device, pass, d, w, i, cache, s, T, 0));
         const name = `block_${String(i).padStart(2, '0')}`;
-        r.close(`${name} out`, await read(s.x, T * H), oracle[`${name}_out`].data, TOL.block);
+        r.close(`${name} out`, await read(s.x, T * RW), oracle[`${name}_out`].data, TOL.block);
     }
 
     // --- 4. final norm + LM head ---
-    run('ln_f', (pass) => rmsnorm(device, pass, s.x, w.norm, s.h, T, H));
+    run('ln_f', (pass) => endNorm(device, pass, d, w, s, s.x, T));
     r.close('final_norm', await read(s.h, T * H), oracle.final_norm.data, TOL.norm);
 
     // Usually the embedding table (tied). An untied checkpoint's own lm_head
@@ -304,7 +309,7 @@ export async function verifyAgainstOracleStreaming(device, { baseUrl, manifest, 
     const base = dtype === 'q8' ? TOL_Q8 : TOL_F32;
     const TOL = tolScale === 1 ? base : Object.fromEntries(Object.entries(base).map(
         ([k, t]) => [k, { ...t, atol: (t.atol ?? 0) * tolScale }]));
-    const H = d.hidden, D = d.head_dim;
+    const H = d.hidden, D = d.head_dim, RW = rowWidth(d);
     const progress = (msg) => onProgress?.(msg);
 
     const ids = oracle.tokens.input_ids;
@@ -313,8 +318,9 @@ export async function verifyAgainstOracleStreaming(device, { baseUrl, manifest, 
 
     progress('loading client.bin…');
     const client = await loadClient(device, { baseUrl, manifest, d });
-    const w = { wte: client.wte, norm: client.norm, lm_head: client.lm_head,
-                layers: new Array(d.n_layer) };
+    // `norm`, or an hc checkpoint's mixer trio — spread whatever the loader
+    // returned (endNormShapes decides the names).
+    const w = { ...client, layers: new Array(d.n_layer) };
     const cache = makeCache(device, d, N_max);   // all layers; small, kept allocated
     const s = makeScratch(device, d, T, N_max);
     const idsBuf = uploadF32(device, Float32Array.from(ids));
@@ -368,8 +374,9 @@ export async function verifyAgainstOracleStreaming(device, { baseUrl, manifest, 
 
     // --- 1. embedding ---
     progress('embedding…');
-    run('embed', (pass) => gatherEmbedNoPos(device, pass, idsBuf, w.wte, s.x, T, H));
-    r.close('embeddings', await read(s.x, T * H), oracle.embeddings.data, TOL.embed);
+    run('embed', (pass) => gatherEmbedNoPos(device, pass, idsBuf, w.wte, d.hc ? s.h : s.x, T, H));
+    r.close('embeddings', await read(d.hc ? s.h : s.x, T * H), oracle.embeddings.data, TOL.embed);
+    if (d.hc) run('expand', (pass) => embedExpand(device, pass, d, w, s, idsBuf, T));
 
     // --- 2. block 0 ---
     // Hybrid (Qwen-style) and MoE manifests skip the sub-stage diffs, as in
@@ -413,7 +420,7 @@ export async function verifyAgainstOracleStreaming(device, { baseUrl, manifest, 
             oracle.block00_after_attn_resid.data, TOL.block0);
         r.close('block_00 out', x0, oracle.block_00_out.data, TOL.block0);
     } else {
-        r.close('block_00 out', await read(s.x, T * H), oracle.block_00_out.data, TOL.block0);
+        r.close('block_00 out', await read(s.x, T * RW), oracle.block_00_out.data, TOL.block0);
     }
 
     destroyBuffers(b0);
@@ -431,13 +438,13 @@ export async function verifyAgainstOracleStreaming(device, { baseUrl, manifest, 
         w.layers[i] = blk;
         run(`block${i}`, (pass) => block(device, pass, d, w, i, cache, s, T, 0));
         const name = `block_${String(i).padStart(2, '0')}`;
-        r.close(`${name} out`, await read(s.x, T * H), oracle[`${name}_out`].data, TOL.block);
+        r.close(`${name} out`, await read(s.x, T * RW), oracle[`${name}_out`].data, TOL.block);
         destroyBuffers(blk);
         w.layers[i] = null;
     }
 
     // --- 4. final norm + LM head (client.bin is still loaded) ---
-    run('ln_f', (pass) => rmsnorm(device, pass, s.x, w.norm, s.h, T, H));
+    run('ln_f', (pass) => endNorm(device, pass, d, w, s, s.x, T));
     r.close('final_norm', await read(s.h, T * H), oracle.final_norm.data, TOL.norm);
 
     run('lm_head', (pass) => matmulNobias(device, pass, s.h, w.lm_head ?? w.wte, s.logits, T, H, d.vocab));
@@ -462,9 +469,11 @@ export async function verifyAgainstOracleStreaming(device, { baseUrl, manifest, 
     for (let step = 1; step < want.length; step++) {
         progress(`decode step ${step}/${want.length - 1}`);
         const tokBuf = uploadF32(device, Float32Array.from([gen[gen.length - 1]]));
-        run('embed-step', (pass) => gatherEmbedNoPos(device, pass, tokBuf, w.wte, s.x, 1, H));
+        run('embed-step', (pass) => (d.hc
+            ? embedExpand(device, pass, d, w, s, tokBuf, 1)
+            : gatherEmbedNoPos(device, pass, tokBuf, w.wte, s.x, 1, H)));
         await streamLayers(1, T_past, `decode step ${step}/${want.length - 1}`);
-        run('ln_f-step', (pass) => rmsnorm(device, pass, s.x, w.norm, s.h, 1, H));
+        run('ln_f-step', (pass) => endNorm(device, pass, d, w, s, s.x, 1));
         run('lm_head-step', (pass) =>
             matmulNobias(device, pass, s.h, w.lm_head ?? w.wte, s.logits, 1, H, d.vocab));
         const stepLogits = await read(s.logits, d.vocab);

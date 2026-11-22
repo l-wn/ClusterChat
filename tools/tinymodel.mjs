@@ -75,6 +75,15 @@ const IX_D      = num('indexer-dim', 16);
 const IX_BUDGET = num('indexer-budget', 8);
 const IX_RATIO  = num('indexer-ratio', 4);
 
+// --hc gives the residual stream HC_COUNT parallel streams (qwen4's gated
+// residual): the two per-block norms disappear into the hyper-connection
+// sites, client.bin carries the top-level mixer instead of `norm`, and every
+// boundary row is hidden * HC_COUNT wide.
+const HC       = has('hc');
+const HC_COUNT = num('hc-count', 2);
+const HC_RANK  = num('hc-lowrank', 8);
+const HC_W     = HIDDEN * HC_COUNT;
+
 // A mixture-of-experts FFN on every block (composes with --hybrid): a router
 // picks MOE_TOPK of MOE_EXP experts per row, each a small SwiGLU, and
 // --moe-shared adds a gated shared expert, which is qwen3_next's shape
@@ -88,8 +97,12 @@ const MOE_INTER = num('moe-inter', HIDDEN / 2);
 const MOE_SHARED = has('moe-shared');
 const EXPERT_ALIGN = 4096;
 
-const ATTN_SCALE = num('attn-scale', 0.6);
-const MLP_SCALE  = num('mlp-scale', 0.25);
+// Doubled under --hc: the hyper-connection mix norms the streams and halves
+// them through its sigmoid gates, and writes at the plain scales never
+// override the shifted-head default walk (every reply identical — the
+// reference scenario's quality gates catch it).
+const ATTN_SCALE = num('attn-scale', HC ? 1.2 : 0.6);
+const MLP_SCALE  = num('mlp-scale', HC ? 0.6 : 0.25);
 // How peaked attention is. Random q/k projections give scores of order 1, so
 // the softmax is nearly flat and the attention output is close to an average
 // over the prefix, which is almost the same vector for any prefix. The reply
@@ -292,7 +305,13 @@ const wte = unitRows(VOCAB, H);
 let bytes = 0;
 bytes += write('client.bin', [
     { name: 'wte',  shape: [VOCAB, H], data: wte },
-    { name: 'norm', shape: [H],        data: ones(H) },
+    ...(HC ? [
+        { name: 'mixer_norm', shape: [HC_W],          data: ones(HC_W) },
+        { name: 'mixer_down', shape: [HC_RANK, HC_W], data: proj(HC_RANK, HC_W) },
+        { name: 'mixer_up',   shape: [HC_W, HC_RANK], data: proj(HC_W, HC_RANK) },
+    ] : [
+        { name: 'norm', shape: [H], data: ones(H) },
+    ]),
 ]);
 // The LM head is the embedding shifted by one row. This part of the model is
 // not random.
@@ -423,6 +442,17 @@ const moeFfnTensors = () => [
     ] : []),
 ];
 
+// One block's two hyper-connection sites. The norms are ones ((1+w) with
+// w = 0, as the converter folds); the mix sandwich at scale 1 keeps the
+// sigmoid gates near one half, and the inject rows near today's residual
+// write (2*sigmoid ~ 1).
+const hcSiteTensors = () => ['attn', 'mlp'].flatMap((site) => [
+    { name: `hc_${site}_norm`,   shape: [HC_W],          data: ones(HC_W) },
+    { name: `hc_${site}_down`,   shape: [HC_RANK, HC_W], data: proj(HC_RANK, HC_W) },
+    { name: `hc_${site}_up`,     shape: [HC_W, HC_RANK], data: proj(HC_W, HC_RANK) },
+    { name: `hc_${site}_inject`, shape: [HC_COUNT, HC_W], data: proj(HC_COUNT, HC_W) },
+]);
+
 // The QSA indexer's tensors, on every indexed_attention block. The fused
 // projection is peaked like q/k so the block scores spread apart and the
 // selection depends on the context, which the harness's PROBE needs.
@@ -441,8 +471,11 @@ for (let i = 0; i < N_LAYER; i++) {
         // does not matter; b and a are kept small so beta ~= 0.5 and the decay
         // stays near the gate_params value above.
         bytes += write(fn, [
-            { name: 'input_layernorm',          shape: [H],                   data: ones(H) },
-            { name: 'post_attention_layernorm', shape: [H],                   data: ones(H) },
+            ...(HC ? [] : [
+                { name: 'input_layernorm',          shape: [H], data: ones(H) },
+                { name: 'post_attention_layernorm', shape: [H], data: ones(H) },
+            ]),
+            ...(HC ? hcSiteTensors() : []),
             { name: 'in_proj_q',   shape: [linKeyDim, H],   data: proj(linKeyDim, H, QK_SCALE) },
             { name: 'in_proj_k',   shape: [linKeyDim, H],   data: proj(linKeyDim, H, QK_SCALE) },
             { name: 'in_proj_v',   shape: [linValueDim, H], data: proj(linValueDim, H) },
@@ -465,12 +498,13 @@ for (let i = 0; i < N_LAYER; i++) {
         continue;
     }
     bytes += write(fn, [
-        { name: 'input_layernorm',          shape: [H],         data: ones(H) },
+        ...(HC ? [] : [{ name: 'input_layernorm', shape: [H], data: ones(H) }]),
+        ...(HC ? hcSiteTensors() : []),
         { name: 'q_proj',                   shape: [qDim, H],   data: proj(qDim, H, QK_SCALE) },
         { name: 'k_proj',                   shape: [kvDim, H],  data: proj(kvDim, H, QK_SCALE) },
         { name: 'v_proj',                   shape: [kvDim, H],  data: proj(kvDim, H) },
         { name: 'o_proj',                   shape: [H, qDim],   data: attnOut(H, qDim) },
-        { name: 'post_attention_layernorm', shape: [H],         data: ones(H) },
+        ...(HC ? [] : [{ name: 'post_attention_layernorm', shape: [H], data: ones(H) }]),
         ...(MOE ? moeFfnTensors() : [
             { name: 'gate_proj', shape: [FFN, H],  data: proj(FFN, H) },
             { name: 'up_proj',   shape: [FFN, H],  data: proj(FFN, H) },
@@ -537,9 +571,12 @@ const manifest = {
         indexer: { n_heads: IX_NH, kv_heads: 1, head_dim: IX_D,
                    budget: IX_BUDGET, ratio: IX_RATIO },
     }),
+    ...(HC && {
+        hc: { count: HC_COUNT, lowrank: HC_RANK },
+    }),
     // Not read by any code. Records how this checkpoint was generated.
     generated_by: `tools/tinymodel.mjs --seed ${SEED}${HYBRID ? ' --hybrid' : ''}`
-        + `${QSA ? ' --qsa' : ''}`
+        + `${QSA ? ' --qsa' : ''}${HC ? ` --hc --hc-count ${HC_COUNT}` : ''}`
         + `${MOE ? ` --moe --moe-experts ${MOE_EXP} --moe-topk ${MOE_TOPK}` : ''}`
         + `${MOE_SHARED ? ' --moe-shared' : ''}`,
     files,

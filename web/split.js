@@ -11,8 +11,11 @@
 // See docs/architecture.md (Positions, Claims, holdings and growth).
 
 // The version of the messages peers exchange. The signaling server refuses a
-// page with another, so one mesh never mixes two.
-export const PROTOCOL = 3;
+// page with another, so one mesh never mixes two. 4: hyper-connection
+// checkpoints hand boundary rows rowWidth() wide, and a job's payload can
+// carry a PLE row section behind the boundary rows (route.js), neither of
+// which a version-3 peer could split or forward correctly.
+export const PROTOCOL = 4;
 
 // --- The position line ---
 

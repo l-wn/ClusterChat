@@ -1399,7 +1399,10 @@ KERNEL.attn_av_gqa = attnAVSrc(0);
 // (Flash-Next at ratio 4: 4096 — exactly milestone E's context).
 export const QSA_BLOCKS_MAX = 1024;
 
-const RNE16_WGSL = /* wgsl */ `
+// A shader fragment, not a whole kernel — deliberately without the wgsl
+// marker comment, which tools/parse.test.mjs reserves for templates with
+// their own fn main.
+const RNE16_WGSL = `
 // round_f16's arithmetic as a function: f32 -> nearest f16 value (ties to
 // even) kept as f32, so pack2x16float converts it exactly.
 fn rne16(v: f32) -> f32 {
@@ -1713,6 +1716,158 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     if (lid.x == 0u) { sel[out] = ${K * RATIO}u + nTail; }
 }
 `);
+
+// --- Hyper-connections (qwen4's 4-stream gated residual) ---
+// The residual stream is hc_count parallel streams of hidden laid end to end
+// in one row (split.js rowWidth). Each block site runs: hc_norm (a grouped
+// RMSNorm, one group per stream, (1+w) weights), a lowrank gate sandwich
+// (matmul_nobias down → silu_scale → matmul_nobias up), hc_mix (the
+// sigmoid-gated mean over streams — the block's single-stream input), an
+// inject-row matmul, and after the block hc_write: the block's output added
+// into every stream under its 2·sigmoid inject gate. The streams are
+// expanded from the embedding by hc_expand and collapsed before the head by
+// the same site shape without inject (model.js endNorm).
+
+// --- hc_norm ---
+// y[t, c*H + i] = x[t, c*H + i] * invrms(stream c of row t) * weight[c*H+i]:
+// rmsnorm over each stream of each row, with a full-width weight. One
+// workgroup per (row, stream), reduction as rmsnorm's.
+// bindings: x, weight, y, u{T,H,C}   dispatch: T*C
+export const hcNormSrc = (eps) => memoSrc(`hc_norm:${eps}`, () => /* wgsl */ `
+struct U { T: u32, H: u32, C: u32, _p: u32 }
+@group(0) @binding(0) var<storage, read>       x      : array<f32>;
+@group(0) @binding(1) var<storage, read>       weight : array<f32>;
+@group(0) @binding(2) var<storage, read_write> y      : array<f32>;
+@group(0) @binding(3) var<uniform>             u      : U;
+
+var<workgroup> partial: array<f32, 256u>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let c   = wg.x % u.C;
+    let t   = wg.x / u.C;
+    let row = t * u.H * u.C + c * u.H;
+
+    var ss = 0.0;
+    for (var h = lid.x; h < u.H; h += 256u) {
+        let v = x[row + h];
+        ss += v*v;
+    }
+    partial[lid.x] = ss;
+    workgroupBarrier();
+    for (var s = 128u; s > 0u; s >>= 1u) {
+        if (lid.x < s) { partial[lid.x] += partial[lid.x + s]; }
+        workgroupBarrier();
+    }
+    let scale = 1.0 / sqrt(partial[0] / f32(u.H) + ${f32lit(eps)});
+    for (var h = lid.x; h < u.H; h += 256u) {
+        y[row + h] = x[row + h] * scale * weight[c * u.H + h];
+    }
+}
+`);
+
+// --- silu_scale ---
+// a[i] = silu(a[i] * scale), in place: the lowrank gate's silu(down(x)/C).
+// bindings: a, u{N}   dispatch: ceil(N/256)
+export const siluScaleSrc = (scale) => memoSrc(`silu_scale:${scale}`, () => /* wgsl */ `
+struct U { N: u32 }
+@group(0) @binding(0) var<storage, read_write> a: array<f32>;
+@group(0) @binding(1) var<uniform>             u: U;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= u.N) { return; }
+  let v = a[i] * ${f32lit(scale)};
+  a[i] = v / (1.0 + exp(-v));
+}
+`);
+
+// --- hc_mix ---
+// out[t, i] = (1/C) * sum over streams c of sigmoid(gate[t, c*H+i]) *
+// xn[t, c*H+i] — the block's single-stream input. Streams summed in
+// ascending order, so a row's bits are batch-independent.
+// bindings: gate, xn, out, u{T,H,C}   dispatch: ceil(T*H/256)
+KERNEL.hc_mix = /* wgsl */ `
+struct U { T: u32, H: u32, C: u32, _p: u32 }
+@group(0) @binding(0) var<storage, read>       gate: array<f32>;
+@group(0) @binding(1) var<storage, read>       xn  : array<f32>;
+@group(0) @binding(2) var<storage, read_write> out : array<f32>;
+@group(0) @binding(3) var<uniform>             u   : U;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x % u.H;
+  let t = gid.x / u.H;
+  if (t >= u.T) { return; }
+  let base = t * u.H * u.C + i;
+  var acc = 0.0;
+  for (var c = 0u; c < u.C; c++) {
+    let g = gate[base + c * u.H];
+    acc += (1.0 / (1.0 + exp(-g))) * xn[base + c * u.H];
+  }
+  out[t * u.H + i] = acc / f32(u.C);
+}
+`;
+
+// --- hc_write ---
+// x[t, c*H + i] += out[t, i] * 2*sigmoid(inj[t, c] / C): the block's output
+// written into every stream under its inject gate. The hyper-connection
+// replacement for add_inplace.
+// bindings: x, out, inj, u{T,H,C}   dispatch: ceil(T*H*C/256)
+KERNEL.hc_write = /* wgsl */ `
+struct U { T: u32, H: u32, C: u32, _p: u32 }
+@group(0) @binding(0) var<storage, read_write> x  : array<f32>;
+@group(0) @binding(1) var<storage, read>       out: array<f32>;
+@group(0) @binding(2) var<storage, read>       inj: array<f32>;
+@group(0) @binding(3) var<uniform>             u  : U;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let W = u.H * u.C;
+  let i = gid.x % W;
+  let t = gid.x / W;
+  if (t >= u.T) { return; }
+  let c = i / u.H;
+  let g = 2.0 / (1.0 + exp(-inj[t * u.C + c] / f32(u.C)));
+  x[t * W + i] = x[t * W + i] + out[t * u.H + i % u.H] * g;
+}
+`;
+
+// --- hc_expand ---
+// x[t, c*H + i] = src[t, i] for every stream c: the embedding replicated
+// into the streams (HF's repeat(1, 1, hc_count)).
+// bindings: src, x, u{T,H,C}   dispatch: ceil(T*H*C/256)
+KERNEL.hc_expand = /* wgsl */ `
+struct U { T: u32, H: u32, C: u32, _p: u32 }
+@group(0) @binding(0) var<storage, read>       src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> x  : array<f32>;
+@group(0) @binding(2) var<uniform>             u  : U;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let W = u.H * u.C;
+  let i = gid.x % W;
+  let t = gid.x / W;
+  if (t >= u.T) { return; }
+  x[t * W + i] = src[t * u.H + i % u.H];
+}
+`;
+
+// --- zero_f32 ---
+// a[i] = 0 for i < N: an accumulator cleared inside an open pass, where
+// clearBuffer is not allowed (the MoE combine under hyper-connections).
+// bindings: a, u{N}   dispatch: ceil(N/256)
+KERNEL.zero_f32 = /* wgsl */ `
+struct U { N: u32 }
+@group(0) @binding(0) var<storage, read_write> a: array<f32>;
+@group(0) @binding(1) var<uniform>             u: U;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x < u.N) { a[gid.x] = 0.0; }
+}
+`;
 
 // --- merge_heads ---
 // [n_heads, T, D] → [T, n_heads*D]. Inverse of reshape_heads.
@@ -2960,6 +3115,56 @@ export function qsaSelect(device, pass, scores, sel, T, T_past, ratio, k, bCap, 
     const u  = uniform(device, u4(T, T_past, bCap));
     const bg = bind(device, p, [scores, sel, u]);
     dispatch(pass, p, bg, T, 1, 1, 'qsa_select');
+}
+
+// --- hyper-connection wrappers (see the kernel section's overview) ---
+
+// y[t, c*H+i]: per-stream RMSNorm of x [T, C*H] with a full-width weight.
+export function hcNorm(device, pass, x, weight, y, T, H, C, eps) {
+    const p  = getPipeline(device, hcNormSrc(eps));
+    const u  = uniform(device, u4(T, H, C));
+    const bg = bind(device, p, [x, weight, y, u]);
+    dispatch(pass, p, bg, T * C, 1, 1, 'hc_norm');
+}
+
+// a[i] = silu(a[i] * scale), in place.
+export function siluScale(device, pass, a, N, scale) {
+    const p  = getPipeline(device, siluScaleSrc(scale));
+    const u  = uniform(device, u4(N));
+    const bg = bind(device, p, [a, u]);
+    dispatch(pass, p, bg, Math.ceil(N / 256), 1, 1, 'silu_scale');
+}
+
+// out[T, H] = the sigmoid-gated mean of xn's streams.
+export function hcMix(device, pass, gate, xn, out, T, H, C) {
+    const p  = getPipeline(device, KERNEL.hc_mix);
+    const u  = uniform(device, u4(T, H, C));
+    const bg = bind(device, p, [gate, xn, out, u]);
+    dispatch(pass, p, bg, Math.ceil((T * H) / 256), 1, 1, 'hc_mix');
+}
+
+// x[t, c*H+i] += out[t, i] * 2*sigmoid(inj[t, c]/C).
+export function hcWrite(device, pass, x, out, inj, T, H, C) {
+    const p  = getPipeline(device, KERNEL.hc_write);
+    const u  = uniform(device, u4(T, H, C));
+    const bg = bind(device, p, [x, out, inj, u]);
+    dispatch(pass, p, bg, Math.ceil((T * H * C) / 256), 1, 1, 'hc_write');
+}
+
+// x[t, c*H+i] = src[t, i] for every stream.
+export function hcExpand(device, pass, src, x, T, H, C) {
+    const p  = getPipeline(device, KERNEL.hc_expand);
+    const u  = uniform(device, u4(T, H, C));
+    const bg = bind(device, p, [src, x, u]);
+    dispatch(pass, p, bg, Math.ceil((T * H * C) / 256), 1, 1, 'hc_expand');
+}
+
+// a[0, N) = 0, inside a pass.
+export function zeroF32(device, pass, a, N) {
+    const p  = getPipeline(device, KERNEL.zero_f32);
+    const u  = uniform(device, u4(N));
+    const bg = bind(device, p, [a, u]);
+    dispatch(pass, p, bg, Math.ceil(N / 256), 1, 1, 'zero_f32');
 }
 
 // heads[nHeads, T, D] → out[T, nHeads*D]

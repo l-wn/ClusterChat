@@ -18,8 +18,12 @@ import { launch } from './harness/cdp.mjs';
 
 const ROOT = new URL('..', import.meta.url).pathname;
 const TARGETS = {
-    'tiny-moe':  { weights: '/weights/tiny-moe-hf',  oracle: '/oracle/tiny-moe' },
-    'tiny-next': { weights: '/weights/tiny-next-hf', oracle: '/oracle/tiny-next' },
+    'tiny-moe':   { weights: '/weights/tiny-moe-hf',   oracle: '/oracle/tiny-moe' },
+    'tiny-next':  { weights: '/weights/tiny-next-hf',  oracle: '/oracle/tiny-next' },
+    // The qwen4_exp variants (tools/dump_tiny_qwen4_oracle.py): QSA +
+    // hyper-connections, and the full architecture with a PLE layer.
+    'tiny-qwen4-qsa': { weights: '/weights/tiny-qwen4-qsa-hf', oracle: '/oracle/tiny-qwen4-qsa' },
+    'tiny-qwen4':     { weights: '/weights/tiny-qwen4-hf',     oracle: '/oracle/tiny-qwen4' },
 };
 const only = process.argv[2];
 const names = only ? [only] : Object.keys(TARGETS);

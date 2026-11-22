@@ -14,9 +14,10 @@ import {
     copyF32, argmaxRows, roundF16,
     moeRoute, moeGus, moeDnc, sigmoidScaleAdd,
     qsaPrep, qsaPool, qsaScore, qsaSelect, QSA_BLOCKS_MAX,
+    hcNorm, siluScale, hcMix, hcWrite, hcExpand, zeroF32, GEMV_ROWS_MAX,
 } from './kernels.js';
 import { recurrentStateBytes, replayLayerBytes, qsaStateBytes, kvRowBytes, kvQB,
-         SPEC_COLS } from '../split.js';
+         SPEC_COLS, rowWidth } from '../split.js';
 
 // --- Shapes ---
 
@@ -434,9 +435,11 @@ export function makeScratch(device, d, T_max, N_max) {
     const size = (n) => { bytes += Math.max(n, 16); return n; };
     const makeStorage = (dev, n) => newStorage(dev, size(n));
     const makeReadback = (dev, n) => newReadback(dev, size(n));
+    // The residual stream's row: H, or the hc streams laid end to end.
+    const RW = rowWidth(d);
     const s = {
-        x:       makeStorage(device, T_max * H * F32),          // residual stream [T, H]
-        h:       makeStorage(device, T_max * H * F32),          // normed input    [T, H]
+        x:       makeStorage(device, T_max * RW * F32),         // residual stream [T, rowWidth]
+        h:       makeStorage(device, T_max * H * F32),          // normed (hc: mixed) input [T, H]
         q:       makeStorage(device, T_max * qDim * F32),       // [T, n_heads*D]
         k:       makeStorage(device, T_max * kvDim * F32),      // [T, n_kv*D]
         v:       makeStorage(device, T_max * kvDim * F32),      // [T, n_kv*D]
@@ -466,9 +469,25 @@ export function makeScratch(device, d, T_max, N_max) {
         ids:    makeStorage(device, T_max * F32),
 
         // One mappable buffer for each step's readback: one logits row or T
-        // rows of hidden state, whichever is larger.
-        readback: makeReadback(device, Math.max(d.vocab, T_max * H) * F32),
+        // rows of the residual stream, whichever is larger.
+        readback: makeReadback(device, Math.max(d.vocab, T_max * RW) * F32),
     };
+
+    // Hyper-connection scratch: the normed streams, the lowrank gate
+    // sandwich, the inject logits, a single-stream accumulator for the MoE
+    // combine (whose kernels add in place), and a staging buffer for the
+    // head's sampled rows (stage.js gathers them before the final collapse).
+    if (d.hc) {
+        const C = d.hc.count, R = d.hc.lowrank;
+        Object.assign(s, {
+            xn:       makeStorage(device, T_max * RW * F32),
+            hcLow:    makeStorage(device, T_max * R * F32),
+            hcGate:   makeStorage(device, T_max * RW * F32),
+            hcInj:    makeStorage(device, T_max * C * F32),
+            blockOut: makeStorage(device, T_max * H * F32),
+            hcHead:   makeStorage(device, Math.max(SPEC_COLS, GEMV_ROWS_MAX) * RW * F32),
+        });
+    }
 
     // MoE scratch, shared by every MoE layer: the router's logits, the top-K
     // selection and weights, and every routed expert's intermediate rows.
@@ -535,6 +554,41 @@ const ffnW = (d) => Math.max(d.ffn ?? 0, d.moe?.sharedInter ?? 0);
 
 // --- Forward pass ---
 
+// One hyper-connection site's entry: norm the streams of `src` (s.x, or the
+// head's staged rows), run the lowrank gate sandwich, mix into the block's
+// single-stream input s.h, and — with an inject matrix — leave the inject
+// logits in s.hcInj for hcWrite after the block. The hc replacement for a
+// block's entry rmsnorm (there are no per-block norm tensors on an hc
+// checkpoint); `inject` null is the pre-head collapse.
+function hcSite(device, pass, d, s, T, norm, down, up, inject, src = s.x) {
+    const H = d.hidden, C = d.hc.count, W = H * C, R = d.hc.lowrank;
+    hcNorm(device, pass, src, norm, s.xn, T, H, C, d.rms_eps);
+    matmulNobias(device, pass, s.xn, down, s.hcLow, T, W, R);
+    siluScale(device, pass, s.hcLow, T * R, 1 / C);
+    matmulNobias(device, pass, s.hcLow, up, s.hcGate, T, R, W);
+    hcMix(device, pass, s.hcGate, s.xn, s.h, T, H, C);
+    if (inject) matmulNobias(device, pass, s.xn, inject, s.hcInj, T, W, C);
+}
+
+// A block's write-back of `out` [T, H] into the residual stream: the plain
+// residual add, or under hyper-connections the gated write into every stream
+// (reading the inject logits the site's hcSite left in s.hcInj).
+function residualAdd(device, pass, d, s, out, T) {
+    if (d.hc) hcWrite(device, pass, s.x, out, s.hcInj, T, d.hidden, d.hc.count);
+    else addInplace(device, pass, s.x, out, T * d.hidden);
+}
+
+// A block site's entry: the per-block RMSNorm into s.h, or the
+// hyper-connection site that replaces it. `site` is 'attn' or 'mlp'.
+function siteEntry(device, pass, d, L, s, T, site, norm) {
+    if (!d.hc) {
+        rmsnorm(device, pass, s.x, norm, s.h, T, d.hidden, d.rms_eps);
+        return;
+    }
+    hcSite(device, pass, d, s, T, L[`hc_${site}_norm`], L[`hc_${site}_down`],
+           L[`hc_${site}_up`], L[`hc_${site}_inject`]);
+}
+
 // The FFN half of a block, for both attention kinds: the dense SwiGLU, or the
 // routed mixture-of-experts on a layer that carries a router.
 function ffnBlock(device, pass, d, L, s, T_new) {
@@ -544,13 +598,13 @@ function ffnBlock(device, pass, d, L, s, T_new) {
         return;
     }
     const H = d.hidden;
-    rmsnorm(device, pass, s.x, L.post_attention_layernorm, s.h, T_new, H, d.rms_eps);
+    siteEntry(device, pass, d, L, s, T_new, 'mlp', L.post_attention_layernorm);
 
     matmulNobias(device, pass, s.h, L.gate_proj, s.gate, T_new, H, d.ffn);
     matmulNobias(device, pass, s.h, L.up_proj,   s.up,   T_new, H, d.ffn);
     siluMul(device, pass, s.gate, s.up, s.act, T_new * d.ffn);
     matmulNobias(device, pass, s.act, L.down_proj, s.down, T_new, d.ffn, H);
-    addInplace(device, pass, s.x, s.down, T_new * H);
+    residualAdd(device, pass, d, s, s.down, T_new);
 }
 
 // The routing half of a MoE FFN: the post-attention norm, the router matmul
@@ -563,7 +617,7 @@ function ffnBlock(device, pass, d, L, s, T_new) {
 // converter appends that row to the router, so one matmul produces both).
 export function moeFfnRoute(device, pass, d, L, s, T_new) {
     const H = d.hidden, m = d.moe;
-    rmsnorm(device, pass, s.x, L.post_attention_layernorm, s.h, T_new, H, d.rms_eps);
+    siteEntry(device, pass, d, L, s, T_new, 'mlp', L.post_attention_layernorm);
     matmulNobias(device, pass, s.h, L.router, s.moeLogits, T_new, H, m.nExpS);
     moeRoute(device, pass, s.moeLogits, s.moeSel, s.moeW, T_new, m.nExp, m.K, m.nExpS, m.normTopk);
 }
@@ -577,19 +631,27 @@ export function moeFfnRoute(device, pass, d, L, s, T_new) {
 export function moeFfnExperts(device, pass, d, L, s, T_new,
                               experts = L.experts, sel = s.moeSel) {
     const H = d.hidden, m = d.moe;
+    // The combine kernels add in place. Without hc that target is the
+    // residual stream itself; under hc it is a zeroed single-stream
+    // accumulator that hcWrite then writes into every stream. The write-back
+    // happens here, not in ffnBlock, so the offload cut's resume path
+    // (stage.js: moeFfnExperts + blockRound) stays complete.
+    const out = d.hc ? s.blockOut : s.x;
+    if (d.hc) zeroF32(device, pass, s.blockOut, T_new * H);
     moeGus(device, pass, s.h, experts.gate, experts.up, sel, s.moeH, T_new, m.K, H, m.inter);
-    moeDnc(device, pass, s.moeH, experts.down, sel, s.moeW, s.x, T_new, m.K, m.inter, H);
+    moeDnc(device, pass, s.moeH, experts.down, sel, s.moeW, out, T_new, m.K, m.inter, H);
     if (L.shared_gate_proj) {
         matmulNobias(device, pass, s.h, L.shared_gate_proj, s.gate, T_new, H, m.sharedInter);
         matmulNobias(device, pass, s.h, L.shared_up_proj,   s.up,   T_new, H, m.sharedInter);
         siluMul(device, pass, s.gate, s.up, s.act, T_new * m.sharedInter);
         matmulNobias(device, pass, s.act, L.shared_down_proj, s.down, T_new, m.sharedInter, H);
         if (m.sharedGate) {
-            sigmoidScaleAdd(device, pass, s.moeLogits, s.down, s.x, T_new, H, m.nExpS, m.nExp);
+            sigmoidScaleAdd(device, pass, s.moeLogits, s.down, out, T_new, H, m.nExpS, m.nExp);
         } else {
-            addInplace(device, pass, s.x, s.down, T_new * H);
+            addInplace(device, pass, out, s.down, T_new * H);
         }
     }
+    if (d.hc) hcWrite(device, pass, s.x, s.blockOut, s.hcInj, T_new, H, d.hc.count);
 }
 
 // One session's attention for T_new rows of q/k/v (rows from 0): store K/V
@@ -699,7 +761,7 @@ function fullBlockSegs(device, pass, d, w, layer, segs, s, g) {
     const L = w.layers[layer];
 
     // --- attention ---
-    rmsnorm(device, pass, s.x, L.input_layernorm, s.h, T_new, H, d.rms_eps);
+    siteEntry(device, pass, d, L, s, T_new, 'attn', L.input_layernorm);
 
     matmulNobias(device, pass, s.h, L.q_proj, s.q, T_new, H, qDim);
     matmulNobias(device, pass, s.h, L.k_proj, s.k, T_new, H, kvDim);
@@ -743,7 +805,7 @@ function fullBlockSegs(device, pass, d, w, layer, segs, s, g) {
     if (L.attn_gate) { sigmoidMul(device, pass, s.gateRaw, s.merged, s.gated, T_new * qDim); attnIn = s.gated; }
 
     matmulNobias(device, pass, attnIn, L.o_proj, s.attn, T_new, qDim, H);
-    addInplace(device, pass, s.x, s.attn, T_new * H);
+    residualAdd(device, pass, d, s, s.attn, T_new);
 }
 
 // One Gated DeltaNet (linear_attention) block, Qwen3.8-27B's other layer kind.
@@ -825,7 +887,7 @@ function linearBlockSegs(device, pass, d, w, layer, segs, s, g) {
         if (rp && spec.snap) { snapSpec(device, pass, rc, rp); lin = replayLin(rp); }
     }
 
-    rmsnorm(device, pass, s.x, L.input_layernorm, s.h, T_new, H, d.rms_eps);
+    siteEntry(device, pass, d, L, s, T_new, 'attn', L.input_layernorm);
 
     matmulNobias(device, pass, s.h, L.in_proj_q, lin.q, T_new, H, keyDim);
     matmulNobias(device, pass, s.h, L.in_proj_k, lin.k, T_new, H, keyDim);
@@ -859,7 +921,7 @@ function linearBlockSegs(device, pass, d, w, layer, segs, s, g) {
     rmsnorm(device, pass, s.coreOut, L.gated_norm, s.gatedNorm, T_new * nV, Dv, d.rms_eps);
     siluMul(device, pass, s.linZ, s.gatedNorm, s.gatedFinal, T_new * nV * Dv);
     matmulNobias(device, pass, s.gatedFinal, L.out_proj, s.linAttnOut, T_new, valueDim, H);
-    addInplace(device, pass, s.x, s.linAttnOut, T_new * H);
+    residualAdd(device, pass, d, s, s.linAttnOut, T_new);
 }
 
 // --- The MTP draft head (Qwen3.8 multi-token prediction) ---
@@ -969,9 +1031,35 @@ export function blockAttnSegs(device, pass, d, w, layer, segs, s, g) {
     else fullBlockSegs(device, pass, d, w, layer, segs, s, g);
 }
 
-// The f16 rounding every block exits through (see block()).
+// The f16 rounding every block exits through (see block()). Under
+// hyper-connections the boundary row is every stream, rounded in one call —
+// hc_write has already run, so the f16 contract covers the whole row.
 export function blockRound(device, pass, d, s, T) {
-    roundF16(device, pass, s.x, T * d.hidden);
+    roundF16(device, pass, s.x, T * rowWidth(d));
+}
+
+// The embedding into the residual stream: the gathered rows, replicated into
+// the hc streams when the checkpoint has them, rounded as block() leaves its
+// output. The embedding end of every pass (stage.js, forward()).
+export function embedExpand(device, pass, d, w, s, ids, T) {
+    if (d.hc) {
+        gatherEmbedNoPos(device, pass, ids, w.wte, s.h, T, d.hidden);
+        hcExpand(device, pass, s.h, s.x, T, d.hidden, d.hc.count);
+    } else {
+        gatherEmbedNoPos(device, pass, ids, w.wte, s.x, T, d.hidden);
+    }
+    roundF16(device, pass, s.x, T * rowWidth(d));
+}
+
+// The pre-head collapse of `rows` rows of `src` into s.h: the final RMSNorm,
+// or on an hc checkpoint the top-level hyper-connection mixer (the same site
+// shape with no inject), which replaces it — there is no model.norm there.
+export function endNorm(device, pass, d, w, s, src, rows) {
+    if (!d.hc) {
+        rmsnorm(device, pass, src, w.norm, s.h, rows, d.hidden, d.rms_eps);
+        return;
+    }
+    hcSite(device, pass, d, s, rows, w.mixer_norm, w.mixer_down, w.mixer_up, null, src);
 }
 
 const rowsOf = (segs) => segs.reduce((n, seg) => n + seg.n, 0);
@@ -1013,14 +1101,13 @@ export function makeSegScratch(device, d, rows, s) {
 // T_past = 0 with T_new = prompt length is a prefill. T_past = n with
 // T_new = 1 is a decode step. The caller advances T_past by T_new afterwards.
 export function forward(device, pass, d, w, cache, s, ids, T_new, T_past) {
-    gatherEmbedNoPos(device, pass, ids, w.wte, s.x, T_new, d.hidden);
-    roundF16(device, pass, s.x, T_new * d.hidden);          // as block() leaves it
+    embedExpand(device, pass, d, w, s, ids, T_new);
 
     for (let layer = 0; layer < d.n_layer; layer++) {
         block(device, pass, d, w, layer, cache, s, T_new, T_past);
     }
 
-    rmsnorm(device, pass, s.x, w.norm, s.h, T_new, d.hidden, d.rms_eps);
+    endNorm(device, pass, d, w, s, s.x, T_new);
     // LM head: [vocab, hidden] read as [N, K]. Usually the embedding table
     // (tied). A checkpoint with a separate lm_head.weight has it in w.lm_head,
     // which takes precedence.

@@ -78,6 +78,28 @@ const { Mesh, hasTurn, pack, unpack, fragment, reassemble, wireLimit,
     const a = new Uint8Array(whole), b = new Uint8Array(got.at(-1));
     ok('and byte-identical in content', a.every((v, i) => v === b[i]));
 
+    // An hc checkpoint's boundary rows are rowWidth wide (hidden times the
+    // stream count). The framing is length-agnostic: a 4x row means more
+    // fragments of the same shape, and the round trip stays byte-exact.
+    {
+        const RW = H * 4;
+        const wide = pack(job, Float32Array.from({ length: T_MAX * RW },
+            (_, i) => Math.cos(i) * 2e3));
+        const wparts = fragment(wide, WIRE_DEFAULT, 9);
+        ok('a 4x-wide chunk splits into about 4x the fragments',
+            wparts.length >= 4 * (parts.length - 1) && wparts.length <= 4 * (parts.length + 1),
+            `${wparts.length} vs ${parts.length}`);
+        ok('every wide part fits the wire',
+            wparts.every((b) => b.byteLength <= WIRE_DEFAULT));
+        const wst = {};
+        const back = wparts.map((b) => reassemble(wst, b)).at(-1);
+        const wa = new Uint8Array(wide), wb = new Uint8Array(back);
+        ok('and the wide message reassembles byte-identically',
+            back.byteLength === wide.byteLength && wa.every((v, i) => v === wb[i]));
+        ok('a T_MAX chunk of Flash-Next-wide rows stays under MAX_MESSAGE',
+            4 + 300 + T_MAX * 2560 * 4 * 2 + T_MAX * 2560 * 2 < MAX_MESSAGE);
+    }
+
     // The payload goes as half bits (f16.js): the next peer reads the sent
     // rows rounded to f16 once, bit for bit, in half the bytes.
     const src = hidden(T_MAX);
