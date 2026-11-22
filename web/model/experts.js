@@ -1,0 +1,797 @@
+// The expert store: where a MoE layer's routed experts live when they do not
+// fit in VRAM, and how a pass gets the ones it routed to.
+//
+// A MoE block's resident tensors (attention, norms, router, shared expert)
+// load like any block. Its routed expert tables — the bulk of the weights, and
+// the part only a few of which any token uses — are held here instead, in up
+// to three tiers:
+//
+//   pool    a VRAM slot pool per offloaded layer: P experts' slices
+//           (gate/up/down × data, plus scales for q8), filled on demand,
+//           per-layer LRU.
+//   parked  (mode 'ram') every expert record of the layer in host-visible
+//           MAP_WRITE|COPY_SRC buffers, written once at load and unmapped for
+//           good. On a discrete GPU these live in the upload heap — system
+//           RAM — and the copy engine pulls a slot out at PCIe speed, with no
+//           CPU work per byte. The only VRAM cost is the pool.
+//   disk    (mode 'disk') experts are never parked; a miss is read from OPFS
+//           (expert-disk.js) and lands in a slot through a staging ring (a
+//           mapped-buffer round) or queue.writeBuffer. A T1 RAM cache in
+//           front keeps the recent set (segmented LRU, admit-on-second-miss).
+//
+// A pass too wide for the pool — a prefill chunk routes most of a layer —
+// goes through the region instead: one transient whole-layer table set shared
+// by every offloaded layer, filled with the pass's distinct experts at their
+// own ids, so the kernels run on it with the original selection, unmapped.
+//
+// The kernels never change: a slot holds one expert's bytes in the engine's
+// layout, and the pass dispatches moe_gus/moe_dnc on the pool buffers with a
+// per-row remap of expert ids to slot ids. Resident serving is the degenerate
+// case — P = nExp, the remap is the identity — so an offloaded peer computes
+// the resident peer's bits (the whole point).
+//
+// The WebGPU ordering rules below are load-bearing and carried here
+// explicitly:
+//   - queue.writeBuffer and copyBufferToBuffer land in submission order, so a
+//     slot must be filled before the pass that reads it is submitted, and a
+//     writeBuffer issued mid-encoder lands before that encoder runs;
+//   - a buffer mapped for writing may not be referenced by submitted commands,
+//     so parked buffers unmap before the first copy, T1 evicts (remaps) only
+//     in flush() once everything encoded so far is submitted, and the ring
+//     recycles its sealed slots on the same contract;
+//   - plan() never evicts a pool slot the step it plans still reads (the
+//     stamp discipline below).
+
+import { makeStorage, makeQ8Storage, makeUpload, q8Of } from './kernels.js';
+
+// The three parts of one expert, in the order convert_hf.py writes their
+// slices into a record.
+const PARTS = ['gate', 'up', 'down'];
+
+// One layer's record geometry, from the manifest's experts descriptor
+// (loader.js expertsDesc): where each part's data and scales sit inside the
+// 4 KiB-aligned record, and what one expert costs on the GPU. All offsets and
+// sizes are multiples of 4, so every slice is a legal copyBufferToBuffer
+// source range.
+export function recordGeom(desc) {
+    const slices = {};
+    let gpu = 0;
+    for (const sl of desc.slices) {
+        const q8 = sl.dtype === 'q8';
+        if (q8 && (sl.scales_offset == null || !sl.group))
+            throw new Error(`${desc.file}:${sl.name} is q8 but carries no scales/group`);
+        slices[sl.name] = {
+            offset: sl.offset, size: sl.size, q8, group: sl.group ?? 0,
+            scalesOff: sl.scales_offset ?? 0, scalesSize: sl.scales_size ?? 0,
+        };
+        gpu += sl.size + (sl.scales_size ?? 0);
+    }
+    for (const part of PARTS) {
+        if (!slices[part]) throw new Error(`${desc.file}: no slice named ${part}`);
+    }
+    return { recBytes: desc.record_bytes, nExp: desc.experts, slices, perExpert: gpu };
+}
+
+// A pool of P expert slots for one layer: a table per slice the kernels read
+// as P stacked experts. A slot is `size` (`scalesSize`) bytes into each. The
+// LRU uses a stamp discipline: a step stamps its hits first, then fills
+// misses, and a victim must be older than the step's start, so a step can
+// never evict an expert it is itself about to read.
+class LayerPool {
+    constructor(device, g, P) {
+        this.P = P;
+        this.g = g;
+        this.slotOf = new Int32Array(g.nExp).fill(-1); // expert -> slot, or -1
+        this.expOf = new Int32Array(P).fill(-1);       // slot -> expert, or -1
+        this.used = new Float64Array(P);               // last-touched stamp
+        for (const part of PARTS) this[part] = sliceTable(device, g.slices[part], P);
+    }
+
+    bytes() {
+        return this.g.perExpert * this.P;
+    }
+
+    // The buffers moeGus/moeDnc bind. The kernels derive the expert stride
+    // from the dims, not from P; P is carried for the store's own checks.
+    pools() {
+        return { gate: this.gate, up: this.up, down: this.down, P: this.P };
+    }
+}
+
+// An empty table of `n` experts for one slice: q8 data + scales (which the
+// kernels find through q8Of) or a plain f32 buffer.
+function sliceTable(device, sl, n) {
+    return sl.q8 ? makeQ8Storage(device, n * sl.size, n * sl.scalesSize, sl.group)
+                 : makeStorage(device, n * sl.size);
+}
+
+export function makeExpertStore(device, d, opts = {}) {
+    return new ExpertStore(device, d, opts);
+}
+
+class ExpertStore {
+    // `layers` are the indices the Runner calls held()/plan() with (its own
+    // layer indexing); `descs` maps each to its manifest experts descriptor.
+    // `vramBytes` buys the pools and the region; `ramBytes` caps the parked
+    // tier (mode 'ram') — a pledge, enforced; `rows` is the widest pass the
+    // remap must cover (the Runner's scratch rows). `disk` is
+    // { reader, t1Bytes, ringSlots } — the reader may arrive later through
+    // setDisk(), after the OPFS ingest.
+    constructor(device, d, { layers = [], descs = null, mode = 'ram', vramBytes = 0,
+                             ramBytes = 0, rows = 256, region = true, disk = null } = {}) {
+        this.device = device;
+        this.d = d;
+        this.layers = new Set(layers);
+        this.descs = descs instanceof Map ? descs : new Map(Object.entries(descs ?? {}).map(
+            ([k, v]) => [Number(k), v]));
+        this.mode = mode;
+        this.vramBytes = vramBytes;
+        this.ramBytes = ramBytes;
+        this.rows = rows;
+        this.region = null;
+        this.wantRegion = region;
+        this.disk = disk;
+
+        // One geometry for every offloaded layer: the region and the T1 slots
+        // are shared across layers, which needs equal record shapes (true of
+        // every checkpoint — all MoE layers are alike).
+        this.g = null;
+        for (const layer of this.layers) {
+            const desc = this.descs.get(layer);
+            if (!desc && mode !== 'resident')
+                throw new Error(`expert store: no experts descriptor for layer ${layer}`);
+            if (!desc) continue;
+            const g = recordGeom(desc);
+            if (!this.g) this.g = g;
+            else if (JSON.stringify(g) !== JSON.stringify(this.g))
+                throw new Error(`expert store: layer ${layer}'s record geometry differs; `
+                    + `offloaded layers must share one shape`);
+        }
+        this.nExp = this.g?.nExp ?? d.moe.nExp;
+
+        this.pool = new Map();           // layer -> LayerPool (or residentPool)
+        this.parked = new Map();         // layer -> [{ buf, e0, n }]
+        this.attached = new Set();       // disk layers whose file is readable
+        this.P = 0;
+        this.parkedBytes = 0;
+        this.selSlots = null;            // the remap's GPU buffer (build())
+        this.counts = freshCounts();
+        this.t1 = null;
+        this.ring = null;
+        this._staged = null;             // prepare()'s reads, for plan()
+        this._oom = null;                // build()'s error scope (checkAlloc)
+    }
+
+    // --- Load-time ---
+
+    // mode 'ram': an incremental writer for one layer's experts file, so the
+    // loader can stream ranged fetches straight into the mapped park buffers
+    // without holding the file in JS memory. The buffers are exact-sized
+    // (nExp × record_bytes, split at record boundaries only when the device's
+    // maxBufferSize demands it) and unmapped in finish() — from then on the
+    // copy engine reads them and the layer is servable.
+    parkWriter(layer) {
+        if (this.mode !== 'ram') throw new Error(`parkWriter in mode '${this.mode}'`);
+        const g = this.g, total = g.recBytes * this.nExp;
+        if (this.parkedBytes + total > this.ramBytes) {
+            throw new Error(`parking layer ${layer}'s experts (${(total / 2 ** 30).toFixed(2)} GiB) `
+                + `would take over the ${(this.ramBytes / 2 ** 30).toFixed(2)} GiB of RAM this `
+                + `peer lends to experts`);
+        }
+        const maxBuf = this.device.limits?.maxBufferSize ?? Infinity;
+        const perBuf = Math.max(g.recBytes, Math.floor(maxBuf / g.recBytes) * g.recBytes);
+        const segs = [];
+        for (let e0 = 0; e0 < this.nExp; e0 += perBuf / g.recBytes) {
+            const n = Math.min(perBuf / g.recBytes, this.nExp - e0);
+            const buf = makeUpload(this.device, n * g.recBytes);
+            segs.push({ buf, e0, n, view: new Uint8Array(buf.getMappedRange()) });
+        }
+        this.parkedBytes += total;
+        const seg = (at) => segs.find((s) => at >= s.e0 * g.recBytes
+                                          && at < (s.e0 + s.n) * g.recBytes);
+        return {
+            // `at` is the byte offset into the experts file; a chunk may span
+            // segment boundaries.
+            write: (at, bytes) => {
+                let off = 0;
+                while (off < bytes.byteLength) {
+                    const s = seg(at + off);
+                    const base = at + off - s.e0 * g.recBytes;
+                    const n = Math.min(bytes.byteLength - off, s.n * g.recBytes - base);
+                    s.view.set(bytes.subarray(off, off + n), base);
+                    off += n;
+                }
+            },
+            finish: () => {
+                for (const s of segs) { s.buf.unmap(); s.view = null; }
+                this.parked.set(layer, segs.map(({ buf, e0, n }) => ({ buf, e0, n })));
+            },
+        };
+    }
+
+    // mode 'ram': park a whole experts file at once (tests, small fixtures).
+    // mode 'resident': keep the uploaded tables; they become the pool.
+    park(layer, bytes) {
+        if (this.mode === 'resident') {
+            (this._loaded ??= new Map()).set(layer, bytes);
+            return;
+        }
+        const w = this.parkWriter(layer);
+        w.write(0, bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+        w.finish();
+    }
+
+    // mode 'disk': the layer's record file is ingested and readable.
+    attach(layer) {
+        this.attached.add(layer);
+    }
+
+    // The reader arrives after the OPFS ingest.
+    setDisk(disk) {
+        this.disk = { ...this.disk, ...disk };
+        return this;
+    }
+
+    // Allocate the pools, the region and the remap buffer. `K` floors P: a
+    // single decode row routes K distinct experts, and a decode step must fit
+    // the pool (only wide passes may take the region). Allocation runs in an
+    // out-of-memory error scope — an OOM buffer is invalid, every later use a
+    // no-op, and the peer would compute garbage — checked by checkAlloc().
+    build({ K = this.d.moe?.K ?? 1 } = {}) {
+        if (this.mode === 'resident') {
+            for (const layer of this.layers) {
+                this.pool.set(layer, residentPool(this._loaded.get(layer), this.nExp));
+            }
+            this._loaded = null;
+            return this;
+        }
+        this.device.pushErrorScope?.('out-of-memory');
+        const g = this.g, nLayers = this.layers.size;
+        const regionBytes = this.wantRegion ? g.perExpert * this.nExp : 0;
+        const selBytes = this.rows * (this.d.moe?.K ?? K) * 4;
+        // Split what is left across the offloaded layers evenly: measurement found
+        // per-layer partitions within 0.6pt of a global LRU on real traces,
+        // and equal partitions keep the slot math simple.
+        const free = this.vramBytes - regionBytes - selBytes;
+        this.P = Math.min(this.nExp, Math.floor(free / nLayers / g.perExpert));
+        if (this.P < K) {
+            throw new Error(`expert VRAM budget leaves ${this.P} slots per layer `
+                + `(${nLayers} layers, region ${(regionBytes / 2 ** 20) | 0} MiB); `
+                + `a decode row routes K=${K}`);
+        }
+        for (const layer of this.layers) {
+            this.pool.set(layer, new LayerPool(this.device, g, this.P));
+        }
+        if (this.wantRegion) {
+            this.region = { layer: -1, ids: null };
+            for (const part of PARTS) {
+                this.region[part] = sliceTable(this.device, g.slices[part], this.nExp);
+            }
+        }
+        // STORAGE|COPY_DST|COPY_SRC; the Runner writeBuffers the remap here.
+        this.selSlots = makeStorage(this.device, selBytes);
+        if (this.mode === 'disk') {
+            this.t1 = new ExpertT1(this.device, {
+                bytes: this.disk?.t1Bytes ?? 0, slotBytes: g.recBytes,
+                reserve: Math.max(16, 2 * K),
+            });
+            this.ring = new StageRing(this.device, {
+                slotBytes: g.recBytes, slots: this.disk?.ringSlots ?? 32,
+            });
+        }
+        this._oom = this.device.popErrorScope?.() ?? null;
+        return this;
+    }
+
+    // Resolves once build()'s allocations are known good; throws on OOM.
+    async checkAlloc() {
+        const oom = await this._oom;
+        if (oom) throw new Error(`expert store: GPU out of memory allocating the pools `
+            + `(${oom.message || 'out of memory'})`);
+    }
+
+    // --- Introspection ---
+
+    pools(layer) {
+        return this.pool.get(layer).pools();
+    }
+
+    // The region's tables, bound with the pass's original selection: it holds
+    // experts at their own ids.
+    regionTables() {
+        const r = this.region;
+        return { gate: r.gate, up: r.up, down: r.down, P: this.nExp };
+    }
+
+    held(layer) {
+        return this.layers.has(layer);
+    }
+
+    get bytes() {
+        let vram = 0;
+        for (const p of this.pool.values()) vram += p.bytes?.() ?? 0;
+        if (this.region) vram += this.g.perExpert * this.nExp;
+        if (this.selSlots) vram += this.selSlots.size ?? 0;
+        return { vram, ram: this.parkedBytes + (this.t1?.bytes ?? 0) + (this.ring?.bytes ?? 0) };
+    }
+
+    // --- Run-time: the cut ---
+
+    // The distinct experts a selection names, in selection order (small K*T).
+    _distinct(sel) {
+        return [...new Set(sel)];
+    }
+
+    // Disk layers: read what plan() will miss, before it plans. Called after
+    // the cut's encoder is submitted (the Runner's contract) — which is why
+    // this is where T1 evicts to refill its mapped-free reserve and the ring
+    // recycles last cut's slots: nothing submitted from here on reads them.
+    // Computes exactly the set plan() computes (no LRU state changes between).
+    async prepare(layer, sel, T, K) {
+        if (this.mode !== 'disk') return 0;
+        if (!this.attached.has(layer)) throw new Error(`layer ${layer} is not ingested`);
+        this.t1.flush();
+        this.ring.recycle();
+        this._staged = null;
+        const p = this.pool.get(layer);
+        const uniq = this._distinct(sel);
+        const wide = uniq.length > this.P;
+        // Pool path: misses not already in a slot; either path: skip what T1
+        // holds (plan() copies those from their slots). find(…, false): the
+        // SLRU touch happens once, in plan()'s order.
+        const ids = (wide ? uniq : uniq.filter((e) => p.slotOf[e] < 0))
+            .filter((e) => this.t1.find(this._key(layer, e), false) < 0);
+        const t = performance.now?.() ?? 0;
+        const bytes = new Map();
+        await Promise.all(ids.map(async (e) => bytes.set(e, await this.disk.reader.read(layer, e))));
+        this.counts.diskReads += ids.length;
+        this.counts.diskBytes += ids.length * this.g.recBytes;
+        this.counts.diskWaitMs += (performance.now?.() ?? 0) - t;
+        if (wide) {
+            // The region is filled here by queue.writeBuffer: it lands in
+            // queue order — after everything already submitted, before the
+            // encoder plan() records on. T1 hits are copied in plan() instead.
+            // Region reads use T1 but admit nothing (a prompt's burst of
+            // experts must not evict the decode set).
+            for (const [e, b] of bytes) this._writeRegionExpert(e, b);
+            this._staged = { layer, region: new Set(ids) };
+            this.counts.regionLoads++;
+            this.counts.regionBytes += ids.length * this.g.recBytes;
+        } else {
+            // Pool misses stage through the ring when a mapped slot is free;
+            // plan() copies out of it. A full ring falls back to writeBuffer —
+            // correct, only slower.
+            for (const b of bytes.values()) b.gpu = this.ring.put(b);
+            this.ring.seal();
+            this._staged = { layer, bytes };
+        }
+        return ids.length;
+    }
+
+    // Place the experts a pass routed and return how the kernels should read
+    // them: `{ remap }` of slot ids for the pool buffers, or `{ region: true }`
+    // when the pass is wider than the pool — the caller then binds
+    // regionTables() with the original selection. `enc` is the open command
+    // encoder the fill copies are recorded on, so they land before the pass
+    // that reads them is submitted.
+    plan(enc, layer, sel, T, K) {
+        const p = this.pool.get(layer);
+        if (this.mode === 'resident') {
+            // The remap is the identity: sel already holds expert ids and the
+            // pool holds every expert at its own id.
+            return { remap: sel };
+        }
+        const distinct = this._distinct(sel);
+        if (this.region && distinct.length > this.P) {
+            this._toRegion(enc, layer, distinct);
+            this._staged = null;
+            return { region: true };
+        }
+        const t0 = this.counts.steps++;
+        // Hits first, so a victim is never one of this step's own experts.
+        for (const e of distinct) {
+            const slot = p.slotOf[e];
+            if (slot >= 0) { p.used[slot] = this.counts.steps; this.counts.poolHits++; }
+        }
+        for (const e of distinct) {
+            if (p.slotOf[e] >= 0) continue;
+            const slot = this._victim(p, t0);
+            if (slot < 0) throw new Error(`expert pool for layer ${layer} too small `
+                + `for ${distinct.length} distinct experts (P=${p.P}, no region)`);
+            this._fill(enc, layer, p, slot, e);
+            this.counts.poolMisses++;
+        }
+        this._staged = null;
+        // The remap: a fresh Uint32Array of slot ids for every (row, slot).
+        const remap = new Uint32Array(T * K);
+        for (let i = 0; i < T * K; i++) remap[i] = p.slotOf[sel[i]];
+        return { remap };
+    }
+
+    // The least-recently-used slot whose expert this step has not touched, or
+    // a free slot. Returns -1 only when P < the step's distinct count.
+    _victim(p, t0) {
+        let victim = -1, oldest = Infinity;
+        for (let s = 0; s < p.P; s++) {
+            if (p.expOf[s] < 0) return s;
+            if (p.used[s] <= t0 && p.used[s] < oldest) { oldest = p.used[s]; victim = s; }
+        }
+        return victim;
+    }
+
+    // Copy expert `e`'s slices into pool slot `slot` from wherever it lives —
+    // the parked record, a T1 slot, a ring slot — or write staged bytes with
+    // queue.writeBuffer (which lands before `enc` runs). A staged pool miss is
+    // T1's admission point (admit-on-second-miss; never from the region path).
+    _fill(enc, layer, p, slot, e) {
+        const src = this._source(layer, e, true);
+        for (const part of PARTS) {
+            const sl = this.g.slices[part], dst = p[part];
+            this._landSlice(enc, src, sl, dst, slot * sl.size, slot * sl.scalesSize);
+        }
+        const old = p.expOf[slot];
+        if (old >= 0) p.slotOf[old] = -1;
+        p.expOf[slot] = e;
+        p.slotOf[e] = slot;
+        p.used[slot] = this.counts.steps;
+    }
+
+    // Where expert `e`'s record bytes are right now. `admit` is true only on
+    // the pool-fill path: a staged read may enter T1 there (and only there).
+    _source(layer, e, admit) {
+        if (this.mode === 'ram') {
+            const seg = this.parked.get(layer)?.find((s) => e >= s.e0 && e < s.e0 + s.n);
+            if (!seg) throw new Error(`layer ${layer} expert ${e}: not parked`);
+            return { buf: seg.buf, base: (e - seg.e0) * this.g.recBytes };
+        }
+        const key = this._key(layer, e), T = this.t1;
+        const b = this._staged?.layer === layer ? this._staged.bytes?.get(e) : null;
+        if (!b) {
+            const s = T.find(key);                 // the once-per-plan touch
+            if (s < 0) throw new Error(`layer ${layer} expert ${e}: not prepared`);
+            this.counts.t1Hits++;
+            return { buf: T.buf(s), base: 0 };
+        }
+        if (admit && T.wants(key)) {
+            const slot = T.take(key);
+            if (slot) {
+                slot.view.set(b);
+                const buf = T.commit(slot.s, key);
+                this.counts.t1Admits++;
+                return { buf, base: 0 };
+            }
+        }
+        if (b.gpu) return { buf: b.gpu.buf, base: b.gpu.off };
+        return { bytes: b };
+    }
+
+    // One slice of a record into a destination table: a GPU copy from a
+    // record-shaped source, or a writeBuffer of staged bytes.
+    _landSlice(enc, src, sl, dst, dOff, sOff) {
+        const ds = sl.q8 ? q8Of(dst).scales : null;
+        if (src.buf) {
+            enc.copyBufferToBuffer(src.buf, src.base + sl.offset, dst, dOff, sl.size);
+            if (ds) enc.copyBufferToBuffer(src.buf, src.base + sl.scalesOff, ds, sOff, sl.scalesSize);
+            return;
+        }
+        this.device.queue.writeBuffer(dst, dOff, src.bytes.subarray(sl.offset, sl.offset + sl.size));
+        if (ds) this.device.queue.writeBuffer(ds, sOff,
+            src.bytes.subarray(sl.scalesOff, sl.scalesOff + sl.scalesSize));
+    }
+
+    // Fill the region with a wide pass's distinct experts at their own ids.
+    // Disk-staged bytes already landed by writeBuffer in prepare(); what is
+    // left here is parked copies (mode 'ram') and T1 hits (mode 'disk').
+    _toRegion(enc, layer, distinct) {
+        const done = this._staged?.layer === layer ? this._staged.region : null;
+        for (const e of distinct) {
+            if (done?.has(e)) continue;
+            const src = this._source(layer, e, false);
+            for (const part of PARTS) {
+                const sl = this.g.slices[part];
+                this._landSlice(enc, src, sl, this.region[part], e * sl.size, e * sl.scalesSize);
+            }
+        }
+        this.region.layer = layer;
+        if (this.mode === 'ram') {
+            this.counts.regionLoads++;
+            this.counts.regionBytes += distinct.length * this.g.recBytes;
+        }
+    }
+
+    // The region write path for disk reads: slices of the staged record into
+    // the region tables by queue.writeBuffer (see prepare()).
+    _writeRegionExpert(e, bytes) {
+        for (const part of PARTS) {
+            const sl = this.g.slices[part], dst = this.region[part];
+            this.device.queue.writeBuffer(dst, e * sl.size,
+                bytes.subarray(sl.offset, sl.offset + sl.size));
+            if (sl.q8) this.device.queue.writeBuffer(q8Of(dst).scales, e * sl.scalesSize,
+                bytes.subarray(sl.scalesOff, sl.scalesOff + sl.scalesSize));
+        }
+    }
+
+    _key(layer, e) {
+        return layer * this.nExp + e;
+    }
+
+    reset() {
+        this.counts = freshCounts();
+    }
+
+    destroy() {
+        for (const p of this.pool.values()) {
+            for (const part of PARTS) { q8Of(p[part])?.scales.destroy(); p[part].destroy?.(); }
+        }
+        for (const segs of this.parked.values()) for (const s of segs) s.buf.destroy();
+        if (this.region) for (const part of PARTS) {
+            q8Of(this.region[part])?.scales.destroy();
+            this.region[part].destroy();
+        }
+        this.selSlots?.destroy();
+        this.t1?.destroy();
+        this.ring?.destroy();
+    }
+}
+
+function freshCounts() {
+    return { steps: 0, moeCuts: 0, cutMs: 0, poolHits: 0, poolMisses: 0,
+             regionLoads: 0, regionBytes: 0, t1Hits: 0, t1Admits: 0,
+             diskReads: 0, diskBytes: 0, diskWaitMs: 0 };
+}
+
+// A resident "pool": the loaded tables themselves, addressed by expert id.
+// Exposes the LayerPool surface plan()/pools() use so the resident and
+// offloaded paths share one shape.
+function residentPool(tables, nExp) {
+    return {
+        P: nExp,
+        slotOf: identityMap(nExp),
+        pools: () => ({ gate: tables.gate, up: tables.up, down: tables.down, P: nExp }),
+        bytes: () => 0,            // counted as weights by the loader, not here
+    };
+}
+
+const identityMap = (n) => { const a = new Int32Array(n); for (let i = 0; i < n; i++) a[i] = i; return a; };
+
+// --- T1: a host-RAM cache of disk experts ---
+//
+// One expert record per slot buffer (MAP_WRITE|COPY_SRC: upload heap, system
+// RAM; the copy engine pulls a slot into a pool slot as it does a parked
+// record). A pool miss on a disk layer is served from here with GPU copies,
+// and only a T1 miss reads the file.
+//
+// Slot states:
+//   free     mapped, empty: the CPU may write an expert into it
+//   full     unmapped, holds one expert: a copy source for the GPU
+//   mapping  evicted, mapAsync(WRITE) pending: unusable until free again
+//   dead     a map rejected (device trouble): never reused
+//
+// A mapped buffer may not be used by submitted commands, and mapAsync waits
+// for work already submitted against the buffer. So the CPU writes only into
+// free slots and unmaps at once (commit), and eviction — full back to free —
+// happens only in flush(), which the store calls once everything encoded so
+// far is submitted. plan() never evicts: a slot it copies from stays full
+// until the next flush, so nothing the step reads is unmapped under it.
+//
+// Replacement is segmented LRU with admit-on-second-miss: 20% probation, 80%
+// protected; a first miss leaves only a ghost-list key, so a burst of one-off
+// experts (a long prompt's tail) cannot evict the hot decode set — but while
+// the cache still has slots it never used, every miss is admitted. A hit in
+// probation promotes; protected overflow demotes its least recent back to
+// probation. The victim is probation's least recent, else protected's. Both
+// segments and the ghost list ride JS Map insertion order.
+export class ExpertT1 {
+    constructor(device, { bytes, slotBytes, reserve = 16, protectedShare = 0.8 }) {
+        this.device = device;
+        this.slotBytes = Math.ceil(slotBytes / 256) * 256;
+        this.cap = Math.max(0, Math.floor((bytes > 0 ? bytes : 0) / this.slotBytes));
+        this.reserve = Math.max(0, Math.min(reserve, Math.floor(this.cap / 4)));
+        this.protCap = Math.max(1, Math.floor(this.cap * protectedShare));
+        this.slots = [];                   // { buf, state, key, view }
+        this.of = new Map();               // key -> slot index (full slots)
+        this.prob = new Map();             // probation, least recent first
+        this.prot = new Map();             // protected, least recent first
+        this.ghost = new Map();            // first-miss keys, at most cap
+        this.freeIdx = [];
+        this.pending = 0;                  // slots in 'mapping'
+        this.stats = { hits: 0, admits: 0, skips: 0, noSlot: 0, evicts: 0 };
+    }
+
+    get bytes() {
+        return this.slots.length * this.slotBytes;
+    }
+
+    // The slot holding `key`, or -1. `touch` records the SLRU use — call with
+    // false for a peek (prepare() filters without touching; plan() touches
+    // once, in its own order).
+    find(key, touch = true) {
+        const s = this.of.get(key);
+        if (s === undefined) return -1;
+        if (touch) {
+            this.stats.hits++;
+            if (this.prob.has(key)) { this.prob.delete(key); this._protect(key); }
+            else { this.prot.delete(key); this.prot.set(key, true); }
+        }
+        return s;
+    }
+
+    _protect(key) {
+        this.prot.set(key, true);
+        while (this.prot.size > this.protCap) {
+            const lru = this.prot.keys().next().value;
+            this.prot.delete(lru);
+            this.prob.set(lru, true);      // demoted to probation's most recent
+        }
+    }
+
+    // Would a miss on `key` be cached? Mutating: a refusal records the first
+    // miss in the ghost list — call exactly once per miss. The ghost entry
+    // stays until commit() caches the key, so a second miss that finds no
+    // free slot keeps its credit.
+    wants(key) {
+        if (this.cap === 0) return false;
+        if (this.slots.length < this.cap || this.ghost.has(key)) return true;
+        this.ghost.delete(key);
+        this.ghost.set(key, true);
+        if (this.ghost.size > this.cap) this.ghost.delete(this.ghost.keys().next().value);
+        this.stats.skips++;
+        return false;
+    }
+
+    // A free mapped slot to write `key` into, or null (a burst of misses
+    // faster than mapAsync returns — the caller writeBuffers instead, and the
+    // expert is not cached).
+    take(key) {
+        if (this.of.has(key)) throw new Error(`T1 already holds ${key}`);
+        let s = this.freeIdx.pop();
+        if (s === undefined) {
+            if (this.slots.length >= this.cap) { this.stats.noSlot++; return null; }
+            s = this.slots.length;
+            const buf = makeUpload(this.device, this.slotBytes);
+            this.slots.push({ buf, state: 'free', key: -1,
+                              view: new Uint8Array(buf.getMappedRange()) });
+        }
+        const S = this.slots[s];
+        if (S.state !== 'free' || !S.view) throw new Error(`T1 slot ${s} is ${S.state}`);
+        return { s, view: S.view };
+    }
+
+    // Seal a written slot: unmap (the GPU may copy from it now), index it,
+    // admit into probation as most recent.
+    commit(s, key) {
+        const S = this.slots[s];
+        S.buf.unmap();
+        S.view = null;
+        S.state = 'full';
+        S.key = key;
+        this.of.set(key, s);
+        this.prob.set(key, true);
+        this.ghost.delete(key);
+        this.stats.admits++;
+        return S.buf;
+    }
+
+    buf(s) {
+        return this.slots[s].buf;
+    }
+
+    // The only evictor. Refill the mapped-free reserve (in-flight maps count
+    // toward it, so one flush does not over-evict); never evict while the
+    // cache is still growing into never-used slots.
+    flush() {
+        if (this.slots.length < this.cap) return 0;
+        let n = 0;
+        while (this.freeIdx.length + this.pending < this.reserve) {
+            const key = this.prob.size ? this.prob.keys().next().value
+                      : this.prot.size ? this.prot.keys().next().value : undefined;
+            if (key === undefined) break;
+            this.prob.delete(key);
+            this.prot.delete(key);
+            const s = this.of.get(key), S = this.slots[s];
+            this.of.delete(key);
+            S.state = 'mapping';
+            S.key = -1;
+            this.pending++;
+            n++;
+            this.stats.evicts++;
+            S.buf.mapAsync(GPUMapMode.WRITE).then(() => {
+                if (S.state !== 'mapping') return;       // destroy() got here
+                this.pending--;
+                S.view = new Uint8Array(S.buf.getMappedRange());
+                S.state = 'free';
+                this.freeIdx.push(s);
+            }, () => {
+                if (S.state === 'mapping') { this.pending--; S.state = 'dead'; }
+            });
+        }
+        return n;
+    }
+
+    counts() {
+        const c = { free: 0, full: 0, mapping: 0, dead: 0 };
+        for (const s of this.slots) c[s.state]++;
+        return c;
+    }
+
+    destroy() {
+        for (const s of this.slots) {
+            s.state = 'dead';
+            try { s.buf.destroy(); } catch { /* mapped or lost */ }
+        }
+        this.of.clear(); this.prob.clear(); this.prot.clear(); this.ghost.clear();
+        this.freeIdx.length = 0;
+        this.pending = 0;
+    }
+}
+
+// --- The staging ring ---
+//
+// A ring of mapped upload buffers for disk reads: the bytes of an expert are
+// written into a mapped slot on the CPU, the slot is unmapped (seal), and
+// plan() records copyBufferToBuffer from it in the same encoder as the
+// kernels — in place of one queue.writeBuffer per slice, which goes through
+// the browser's upload path one write at a time. One slot holds one
+// expert record.
+//
+// The round contract:
+//   recycle()   sealed slots from earlier rounds start mapping again (not
+//               awaited: a slot returns when the GPU is done copying from
+//               it). Caller's contract: every encoder that copies from them
+//               has been submitted by now.
+//   put(bytes)  a free mapped slot, or null — the caller then writeBuffers
+//               the bytes: correct, only slower.
+//   seal()      unmap this round's written slots; encoders submitted from
+//               here on may copy from them.
+export class StageRing {
+    constructor(device, { slotBytes, slots = 32 }) {
+        this.device = device;
+        this.slotBytes = Math.ceil(slotBytes / 4) * 4;
+        this.slots = Array.from({ length: Math.max(0, slots) }, () => {
+            const buf = makeUpload(device, this.slotBytes);
+            return { buf, state: 'free', view: new Uint8Array(buf.getMappedRange()) };
+        });
+        this.stats = { puts: 0, full: 0 };
+    }
+
+    get bytes() {
+        return this.slots.length * this.slotBytes;
+    }
+
+    recycle() {
+        for (const s of this.slots) {
+            if (s.state !== 'sealed') continue;
+            s.state = 'mapping';
+            s.buf.mapAsync(GPUMapMode.WRITE).then(() => {
+                if (s.state !== 'mapping') return;
+                s.view = new Uint8Array(s.buf.getMappedRange());
+                s.state = 'free';
+            }, () => { s.state = 'lost'; });
+        }
+    }
+
+    put(bytes) {
+        const s = this.slots.find((x) => x.state === 'free');
+        if (!s) { this.stats.full++; return null; }
+        s.view.set(bytes);
+        s.state = 'filled';
+        this.stats.puts++;
+        return { buf: s.buf, off: 0 };
+    }
+
+    seal() {
+        for (const s of this.slots) {
+            if (s.state !== 'filled') continue;
+            s.buf.unmap();
+            s.view = null;
+            s.state = 'sealed';
+        }
+    }
+
+    destroy() {
+        for (const s of this.slots) {
+            s.state = 'lost';
+            try { s.buf.destroy(); } catch { /* mapped or lost */ }
+        }
+    }
+}

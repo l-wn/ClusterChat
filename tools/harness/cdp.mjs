@@ -15,7 +15,7 @@
 // Use Playwright if those are needed.
 
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, accessSync, constants } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, accessSync, constants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, delimiter } from 'node:path';
 import WebSocket from 'ws';
@@ -68,8 +68,21 @@ export function chromeBinary(env = process.env) {
         + 'Install one, or set CHROME to the binary.');
 }
 
-export async function launch({ port = 0, verbose = false } = {}) {
-    const profile = mkdtempSync(join(tmpdir(), 'clusterchat-harness-'));
+// `profile`: a caller-provided user-data-dir, kept across runs (so OPFS —
+// e.g. a big model's ingested experts — survives; the caller owns cleanup).
+// By default a temp profile is made and removed with the browser.
+export async function launch({ port = 0, verbose = false, profile = null } = {}) {
+    const keepProfile = !!profile;
+    profile ??= mkdtempSync(join(tmpdir(), 'clusterchat-harness-'));
+    mkdirSync(profile, { recursive: true });
+    // A reused profile from a crashed/killed run leaves Chrome's singleton
+    // lock behind (its socket lived in /tmp, cleared on reboot). A fresh
+    // Chrome then attaches to the dead instance and never gives the page a JS
+    // context ("Cannot find default execution context"). Clear them — safe
+    // when no Chrome is running on this profile, which the caller guarantees.
+    if (keepProfile) for (const f of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+        try { rmSync(join(profile, f), { force: true }); } catch { /* absent */ }
+    }
     const chrome = spawn(chromeBinary(), [
         ...FLAGS,
         `--remote-debugging-port=${port}`,
@@ -89,7 +102,7 @@ export async function launch({ port = 0, verbose = false } = {}) {
     // caller's cleanup may not run.
     const reap = () => {
         try { process.kill(-chrome.pid, 'SIGKILL'); } catch { /* already gone */ }
-        try { rmSync(profile, { recursive: true, force: true }); } catch { /* ditto */ }
+        if (!keepProfile) { try { rmSync(profile, { recursive: true, force: true }); } catch { /* ditto */ } }
     };
     process.once('exit', reap);
     for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {

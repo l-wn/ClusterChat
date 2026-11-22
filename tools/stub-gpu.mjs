@@ -18,7 +18,7 @@
 
 import { positions, blockRange } from '../web/split.js';
 
-globalThis.GPUMapMode = { READ: 1 };
+globalThis.GPUMapMode = { READ: 1, WRITE: 2 };
 globalThis.GPUBufferUsage = { STORAGE: 1, COPY_DST: 2, COPY_SRC: 4, MAP_READ: 8, UNIFORM: 16,
                               QUERY_RESOLVE: 512 };
 

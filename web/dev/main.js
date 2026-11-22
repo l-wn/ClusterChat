@@ -18,6 +18,7 @@ import { DIMS, adapterLabel } from '../model/kernels.js';
 import { runAllTests } from './kernels.test.js';
 import { runSpecTests } from './spec.test.js';
 import { runBatchTests } from './batch.test.js';
+import { runExpertTests } from './experts.test.js';
 import { runMtpTests } from './mtp.test.js';
 import { benchKernels, benchForward, formatRows, formatForward, benchRows, formatRowsBench } from './bench.js';
 import { smokeForward } from './smoke.js';
@@ -142,6 +143,11 @@ const DECODE_STEPS_OVERRIDE = new URLSearchParams(location.search).get('decodeSt
 // decode check's wall-clock time roughly in proportion.
 const WINDOW_OVERRIDE = new URLSearchParams(location.search).get('window');
 
+// ?tolscale=8 relaxes the streaming verifier's diagnostic tolerances (see
+// verify.js): for the tiny random-init oracle fixtures, whose int8-KV
+// difference from HF exceeds the trained-checkpoint tolerances by design.
+const TOLSCALE = new URLSearchParams(location.search).get('tolscale');
+
 // ?bench runs the microbenchmarks. `?bench=1` uses the checkpoint's dims.
 // `?bench=2048x24x32x8x128x8192x128256` benchmarks a shape without downloading
 // weights (hidden × n_layer × n_heads × n_kv × head_dim × ffn × vocab). The
@@ -258,6 +264,7 @@ async function main(device) {
     logRows('speculative decoding (bitwise against plain decoding)', (await runSpecTests(device)).rows);
     logRows('MTP draft head (plumbing, random weights)', (await runMtpTests(device)).rows);
     logRows('batching (bitwise against one job at a time)', (await runBatchTests(device)).rows);
+    logRows('expert offload (bitwise against resident)', (await runExpertTests(device)).rows);
 
     // Runs before the smoke test and the weights: the bench builds its own
     // fixture.
@@ -303,6 +310,7 @@ async function main(device) {
             { dtype: d.dtype ?? 'f32',
               maxDecodeSteps: DECODE_STEPS_OVERRIDE ? Number(DECODE_STEPS_OVERRIDE) : 20,
               blockWindow: WINDOW_OVERRIDE ? Number(WINDOW_OVERRIDE) : 8,
+              tolScale: TOLSCALE ? Number(TOLSCALE) : 1,
               onProgress: (msg) => logSameLine(`  ${msg}`) });
         const verifyOk = logRows(
             `streaming oracle verification, prompt ${JSON.stringify(oracle.tokens.prompt)}`, v.rows);

@@ -218,6 +218,17 @@ export const costDims = (m) => ({
         keyDim:   m.linear_num_key_heads * m.linear_key_head_dim,
         valueDim: m.linear_num_value_heads * m.linear_value_head_dim,
     } : undefined),
+    // The MoE FFN's widths, for formulaWeightBytes(): loader.js's `moe` or
+    // the manifest's moe_* fields. Absent on a dense checkpoint.
+    moe: m.moe ?? (m.moe_num_experts ? {
+        nExp:        m.moe_num_experts,
+        K:           m.moe_top_k,
+        inter:       m.moe_intermediate_size,
+        sharedInter: m.moe_shared_expert_intermediate_size ?? 0,
+        sharedGate:  !!m.moe_shared_gate,
+        layers:      new Set(m.moe_layers
+                         ?? Array.from({ length: m.n_layer }, (_, i) => i)),
+    } : undefined),
     // For endBytes(): the embedding and LM head tables.
     vocab:        m.vocab,
     tied_lm_head: m.tied_lm_head,
@@ -249,8 +260,13 @@ export function storedBytes(m) {
     const blocks = Array.from({ length: m.n_layer },
         (_, i) => fileBytes(m, `block_${String(i).padStart(2, '0')}.bin`));
     if (blocks.some((b) => !b)) return undefined;
+    // A MoE block's routed expert tables live in their own file, priced
+    // separately so an offloading peer can subtract them (0 elsewhere).
+    const experts = Array.from({ length: m.n_layer },
+        (_, i) => m.experts?.[`block_${String(i).padStart(2, '0')}`]?.size ?? 0);
     return {
         blocks,
+        experts,
         wte:     tensor('client.bin', 'wte'),
         norm:    tensor('client.bin', 'norm'),
         // 0, not undefined: a tied checkpoint has no lm_head.bin.
@@ -279,9 +295,9 @@ export function storedBytes(m) {
 // A fallback: blockWeightBytes() prefers the file sizes from storedBytes()
 // when the manifest lists them. The embedding table is a position of its own
 // (endBytes()) and is not counted here.
-function formulaWeightBytes(d, kind) {
+function formulaWeightBytes(d, kind, index = null) {
     const H = d.hidden, kv = d.n_kv_heads * d.head_dim, qDim = d.n_heads * d.head_dim;
-    const ffn = d.ffn * H * 3 + H * 2;
+    const ffn = ffnWeights(d, index);
     const hybrid = new Set(d.layer_types ?? []).size > 1;
     if (kind === 'linear_attention' && d.linear) {
         const { nV, K4, keyDim, valueDim } = d.linear;
@@ -289,6 +305,19 @@ function formulaWeightBytes(d, kind) {
             + (keyDim * 2 + valueDim) * K4 + ffn) * (d.bytes ?? 4);
     }
     return (qDim * H * (hybrid ? 3 : 2) + kv * H * 2 + ffn) * (d.bytes ?? 4);
+}
+
+// The FFN's weights (in weight counts, not bytes): the dense SwiGLU, or on a
+// MoE block the router, the shared expert and every routed expert's three
+// tables. With no index, a MoE checkpoint prices the routed form — the mean a
+// claim is sized by, and exact when every layer routes (moe_layers usually
+// names them all).
+function ffnWeights(d, index = null) {
+    const H = d.hidden, m = d.moe;
+    const moe = m && (index == null || m.layers?.has(index));
+    if (!moe) return d.ffn * H * 3 + H * 2;
+    const nExpS = m.nExp + (m.sharedGate ? 1 : 0);
+    return nExpS * H + 3 * m.sharedInter * H + m.nExp * 3 * m.inter * H + H * 2;
 }
 
 // One block's weights. `index` selects a block, `kind` a kind of block. With
@@ -301,13 +330,16 @@ export function blockWeightBytes(d, { index, kind } = {}) {
     const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
     const stored = d.stored?.blocks;
     if (stored) {
-        if (index != null) return stored[index];
-        const of = kind ? stored.filter((_, i) => kindOf(i) === kind) : stored;
-        if (of.length) return mean(of);
+        // A MoE block's weights are its resident file plus its experts file.
+        const ex = d.stored.experts;
+        const total = (i) => stored[i] + (ex?.[i] ?? 0);
+        if (index != null) return total(index);
+        const idxs = stored.map((_, i) => i).filter((i) => !kind || kindOf(i) === kind);
+        if (idxs.length) return mean(idxs.map(total));
     }
-    if (index != null) return formulaWeightBytes(d, kindOf(index));
+    if (index != null) return formulaWeightBytes(d, kindOf(index), index);
     if (kind || !kinds?.length) return formulaWeightBytes(d, kind ?? 'full_attention');
-    return mean(kinds.map((k) => formulaWeightBytes(d, k)));
+    return mean(kinds.map((k, i) => formulaWeightBytes(d, k, i)));
 }
 
 // The fraction of blocks that keep a KV cache. 1 unless the checkpoint is
@@ -360,6 +392,32 @@ export function blockBytes(d, { nMax = DEFAULT_CTX, slots = SLOTS, sessions = SE
     const share = kind ? (kind === 'linear_attention' ? 0 : 1) : kvShare(d);
     return blockWeightBytes(d, { index, kind }) + kvRowBytes(d) * nMax * 2 * slots * share
         + (recurrentStateBytes(d) * (sessions + snaps) + replayLayerBytes(d) * spec) * (1 - share);
+}
+
+// The expert-file bytes of one block (`index`), or the mean over the model
+// (how a claim is priced before its blocks are known). This is the part of a
+// MoE block an offloading peer moves out of VRAM. 0 on a dense model.
+export function expertFileBytes(d, index = null) {
+    const ex = d.stored?.experts;
+    if (ex) {
+        if (index != null) return ex[index] ?? 0;
+        return ex.reduce((a, b) => a + b, 0) / ex.length;
+    }
+    const m = d.moe;
+    if (!m) return 0;
+    const per = m.nExp * 3 * m.inter * d.hidden * (d.bytes ?? 4);
+    if (index != null) return (m.layers?.has(index) ?? true) ? per : 0;
+    return per * (m.layers?.size ?? d.n_layer) / d.n_layer;
+}
+
+// One held block's cost for a peer that offloads its routed experts
+// (experts.js): the resident price minus the experts file the store parks in
+// host RAM or disk. The slot pool and region the store allocates instead are
+// a fixed reservation the capacity budget subtracts once, not a per-block
+// term. Peer-local pricing only — the server keeps conservative resident
+// pricing, so no protocol change.
+export function offloadBlockBytes(d, opts = {}) {
+    return blockBytes(d, opts) - expertFileBytes(d, opts.index ?? null);
 }
 
 // What holding the MTP draft head costs, apart from its scratch: its file,

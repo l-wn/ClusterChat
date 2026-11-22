@@ -65,6 +65,20 @@ console.log('\nand defaults every one it is not given');
     eq('relayed by default', args.relayOnly, true);
 }
 
+console.log('\nserve() forwards the expert-offload knob to the worker whole');
+{
+    const { cmd } = stubWorker();
+    const engine = new EngineClient({ wire: 'bc' });
+    const experts = { mode: 'disk', ramBytes: 8 * 2 ** 30, vramBytes: 2 ** 30 };
+    await engine.connect({});
+    await engine.serve({ blocks: 2, experts });
+    const args = cmd('serve');
+    eq('blocks', args.blocks, 2);
+    eq('the offload mode', args.experts.mode, 'disk');
+    eq('its RAM pledge', args.experts.ramBytes, 8 * 2 ** 30);
+    eq('its VRAM budget', args.experts.vramBytes, 2 ** 30);
+}
+
 console.log('\nevery scalar the worker mirrors is readable through engine.net');
 {
     stubWorker();

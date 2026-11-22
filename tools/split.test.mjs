@@ -786,5 +786,48 @@ console.log('\nshared prefixes: the slot count a mesh chooses');
         blockBytes(d, { snaps: 48, index: 3 }), blockBytes(d, { snaps: 4, index: 3 }));
 }
 
+console.log('\nmoe: a block is priced with its experts');
+{
+    // A MoE block's weights are its resident file plus its experts file; the
+    // formula fallback prices the router (f32), the shared expert and every
+    // routed expert, so a claim sized before download does not overshoot.
+    const moeManifest = { ...SMOLLM2_135M, moe_num_experts: 8, moe_top_k: 2,
+        moe_intermediate_size: 64, moe_norm_topk: true,
+        moe_shared_expert_intermediate_size: 64, moe_shared_gate: true };
+    const dense = costDims(SMOLLM2_135M);
+    const moe = costDims(moeManifest);
+    const H = SMOLLM2_135M.hidden;
+    ok('costDims carries the moe widths', moe.moe?.nExp === 8 && moe.moe.inter === 64);
+    // dense FFN: 3*ffn*H; moe FFN: router (nExp+1 rows) + shared (3*64*H) +
+    // experts (8*3*64*H). Both formulas share the attention term.
+    eq('the formula swaps the FFN term for the routed one',
+        blockWeightBytes(moe) - blockWeightBytes(dense),
+        (9 * H + 3 * 64 * H + 8 * 3 * 64 * H - 3 * SMOLLM2_135M.ffn * H) * 4);
+
+    // Stored sizes: the experts file is charged with its block, and a dense
+    // layer in a MoE model (mlp_only_layers) is charged without one.
+    const files = {};
+    for (let i = 0; i < SMOLLM2_135M.n_layer; i++) {
+        files[`block_${String(i).padStart(2, '0')}.bin`] = [{ name: 'w', size: 1000 }];
+    }
+    files['client.bin'] = [{ name: 'wte', size: 500 }, { name: 'norm', size: 50 }];
+    const experts = {};
+    const moeLayers = Array.from({ length: SMOLLM2_135M.n_layer }, (_, i) => i)
+        .filter((i) => i !== 2);
+    for (const i of moeLayers) experts[`block_${String(i).padStart(2, '0')}`] =
+        { file: `block_${String(i).padStart(2, '0')}.experts.bin`, experts: 8,
+          record_bytes: 4096, align: 4096, size: 8 * 4096, slices: [] };
+    const stored = costDims({ ...moeManifest, moe_layers: moeLayers, files, experts });
+    eq('a moe block is its file plus its experts file',
+        blockWeightBytes(stored, { index: 0 }), 1000 + 8 * 4096);
+    eq('a dense layer in a moe model has no experts file',
+        blockWeightBytes(stored, { index: 2 }), 1000);
+    const { dimsFromManifest } = await import('../web/model/loader.js');
+    eq('the loader dims price like the manifest dims',
+        blockWeightBytes(dimsFromManifest({ ...moeManifest, vocab: 49152,
+            moe_layers: moeLayers, files, experts })),
+        blockWeightBytes(stored));
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

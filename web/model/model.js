@@ -12,6 +12,7 @@ import {
     qkScoresGQA, causalSoftmax, attnAVGQA, mergeHeads, addInplace, siluMul,
     sigmoidMul, causalConv1d, updateConvHistory, l2NormalizeHeads, gatedDeltaNetStep,
     copyF32, argmaxRows, roundF16,
+    moeRoute, moeGus, moeDnc, sigmoidScaleAdd,
 } from './kernels.js';
 import { recurrentStateBytes, replayLayerBytes, kvRowBytes, kvQB, SPEC_COLS } from '../split.js';
 
@@ -23,7 +24,7 @@ export function checkDims(d) {
     const problems = [];
     // Hybrid full-attention layers have n_heads*head_dim != hidden
     // (Qwen3.8-27B: 24*256 = 6144 vs 5120). o_proj maps qDim back to hidden.
-    if (!d.hybrid && d.n_heads * d.head_dim !== d.hidden)
+    if (!d.hybrid && !d.qkNorm && d.n_heads * d.head_dim !== d.hidden)
         problems.push(`n_heads*head_dim (${d.n_heads * d.head_dim}) != hidden (${d.hidden})`);
     if (d.hybrid && d.linear.nV % d.linear.nK !== 0)
         problems.push(`linear.nV (${d.linear.nV}) not divisible by linear.nK (${d.linear.nK})`);
@@ -36,6 +37,15 @@ export function checkDims(d) {
     // The int8 KV cache packs four values to a word, in blocks of kvQB().
     if (d.head_dim % 4 !== 0 || d.head_dim % kvQB(d) !== 0)
         problems.push(`head_dim (${d.head_dim}) must be a multiple of 4 and of ${kvQB(d)} for the KV cache`);
+    if (d.moe) {
+        // The MoE kernels read x and h as vec4 with no scalar fallback.
+        if (d.hidden % 4 !== 0)
+            problems.push(`hidden (${d.hidden}) must be a multiple of 4 for the MoE kernels' vec4 reads`);
+        if (d.moe.inter % 4 !== 0)
+            problems.push(`moe inter (${d.moe.inter}) must be a multiple of 4 for the MoE kernels' vec4 reads`);
+        if (!(d.moe.K >= 1) || d.moe.K > d.moe.nExp)
+            problems.push(`moe top-k (${d.moe.K}) must be in [1, ${d.moe.nExp}]`);
+    }
     return problems;
 }
 
@@ -389,9 +399,11 @@ export function makeScratch(device, d, T_max, N_max) {
         qNormed: makeStorage(device, T_max * qDim * F32),
         kNormed: makeStorage(device, T_max * kvDim * F32),
         attn:    makeStorage(device, T_max * H * F32),
-        gate:    makeStorage(device, T_max * d.ffn * F32),
-        up:      makeStorage(device, T_max * d.ffn * F32),
-        act:     makeStorage(device, T_max * d.ffn * F32),
+        // Wide enough for the dense MLP and, on a MoE checkpoint, the shared
+        // expert, which reuses these buffers at its own width.
+        gate:    makeStorage(device, T_max * ffnW(d) * F32),
+        up:      makeStorage(device, T_max * ffnW(d) * F32),
+        act:     makeStorage(device, T_max * ffnW(d) * F32),
         down:    makeStorage(device, T_max * H * F32),
         logits:  makeStorage(device, T_max * d.vocab * F32),    // [T, vocab]
 
@@ -404,6 +416,19 @@ export function makeScratch(device, d, T_max, N_max) {
         // rows of hidden state, whichever is larger.
         readback: makeReadback(device, Math.max(d.vocab, T_max * H) * F32),
     };
+
+    // MoE scratch, shared by every MoE layer: the router's logits, the top-K
+    // selection and weights, and every routed expert's intermediate rows.
+    // moeSel holds u32s; makeStorage sizes in bytes either way.
+    if (d.moe) {
+        const m = d.moe;
+        Object.assign(s, {
+            moeLogits: makeStorage(device, T_max * m.nExpS * F32),
+            moeSel:    makeStorage(device, T_max * m.K * F32),
+            moeW:      makeStorage(device, T_max * m.K * F32),
+            moeH:      makeStorage(device, T_max * m.K * m.inter * F32),
+        });
+    }
 
     // Gated DeltaNet scratch, shared by every linear_attention layer.
     // Allocated only when `d.linear` is set.
@@ -433,10 +458,20 @@ export function makeScratch(device, d, T_max, N_max) {
     return s;
 }
 
+// The widest row the gate/up/act scratch must hold: the dense MLP's, or the
+// shared expert's on a MoE checkpoint whose shared expert is wider.
+const ffnW = (d) => Math.max(d.ffn ?? 0, d.moe?.sharedInter ?? 0);
+
 // --- Forward pass ---
 
-// The SwiGLU MLP. The same in every block, for both attention kinds.
+// The FFN half of a block, for both attention kinds: the dense SwiGLU, or the
+// routed mixture-of-experts on a layer that carries a router.
 function ffnBlock(device, pass, d, L, s, T_new) {
+    if (L.router) {
+        moeFfnRoute(device, pass, d, L, s, T_new);
+        moeFfnExperts(device, pass, d, L, s, T_new);
+        return;
+    }
     const H = d.hidden;
     rmsnorm(device, pass, s.x, L.post_attention_layernorm, s.h, T_new, H, d.rms_eps);
 
@@ -445,6 +480,45 @@ function ffnBlock(device, pass, d, L, s, T_new) {
     siluMul(device, pass, s.gate, s.up, s.act, T_new * d.ffn);
     matmulNobias(device, pass, s.act, L.down_proj, s.down, T_new, d.ffn, H);
     addInplace(device, pass, s.x, s.down, T_new * H);
+}
+
+// The routing half of a MoE FFN: the post-attention norm, the router matmul
+// and the top-K pick. Exported separately from the experts half so a Runner
+// offloading a layer's experts can end its pass here, read the selection
+// back, and resume with moeFfnExperts on pool buffers and remapped slot ids.
+//
+// The router's output is [T, nExpS]: nExp expert logits, plus one trailing
+// shared-gate column when the checkpoint gates its shared expert (the
+// converter appends that row to the router, so one matmul produces both).
+export function moeFfnRoute(device, pass, d, L, s, T_new) {
+    const H = d.hidden, m = d.moe;
+    rmsnorm(device, pass, s.x, L.post_attention_layernorm, s.h, T_new, H, d.rms_eps);
+    matmulNobias(device, pass, s.h, L.router, s.moeLogits, T_new, H, m.nExpS);
+    moeRoute(device, pass, s.moeLogits, s.moeSel, s.moeW, T_new, m.nExp, m.K, m.nExpS, m.normTopk);
+}
+
+// The experts half: the routed experts' SwiGLU and weighted combine into s.x,
+// then the shared expert — a dense SwiGLU over the same normed input, scaled
+// by its sigmoid gate (a column of the router's logits) when the checkpoint
+// has one. `experts`/`sel` default to the resident tables and the routed
+// expert ids; an offloading Runner passes a pool's buffers and slot ids,
+// which run the identical arithmetic (see kernels.js, MoE FFN).
+export function moeFfnExperts(device, pass, d, L, s, T_new,
+                              experts = L.experts, sel = s.moeSel) {
+    const H = d.hidden, m = d.moe;
+    moeGus(device, pass, s.h, experts.gate, experts.up, sel, s.moeH, T_new, m.K, H, m.inter);
+    moeDnc(device, pass, s.moeH, experts.down, sel, s.moeW, s.x, T_new, m.K, m.inter, H);
+    if (L.shared_gate_proj) {
+        matmulNobias(device, pass, s.h, L.shared_gate_proj, s.gate, T_new, H, m.sharedInter);
+        matmulNobias(device, pass, s.h, L.shared_up_proj,   s.up,   T_new, H, m.sharedInter);
+        siluMul(device, pass, s.gate, s.up, s.act, T_new * m.sharedInter);
+        matmulNobias(device, pass, s.act, L.shared_down_proj, s.down, T_new, m.sharedInter, H);
+        if (m.sharedGate) {
+            sigmoidScaleAdd(device, pass, s.moeLogits, s.down, s.x, T_new, H, m.nExpS, m.nExp);
+        } else {
+            addInplace(device, pass, s.x, s.down, T_new * H);
+        }
+    }
 }
 
 // One session's attention for T_new rows of q/k/v (rows from 0): store K/V
@@ -492,7 +566,9 @@ function attend(device, pass, d, layer, cache, s, q, k, v, out, T_new, T_past) {
 // Q/K after projection, and partial rotary via d.rot_dim. o_proj's input width
 // is qDim (n_heads*head_dim), which is larger than H on those layers.
 export function fullBlock(device, pass, d, w, layer, cache, s, T_new, T_past) {
-    fullBlockSegs(device, pass, d, w, layer, [{ cache, T_past, n: T_new, rowOff: 0 }], s, null);
+    const segs = [{ cache, T_past, n: T_new, rowOff: 0 }];
+    fullBlockSegs(device, pass, d, w, layer, segs, s, null);
+    ffnBlock(device, pass, d, w.layers[layer], s, T_new);
 }
 
 // fullBlock over a batch (see blockSegs). Attention reads each session's own
@@ -536,8 +612,6 @@ function fullBlockSegs(device, pass, d, w, layer, segs, s, g) {
 
     matmulNobias(device, pass, attnIn, L.o_proj, s.attn, T_new, qDim, H);
     addInplace(device, pass, s.x, s.attn, T_new * H);
-
-    ffnBlock(device, pass, d, L, s, T_new);
 }
 
 // One Gated DeltaNet (linear_attention) block, Qwen3.8-27B's other layer kind.
@@ -654,8 +728,6 @@ function linearBlockSegs(device, pass, d, w, layer, segs, s, g) {
     siluMul(device, pass, s.linZ, s.gatedNorm, s.gatedFinal, T_new * nV * Dv);
     matmulNobias(device, pass, s.gatedFinal, L.out_proj, s.linAttnOut, T_new, valueDim, H);
     addInplace(device, pass, s.x, s.linAttnOut, T_new * H);
-
-    ffnBlock(device, pass, d, L, s, T_new);
 }
 
 // --- The MTP draft head (Qwen3.8 multi-token prediction) ---
@@ -749,10 +821,25 @@ export function block(device, pass, d, w, layer, cache, s, T_new, T_past, spec =
 // row the bits of a one-row call, so every row is the one its session gets
 // alone. One segment runs exactly block()'s dispatches and needs no `g`.
 export function blockSegs(device, pass, d, w, layer, segs, s, g) {
+    blockAttnSegs(device, pass, d, w, layer, segs, s, g);
+    ffnBlock(device, pass, d, w.layers[layer], s, rowsOf(segs));
+    blockRound(device, pass, d, s, rowsOf(segs));
+}
+
+// The attention half of one block over a batch — everything before the FFN.
+// Split out so a Runner offloading a MoE layer's experts can record this and
+// moeFfnRoute, end its pass to read the selection back, and resume with
+// moeFfnExperts and blockRound: this module stays the only place that knows a
+// block's dispatch order.
+export function blockAttnSegs(device, pass, d, w, layer, segs, s, g) {
     const kind = w.layers[layer].kind ?? 'full_attention';
     if (kind === 'linear_attention') linearBlockSegs(device, pass, d, w, layer, segs, s, g);
     else fullBlockSegs(device, pass, d, w, layer, segs, s, g);
-    roundF16(device, pass, s.x, rowsOf(segs) * d.hidden);
+}
+
+// The f16 rounding every block exits through (see block()).
+export function blockRound(device, pass, d, s, T) {
+    roundF16(device, pass, s.x, T * d.hidden);
 }
 
 const rowsOf = (segs) => segs.reduce((n, seg) => n + seg.n, 0);

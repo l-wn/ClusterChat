@@ -19,6 +19,7 @@ import {
     matmulNobias, GEMV_ROWS_MAX, topkRows, topkPairs, argmaxRows, gatherEmbedNoPos, rmsnorm, reshapeHeads, storeKV, kvRowWords, dequantKV, uploadU32, rope,
     qkScoresGQA, causalSoftmax, attnAVGQA, mergeHeads, addInplace, siluMul, withPass,
     sigmoidMul, roundF16, causalConv1d, l2NormalizeHeads, gatedDeltaNetStep, updateConvHistory,
+    moeRoute, moeGus, moeDnc, sigmoidScaleAdd,
 } from '../model/kernels.js';
 import { sampleFromLogitsRow, sampleFromCandidates, candidatesFor } from '../model/sampling.js';
 import { toF16, fromF16 } from '../f16.js';
@@ -1400,6 +1401,271 @@ async function testGatedDeltaNetStep(device, r) {
 
 // --- Runner ---
 
+// --- MoE: routing, expert SwiGLU, combine, shared-expert gate ---
+
+// The same order-total key moe_route uses: sign-flipped IEEE bits, -0 keyed
+// as +0, NaN keyed 0 (below everything). The reference compares keys, not
+// floats, so a tie's winner is pinned by the spec rather than by JS compare.
+const routeKeyView = new DataView(new ArrayBuffer(4));
+function cpuRouteKey(v) {
+    routeKeyView.setFloat32(0, Object.is(v, -0) ? 0 : v, true);
+    const b = routeKeyView.getUint32(0, true);
+    if ((b & 0x7f800000) === 0x7f800000 && (b & 0x007fffff) !== 0) return 0;
+    return (b & 0x80000000) === 0 ? ((b | 0x80000000) >>> 0) : (~b >>> 0);
+}
+
+// docs/model.md, MoE FFN: top-K by (key desc, index asc); weights are
+// exp(l_k - l_top) over the picked sum (norm) or the full softmax (plain).
+function cpuMoeRoute(logits, T, nExp, K, stride, norm) {
+    const sel = new Uint32Array(T * K);
+    const selw = new Float32Array(T * K);
+    for (let t = 0; t < T; t++) {
+        const keys = new Array(nExp);
+        for (let i = 0; i < nExp; i++) keys[i] = cpuRouteKey(logits[t * stride + i]);
+        for (let k = 0; k < K; k++) {
+            let bestK = -1, bestI = 0xffffffff;
+            for (let i = 0; i < nExp; i++) {
+                if (keys[i] > bestK || (keys[i] === bestK && i < bestI)) {
+                    bestK = keys[i];
+                    bestI = i;
+                }
+            }
+            sel[t * K + k] = bestI;
+            keys[bestI] = -1;
+        }
+        const top = logits[t * stride + sel[t * K]];
+        let denom = 0;
+        if (norm) {
+            for (let k = 0; k < K; k++) denom += Math.exp(logits[t * stride + sel[t * K + k]] - top);
+        } else {
+            for (let i = 0; i < nExp; i++) denom += Math.exp(logits[t * stride + i] - top);
+        }
+        for (let k = 0; k < K; k++) {
+            selw[t * K + k] = Math.exp(logits[t * stride + sel[t * K + k]] - top) / denom;
+        }
+    }
+    return { sel, selw };
+}
+
+function cpuMoeGus(x, gate, up, sel, T, K, H, inter) {
+    const h = new Float32Array(T * K * inter);
+    for (let t = 0; t < T; t++) {
+        for (let k = 0; k < K; k++) {
+            const e = sel[t * K + k];
+            for (let c = 0; c < inter; c++) {
+                let g = 0, u = 0;
+                for (let i = 0; i < H; i++) {
+                    g += x[t * H + i] * gate[(e * inter + c) * H + i];
+                    u += x[t * H + i] * up[(e * inter + c) * H + i];
+                }
+                h[(t * K + k) * inter + c] = (g / (1 + Math.exp(-g))) * u;
+            }
+        }
+    }
+    return h;
+}
+
+// Combine in slot order, one accumulator per (row, col), as the kernel pins.
+function cpuMoeDnc(h, down, sel, selw, x, T, K, inter, H) {
+    const out = Float32Array.from(x);
+    for (let t = 0; t < T; t++) {
+        for (let c = 0; c < H; c++) {
+            let acc = 0;
+            for (let k = 0; k < K; k++) {
+                const e = sel[t * K + k];
+                let dot = 0;
+                for (let i = 0; i < inter; i++) {
+                    dot += h[(t * K + k) * inter + i] * down[(e * H + c) * inter + i];
+                }
+                acc += selw[t * K + k] * dot;
+            }
+            out[t * H + c] += acc;
+        }
+    }
+    return out;
+}
+
+async function testMoeRoute(device, r) {
+    const rng = makeRng(71);
+    const T = 5, nExp = 37, K = 5, stride = nExp + 1;   // one shared-gate column to skip
+    const logits = randF32(T * stride, rng);
+    for (let i = 0; i < logits.length; i++) logits[i] *= 4;
+
+    // Crafted rows: exact ties (the lower id must win), a +0/-0 pair (they
+    // tie, and the -0 at the lower index wins), and a NaN (never picked while
+    // a real logit remains).
+    logits[0 * stride + 3] = logits[0 * stride + 17] = 2.5;
+    logits[1 * stride + 4] = -0;
+    logits[1 * stride + 9] = +0;
+    for (let i = 0; i < nExp; i++) logits[1 * stride + i] = i === 4 ? -0 : i === 9 ? 0 : -1 - i / nExp;
+    logits[2 * stride + 11] = NaN;
+
+    for (const norm of [true, false]) {
+        // A NaN logit must never be picked (keyed below everything), which
+        // the norm run checks. The plain-softmax denominator sums every
+        // logit, so a NaN there makes NaN weights by definition — garbage
+        // in, garbage out — and the plain run replaces it.
+        const l = Float32Array.from(logits);
+        if (!norm) l[2 * stride + 11] = -9;
+        const lb = uploadF32(device, l);
+        const selB = makeStorage(device, T * K * 4);
+        const wB = makeStorage(device, T * K * F32);
+        submit(device, 'moe_route', (pass) =>
+            moeRoute(device, pass, lb, selB, wB, T, nExp, K, stride, norm));
+        const sel = await readWords(device, selB, T * K);
+        const want = cpuMoeRoute(l, T, nExp, K, stride, norm);
+        r.assert(`moe_route sel (norm=${norm})`, sel.every((v, i) => v === want.sel[i]),
+            `got [${sel}], want [${want.sel}]`);
+        r.close(`moe_route weights (norm=${norm})`, await readF32(device, wB, T * K * F32),
+            want.selw, 1e-5);
+    }
+
+    // K = nExp: every expert picked, in key order.
+    {
+        const n = 6, lb = uploadF32(device, logits.subarray(0, n));
+        const selB = makeStorage(device, n * 4), wB = makeStorage(device, n * F32);
+        submit(device, 'moe_route all', (pass) =>
+            moeRoute(device, pass, lb, selB, wB, 1, n, n, n, true));
+        const sel = await readWords(device, selB, n);
+        const want = cpuMoeRoute(logits.subarray(0, n), 1, n, n, n, true);
+        r.assert('moe_route K=nExp', sel.every((v, i) => v === want.sel[i]),
+            `got [${sel}], want [${want.sel}]`);
+    }
+}
+
+// The expert tables, stacked as the loader uploads them, plus a q8 build of
+// the same values for the quantized kernels.
+function makeExpertTables(device, rng, nExp, inter, H) {
+    const gate = randF32(nExp * inter * H, rng);
+    const up = randF32(nExp * inter * H, rng);
+    const down = randF32(nExp * H * inter, rng);
+    return { gate, up, down,
+             f32: { gate: uploadF32(device, gate), up: uploadF32(device, up),
+                    down: uploadF32(device, down) } };
+}
+
+// quantize_q8's math (tools/convert_hf.py): symmetric int8 clipped to ±127,
+// one f32 scale per `group` along K. Returns the buffer and the values the
+// GPU effectively reads, for the reference.
+function quantizeQ8(device, w, N, K, group) {
+    const ngroup = Math.ceil(K / group);
+    const q = new Int8Array(N * K);
+    const scales = new Float32Array(N * ngroup);
+    const deq = new Float32Array(N * K);
+    for (let n = 0; n < N; n++) {
+        for (let g = 0; g < ngroup; g++) {
+            let m = 0;
+            for (let i = g * group; i < Math.min(K, (g + 1) * group); i++) {
+                m = Math.max(m, Math.abs(w[n * K + i]));
+            }
+            const s = m / 127 || 1;
+            scales[n * ngroup + g] = Math.fround(s);
+            for (let i = g * group; i < Math.min(K, (g + 1) * group); i++) {
+                const v = Math.max(-127, Math.min(127, Math.round(w[n * K + i] / s)));
+                q[n * K + i] = v;
+                deq[n * K + i] = Math.fround(v * Math.fround(s));
+            }
+        }
+    }
+    return { buf: uploadQ8(device, new Uint8Array(q.buffer), scales, group), deq };
+}
+
+async function testMoeExperts(device, r) {
+    const rng = makeRng(72);
+    const T = 3, K = 4, H = 24, inter = 20, nExp = 7;   // H, inter % 4, not of 8
+    const x = randF32(T * H, rng);
+    const t = makeExpertTables(device, rng, nExp, inter, H);
+    const sel = new Uint32Array(T * K);
+    for (let i = 0; i < sel.length; i++) sel[i] = Math.floor(rng() * nExp);
+    sel[1] = sel[0];                                     // a repeated expert
+    const selw = randF32(T * K, rng);
+
+    const xb = uploadF32(device, x);
+    const selB = uploadU32(device, sel), wB = uploadF32(device, selw);
+    const hB = makeStorage(device, T * K * inter * F32);
+    submit(device, 'moe_gus', (pass) =>
+        moeGus(device, pass, xb, t.f32.gate, t.f32.up, selB, hB, T, K, H, inter));
+    const hWant = cpuMoeGus(x, t.gate, t.up, sel, T, K, H, inter);
+    r.close('moe_gus f32', await readF32(device, hB, T * K * inter * F32), hWant, 1e-4);
+
+    const x0 = randF32(T * H, rng);
+    const xB = uploadF32(device, x0);
+    submit(device, 'moe_dnc', (pass) =>
+        moeDnc(device, pass, hB, t.f32.down, selB, wB, xB, T, K, inter, H));
+    r.close('moe_dnc f32', await readF32(device, xB, T * H * F32),
+        cpuMoeDnc(hWant, t.down, sel, selw, x0, T, K, inter, H), 1e-4);
+
+    // q8 experts, at the shipped group and one that forces a partial group.
+    for (const group of [64, 32]) {
+        const gq = quantizeQ8(device, t.gate, nExp * inter, H, group);
+        const uq = quantizeQ8(device, t.up, nExp * inter, H, group);
+        const dq = quantizeQ8(device, t.down, nExp * H, inter, group);
+        const hQ = makeStorage(device, T * K * inter * F32);
+        submit(device, 'moe_gus q8', (pass) =>
+            moeGus(device, pass, xb, gq.buf, uq.buf, selB, hQ, T, K, H, inter));
+        const hQWant = cpuMoeGus(x, gq.deq, uq.deq, sel, T, K, H, inter);
+        r.close(`moe_gus q8 group ${group}`, await readF32(device, hQ, T * K * inter * F32),
+            hQWant, 1e-3);
+
+        const xQ = uploadF32(device, x0);
+        submit(device, 'moe_dnc q8', (pass) =>
+            moeDnc(device, pass, hQ, dq.buf, selB, wB, xQ, T, K, inter, H));
+        r.close(`moe_dnc q8 group ${group}`, await readF32(device, xQ, T * H * F32),
+            cpuMoeDnc(hQWant, dq.deq, sel, selw, x0, T, K, inter, H), 1e-3);
+    }
+}
+
+// A row's routing, expert SwiGLU and combine must be bit-identical alone and
+// inside a 32-row batch: the whole MoE path is per-row work, which is what
+// lets batching, speculation and offload keep plain decoding's bits.
+async function testMoeRowsBitwise(device, r) {
+    const rng = makeRng(73);
+    const T = 32, K = 3, H = 16, inter = 12, nExp = 9, stride = nExp;
+    const logits = randF32(T * stride, rng);
+    const x = randF32(T * H, rng);
+    const t = makeExpertTables(device, rng, nExp, inter, H);
+
+    const run = async (rows, logitsArr, xArr) => {
+        const lb = uploadF32(device, logitsArr), xb = uploadF32(device, xArr);
+        const selB = makeStorage(device, rows * K * 4);
+        const wB = makeStorage(device, rows * K * F32);
+        const hB = makeStorage(device, rows * K * inter * F32);
+        const outB = uploadF32(device, new Float32Array(rows * H));
+        submit(device, 'moe bitwise', (pass) => {
+            moeRoute(device, pass, lb, selB, wB, rows, nExp, K, stride, true);
+            moeGus(device, pass, xb, t.f32.gate, t.f32.up, selB, hB, rows, K, H, inter);
+            moeDnc(device, pass, hB, t.f32.down, selB, wB, outB, rows, K, inter, H);
+        });
+        return readF32(device, outB, rows * H * F32);
+    };
+
+    const batch = await run(T, logits, x);
+    let same = true;
+    for (const row of [0, 7, 31]) {
+        const one = await run(1, logits.slice(row * stride, (row + 1) * stride),
+                              x.slice(row * H, (row + 1) * H));
+        for (let i = 0; i < H; i++) {
+            if (one[i] !== batch[row * H + i]) { same = false; break; }
+        }
+    }
+    r.assert('moe row in batch == row alone (bitwise)', same);
+}
+
+async function testSigmoidScaleAdd(device, r) {
+    const rng = makeRng(74);
+    const T = 5, H = 19, stride = 9, off = 8;
+    const g = randF32(T * stride, rng), y = randF32(T * H, rng), out = randF32(T * H, rng);
+    const gb = uploadF32(device, g), yb = uploadF32(device, y), ob = uploadF32(device, out);
+    submit(device, 'sigmoid_scale_add', (pass) =>
+        sigmoidScaleAdd(device, pass, gb, yb, ob, T, H, stride, off));
+    const want = Float32Array.from(out);
+    for (let t = 0; t < T; t++) {
+        const s = 1 / (1 + Math.exp(-g[t * stride + off]));
+        for (let i = 0; i < H; i++) want[t * H + i] += s * y[t * H + i];
+    }
+    r.close('sigmoid_scale_add', await readF32(device, ob, T * H * F32), want, 1e-5);
+}
+
 export async function runAllTests(device) {
     const r = makeReporter();
 
@@ -1428,6 +1694,10 @@ export async function runAllTests(device) {
     await testUpdateConvHistory(device, r);
     await testL2NormalizeHeads(device, r);
     await testGatedDeltaNetStep(device, r);
+    await testMoeRoute(device, r);
+    await testMoeExperts(device, r);
+    await testMoeRowsBitwise(device, r);
+    await testSigmoidScaleAdd(device, r);
 
     const failed = r.rows.filter((x) => !x.ok);
     console.group(`kernel tests: ${r.rows.length - failed.length}/${r.rows.length} passed`);

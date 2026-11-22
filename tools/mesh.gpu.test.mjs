@@ -102,6 +102,18 @@ const SCENARIOS = [
     { name: '3x1',  workers: chain(3), askers: 1 },
     { name: '8x1',  workers: chain(8), askers: 1 },
 
+    // Expert offload (MoE checkpoints only — run with --weights
+    // weights/tiny-moe): every worker moves its MoE layers' routed experts
+    // out of VRAM, into host-RAM park buffers ('offload') or an OPFS copy
+    // with a T1 cache ('offloaddisk'), behind a slot pool small enough that
+    // passes miss and refill. The assertion that matters is token identity
+    // with the reference; the moeCuts counter proves the offloaded path ran.
+    // On a dense checkpoint the knob is ignored and these reduce to 3x1.
+    { name: 'offload',     workers: chain(3), askers: 1,
+      experts: { mode: 'ram', vram: 0.0006, ram: 0.01 } },
+    { name: 'offloaddisk', workers: chain(3), askers: 1,
+      experts: { mode: 'disk', vram: 0.0006, ram: 0.002 } },
+
     // Eight peers and three askers. Admission control refuses the turns there
     // is no room for and does not evict a live chat, so these are `refusals`
     // rows: no eviction, no cold cache, no repair.
@@ -567,6 +579,8 @@ async function runScenario(browser, base, scenario, reference) {
             + (scenario.pageTokens ? `&pages=${scenario.pageTokens}` : '')
             + (scenario.snapEvery ? `&snapevery=${scenario.snapEvery}` : '')
             + (scenario.snapSlots ? `&snapslots=${scenario.snapSlots}` : '')
+            + (scenario.experts ? `&experts=${scenario.experts.mode}`
+                + `&expertvram=${scenario.experts.vram}&expertram=${scenario.experts.ram}` : '')
             + (NO_BATCH ? '&batch=0' : '');
 
         const peers = [];
@@ -742,6 +756,16 @@ async function runScenario(browser, base, scenario, reference) {
         const probe = scenario.reference ? await prompters[0].tab.eval(
             `window.harness.run(${JSON.stringify({
                 prompts: PROBE, opts: { maxTokens: TOKENS, loop: false }, fresh: true })})`) : null;
+
+        // Offload rows: every worker that holds MoE blocks must have an
+        // expert store that actually cut. Token identity (check() below) is
+        // the correctness bar; this catches the knob silently not arriving.
+        if (scenario.experts) {
+            const offs = stats.map((x) => x.runner?.experts).filter(Boolean);
+            ok(`${name}: workers offloaded their experts and cut`,
+                offs.length > 0 && offs.every((e) => e.moeCuts > 0),
+                JSON.stringify(offs.map((e) => ({ cuts: e.moeCuts, P: e.P }))));
+        }
 
         const row = { name, workers: workers.length, askers, runs, stats, wall, probe,
                        killed, scenario, filled, after, chain, replayed,

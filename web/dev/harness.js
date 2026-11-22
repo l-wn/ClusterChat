@@ -181,13 +181,24 @@ export async function boot() {
         // refused (split.js's WAIT_MS). Set to 0 by the scenarios that test
         // the refusal.
         const waitMs = q.has('wait') ? Number(q.get('wait')) : undefined;
+        // `?ctx=N`: the context window this peer sizes its KV for. Needed for
+        // a big checkpoint whose manifest n_pos (the fallback) would not fit.
+        const ctx = q.has('ctx') ? Number(q.get('ctx')) : undefined;
         // Set before serve(), as peer.js does with the welcome popup's answer.
         // It has to be in place before #growClaim starts: a Runner that has run
         // no job counts as idle, so the first growth step is taken with no
         // GROWTH_QUIET_MS wait, and a limit set after boot() resolves races it.
         if (q.has('vramlimit')) await engine.setVramLimit(Number(q.get('vramlimit')));
+        // `?experts=ram|disk` + `?expertram=GiB` / `?expertvram=GiB`: offload
+        // a MoE model's routed experts (experts.js). Per-peer, like ?gb=.
+        const experts = q.get('experts') ? {
+            mode: q.get('experts'),
+            ramBytes: q.has('expertram') ? Number(q.get('expertram')) * 2 ** 30 : undefined,
+            vramBytes: q.has('expertvram') ? Number(q.get('expertvram')) * 2 ** 30 : undefined,
+            readers: q.has('expertreaders') ? Number(q.get('expertreaders')) : undefined,
+        } : null;
         const r = await engine.serve({ at: placement(), blocks, sessions, pageTokens, snapEvery,
-                                       snapSlots, floor, waitMs });
+                                       snapSlots, floor, waitMs, ctx, experts });
         Object.assign(out, { role: r.role, held: r.held, note: r.note, error: r.error });
         // The adapter this tab got. A headless Chrome without the Vulkan flags
         // falls back to SwiftShader and everything still passes, on the CPU.

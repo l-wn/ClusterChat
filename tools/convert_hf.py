@@ -27,13 +27,22 @@ Supported (check_supported below verifies each):
 Rejected, because no kernel implements it:
 
     * Attention biases (Qwen2 has q/k/v biases)     matmul_nobias only
-    * QK-norm (Qwen3), outside the hybrid path      no kernel (see below)
-    * MoE FFNs (Mixtral, Qwen3-MoE)                 no routing/expert kernels
     * Any RoPE scaling other than "llama3"          the rope kernel has no other form
     * Interleaved RoPE                              the kernel is Llama split-half
     * Sliding-window attention (Mistral)            causal_softmax is dense
     * Gemma-family                                  (1+w) norm + embedding scale
     * Any dtype but f32/f16/q8                      the storage dtypes the kernels read
+
+Also supported: Qwen3-family mixture-of-experts FFNs (qwen3_moe, and the
+hybrid family's MoE layers): the router (`mlp.gate`), top-K routed experts, and
+qwen3_next's gated shared expert. The routed expert tables are written to a
+block_NN.experts.bin of per-expert 4 KiB-aligned records
+(gate|up|down, each quantized like any projection), so the browser's offload
+tiers can read one expert in one contiguous read; the manifest's `experts`
+section describes the record. The router rows stay f32 (small and
+precision-sensitive near routing ties), with the shared expert's gate row
+appended so one matmul produces both. Qwen3's plain attention (QK-norm,
+n_head*head_dim != hidden) is accepted with it and recorded as `qk_norm`.
 
 Also supported: Qwen3.8-27B's hybrid architecture (model_type "qwen3_5(_text)",
 `layer_types` a mix of "linear_attention"/"full_attention"; see
@@ -140,6 +149,170 @@ def linear_attn_dims(cfg):
                 conv_dim=2 * key_dim + value_dim, K4=cfg.linear_conv_kernel_dim)
 
 
+def moe_dims(cfg):
+    """The MoE FFN's widths, or None for a dense checkpoint. Spellings per
+    Qwen3MoeConfig/Qwen3NextConfig; `n_routed_experts` is the DeepSeek-style
+    alias some configs use."""
+    n_exp = getattr(cfg, "num_experts", None) or getattr(cfg, "n_routed_experts", None)
+    if not n_exp:
+        return None
+    shared = int(getattr(cfg, "shared_expert_intermediate_size", 0) or 0)
+    return dict(
+        n_exp=int(n_exp),
+        top_k=int(cfg.num_experts_per_tok),
+        inter=int(cfg.moe_intermediate_size),
+        shared_inter=shared,
+        norm_topk=bool(getattr(cfg, "norm_topk_prob", False)),
+    )
+
+
+def moe_layer_set(cfg, n_layer):
+    """Which layers' FFN is routed, per Qwen3MoeDecoderLayer's rule: every
+    layer not in mlp_only_layers whose (index+1) divides by
+    decoder_sparse_step. qwen3_next and qwen4 route every layer and have
+    neither knob, which this reduces to."""
+    only = set(getattr(cfg, "mlp_only_layers", None) or [])
+    step = int(getattr(cfg, "decoder_sparse_step", 1) or 1)
+    return [i for i in range(n_layer) if i not in only and (i + 1) % step == 0]
+
+
+def moe_ffn_suffixes(cfg, m, stacked=False):
+    """The state-dict suffixes of one MoE layer's FFN, for the per-layer
+    diff: the router, the routed experts in whichever layout the source uses
+    (per-expert nn.Linear modules on the published hub checkpoints; stacked
+    fused gate_up/down tensors in transformers 5's state dict), and the
+    shared expert when the config has one."""
+    names = {"mlp.gate.weight"}
+    if stacked:
+        names |= {"mlp.experts.gate_up_proj", "mlp.experts.down_proj"}
+    else:
+        for e in range(m["n_exp"]):
+            for part in ("gate_proj", "up_proj", "down_proj"):
+                names.add(f"mlp.experts.{e}.{part}.weight")
+    if m["shared_inter"]:
+        names |= {"mlp.shared_expert_gate.weight",
+                  "mlp.shared_expert.gate_proj.weight",
+                  "mlp.shared_expert.up_proj.weight",
+                  "mlp.shared_expert.down_proj.weight"}
+    return names
+
+
+DENSE_FFN_SUFFIXES = {"mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight"}
+
+
+def moe_ffn_tensors(sd, i, cfg, m, plus_one):
+    """One MoE layer's resident FFN tensors: the router (with the shared
+    expert's gate row appended when gated, so the loader's one matmul scores
+    both) and the shared expert's projections. The routed expert tables go to
+    the experts file (expert_tensors), not here."""
+    p = f"model.layers.{i}"
+    router = f32(sd[f"{p}.mlp.gate.weight"])
+    out = []
+    if m["shared_inter"]:
+        gate_row = f32(sd[f"{p}.mlp.shared_expert_gate.weight"])
+        router = np.concatenate([router, gate_row.reshape(1, -1)])
+        out += [
+            ("shared_gate_proj", f32(sd[f"{p}.mlp.shared_expert.gate_proj.weight"])),
+            ("shared_up_proj",   f32(sd[f"{p}.mlp.shared_expert.up_proj.weight"])),
+            ("shared_down_proj", f32(sd[f"{p}.mlp.shared_expert.down_proj.weight"])),
+        ]
+    return [("router", np.ascontiguousarray(router))] + out
+
+
+def sd_slice(sd, key, e):
+    """Row `e` of a stacked [nExp, ...] tensor, without materializing the
+    whole stack on the --stream path (Shards.slice reads only that range)."""
+    return sd.slice(key, e) if hasattr(sd, "slice") else sd[key][e]
+
+
+def expert_tensors(sd, i, e):
+    """One routed expert's three tables, in the record's slice order. Handles
+    both source layouts: per-expert nn.Linear modules (hub checkpoints), and
+    stacked fused tensors (transformers 5 state dicts: gate_up_proj
+    [nExp, 2*inter, H] with the gate rows first, down_proj [nExp, H, inter])."""
+    p = f"model.layers.{i}.mlp.experts"
+    if f"{p}.{e}.gate_proj.weight" in sd:
+        pe = f"{p}.{e}"
+        return [
+            ("gate", f32(sd[f"{pe}.gate_proj.weight"])),
+            ("up",   f32(sd[f"{pe}.up_proj.weight"])),
+            ("down", f32(sd[f"{pe}.down_proj.weight"])),
+        ]
+    gu = f32(sd_slice(sd, f"{p}.gate_up_proj", e))
+    down = f32(sd_slice(sd, f"{p}.down_proj", e))
+    inter = gu.shape[0] // 2
+    return [
+        ("gate", np.ascontiguousarray(gu[:inter])),
+        ("up",   np.ascontiguousarray(gu[inter:])),
+        ("down", np.ascontiguousarray(down)),
+    ]
+
+
+def qwen3_attn_layer_tensors(sd, i, cfg, plus_one=False):
+    """A plain Qwen3 attention layer's non-FFN tensors: BLOCK_TENSORS'
+    attention plus q_norm/k_norm. No +1 on the norms (standard RMSNorm) and
+    no attention gate — those are the hybrid family's (full_attn_layer_tensors)."""
+    p = f"model.layers.{i}"
+    add = 1.0 if plus_one else 0.0
+    return [
+        ("input_layernorm", f32(sd[f"{p}.input_layernorm.weight"]) + add),
+        ("q_proj", f32(sd[f"{p}.self_attn.q_proj.weight"])),
+        ("k_proj", f32(sd[f"{p}.self_attn.k_proj.weight"])),
+        ("v_proj", f32(sd[f"{p}.self_attn.v_proj.weight"])),
+        ("q_norm", f32(sd[f"{p}.self_attn.q_norm.weight"]) + add),
+        ("k_norm", f32(sd[f"{p}.self_attn.k_norm.weight"]) + add),
+        ("o_proj", f32(sd[f"{p}.self_attn.o_proj.weight"])),
+        ("post_attention_layernorm", f32(sd[f"{p}.post_attention_layernorm.weight"]) + add),
+    ]
+
+
+# One expert record is 4 KiB-aligned so a disk tier reads it in one aligned
+# contiguous read (web/model/expert-disk.js); the resident loader re-stacks
+# records into the kernels' tables either way.
+EXPERT_ALIGN = 4096
+
+
+def pack_expert_file(out_dir, filename, experts, dtype):
+    """Write per-expert records (gate|up|down, quantized like any projection)
+    and return the manifest descriptor. `experts` yields one expert's
+    [(name, f32 array)] at a time, so a 30 GB layer never sits in memory."""
+    slices = None
+    record = None
+    bufs = []
+    count = 0
+    with open(f"{out_dir}/{filename}", "wb") as f:
+        for tensors in experts:
+            parts = []
+            entries = []
+            at = 0
+            for name, arr in tensors:
+                if dtype == "q8":
+                    q, scale = quantize_q8(arr)
+                    qb, sb = np.ascontiguousarray(q).tobytes(), np.ascontiguousarray(scale).tobytes()
+                    entries.append({"name": name, "shape": list(arr.shape), "dtype": "q8",
+                                    "group": Q8_GROUP, "offset": at, "size": len(qb),
+                                    "scales_offset": at + len(qb), "scales_size": len(sb)})
+                    parts += [qb, sb]
+                    at += len(qb) + len(sb)
+                else:
+                    ob = np.ascontiguousarray(cast(arr, dtype)).tobytes()
+                    entries.append({"name": name, "shape": list(arr.shape), "dtype": dtype,
+                                    "offset": at, "size": len(ob)})
+                    parts.append(ob)
+                    at += len(ob)
+            if slices is None:
+                slices = entries
+                record = (at + EXPERT_ALIGN - 1) // EXPERT_ALIGN * EXPERT_ALIGN
+            blob = b"".join(parts)
+            assert len(blob) <= record
+            f.write(blob + b"\0" * (record - len(blob)))
+            count += 1
+    size = count * record
+    print(f"  {filename}: {count} experts, {record} B records, {size / 1e6:.2f} MB")
+    return {"file": filename, "experts": count, "record_bytes": record,
+            "align": EXPERT_ALIGN, "size": size, "slices": slices}
+
+
 def split_rows(arr, ranges):
     """[rows, ...] -> {name: arr[r0:r1]}. An nn.Linear's output rows are the
     concatenation of the rows of separate smaller Linears, so slicing rows is
@@ -160,7 +333,7 @@ def split_q_gate(arr, n_heads, head_dim):
     return q, gate
 
 
-def full_attn_layer_tensors(sd, i, cfg, prefix=None):
+def full_attn_layer_tensors(sd, i, cfg, prefix=None, ffn=True):
     """One full_attention layer's (name, array) pairs. The double-width q_proj
     is split into the query and the attention-output gate. The RMSNorm weights
     get +1 added (see linear_attn_layer_tensors). `prefix` names a layer
@@ -179,13 +352,81 @@ def full_attn_layer_tensors(sd, i, cfg, prefix=None):
         ("k_norm", f32(sd[f"{p}.self_attn.k_norm.weight"]) + 1.0),
         ("o_proj", f32(sd[f"{p}.self_attn.o_proj.weight"])),
         ("post_attention_layernorm", f32(sd[f"{p}.post_attention_layernorm.weight"]) + 1.0),
+    ] + ([
         ("gate_proj", f32(sd[f"{p}.mlp.gate_proj.weight"])),
         ("up_proj", f32(sd[f"{p}.mlp.up_proj.weight"])),
         ("down_proj", f32(sd[f"{p}.mlp.down_proj.weight"])),
+    ] if ffn else [])
+
+
+# qwen3_next fuses the Gated DeltaNet inputs differently from qwen3_5: one
+# in_proj_qkvz whose rows interleave q, k, v, z per key head (each head's
+# block is [Dk q | Dk k | g*Dv v | g*Dv z], g = nV/nK), and one in_proj_ba
+# interleaving b and a per key head. fix_query_key_value_ordering in HF's
+# modeling_qwen3_next.py defines the layout; slicing nn.Linear rows is exact.
+LINEAR_ATTN_FUSED_SUFFIXES = {
+    "input_layernorm.weight", "post_attention_layernorm.weight",
+    "linear_attn.in_proj_qkvz.weight", "linear_attn.in_proj_ba.weight",
+    "linear_attn.conv1d.weight", "linear_attn.A_log", "linear_attn.dt_bias",
+    "linear_attn.norm.weight", "linear_attn.out_proj.weight",
+}
+
+
+def split_qkvz(arr, dims):
+    """[nK*(2*Dk + 2*g*Dv), H] -> q [nK*Dk], k [nK*Dk], v [nV*Dv], z [nV*Dv],
+    de-interleaved from per-key-head blocks into head-major projections (the
+    order mixed_qkv = cat(q, k, v) feeds the conv in)."""
+    nK, Dk, Dv = dims["nK"], dims["Dk"], dims["Dv"]
+    g = dims["nV"] // nK
+    H = arr.shape[1]
+    per = 2 * Dk + 2 * g * Dv
+    view = arr.reshape(nK, per, H)
+    q = view[:, :Dk].reshape(nK * Dk, H)
+    k = view[:, Dk:2 * Dk].reshape(nK * Dk, H)
+    v = view[:, 2 * Dk:2 * Dk + g * Dv].reshape(dims["nV"] * Dv, H)
+    z = view[:, 2 * Dk + g * Dv:].reshape(dims["nV"] * Dv, H)
+    return (np.ascontiguousarray(q), np.ascontiguousarray(k),
+            np.ascontiguousarray(v), np.ascontiguousarray(z))
+
+
+def split_ba(arr, dims):
+    """[nK*2g, H] -> b [nV, H], a [nV, H], same per-key-head interleaving."""
+    nK = dims["nK"]
+    g = dims["nV"] // nK
+    H = arr.shape[1]
+    view = arr.reshape(nK, 2 * g, H)
+    b = view[:, :g].reshape(dims["nV"], H)
+    a = view[:, g:].reshape(dims["nV"], H)
+    return np.ascontiguousarray(b), np.ascontiguousarray(a)
+
+
+def linear_attn_fused_layer_tensors(sd, i, dims):
+    """One qwen3_next linear_attention layer, split to the same tensor names
+    linear_attn_layer_tensors produces, so the loader and kernels see one
+    layout for both families."""
+    p = f"model.layers.{i}"
+    key_dim, value_dim, conv_dim = dims["key_dim"], dims["value_dim"], dims["conv_dim"]
+    ranges = {"q": (0, key_dim), "k": (key_dim, 2 * key_dim), "v": (2 * key_dim, conv_dim)}
+
+    q, k, v, z = split_qkvz(f32(sd[f"{p}.linear_attn.in_proj_qkvz.weight"]), dims)
+    b, a = split_ba(f32(sd[f"{p}.linear_attn.in_proj_ba.weight"]), dims)
+    conv = split_rows(f32(sd[f"{p}.linear_attn.conv1d.weight"]).squeeze(1), ranges)
+    gate_params = np.concatenate([f32(sd[f"{p}.linear_attn.A_log"]),
+                                   f32(sd[f"{p}.linear_attn.dt_bias"])])
+
+    return [
+        ("input_layernorm", f32(sd[f"{p}.input_layernorm.weight"]) + 1.0),
+        ("post_attention_layernorm", f32(sd[f"{p}.post_attention_layernorm.weight"]) + 1.0),
+        ("in_proj_q", q), ("in_proj_k", k), ("in_proj_v", v),
+        ("in_proj_z", z), ("in_proj_b", b), ("in_proj_a", a),
+        ("conv1d_q", conv["q"]), ("conv1d_k", conv["k"]), ("conv1d_v", conv["v"]),
+        ("gate_params", gate_params),
+        ("gated_norm", f32(sd[f"{p}.linear_attn.norm.weight"])),  # RMSNormGated: no +1
+        ("out_proj", f32(sd[f"{p}.linear_attn.out_proj.weight"])),
     ]
 
 
-def linear_attn_layer_tensors(sd, i, dims):
+def linear_attn_layer_tensors(sd, i, dims, ffn=True):
     """One linear_attention (Gated DeltaNet) layer's (name, array) pairs, split
     and packed for the Gated DeltaNet kernels in web/model/kernels.js:
     in_proj_qkv becomes three projections, and conv1d is split into the same
@@ -213,10 +454,11 @@ def linear_attn_layer_tensors(sd, i, dims):
         ("gate_params", gate_params),
         ("gated_norm", f32(sd[f"{p}.linear_attn.norm.weight"])),  # RMSNormGated: no +1
         ("out_proj", f32(sd[f"{p}.linear_attn.out_proj.weight"])),
+    ] + ([
         ("gate_proj", f32(sd[f"{p}.mlp.gate_proj.weight"])),
         ("up_proj", f32(sd[f"{p}.mlp.up_proj.weight"])),
         ("down_proj", f32(sd[f"{p}.mlp.down_proj.weight"])),
-    ]
+    ] if ffn else [])
 
 
 # Vocabulary rows the MTP draft head embeds and scores. Byte-level BPE ids
@@ -261,24 +503,68 @@ def mtp_tensors(sd, cfg, embed, lm_head, draft_vocab=MTP_DRAFT_VOCAB):
 
 class Shards:
     """Tensors read one at a time from a checkpoint's safetensors shards, by
-    name, so the MTP head can be exported without loading the model."""
+    name. Originally for the MTP head; --stream drives the whole conversion
+    through it, so a checkpoint larger than RAM converts in one pass.
 
-    def __init__(self, model):
+    `delete=True` removes each shard file once every one of its tensors has
+    been read once, which caps peak disk at roughly the unread shards plus the
+    converted output. Only for --stream runs that own their download."""
+
+    def __init__(self, model, delete=False):
+        from collections import Counter
         from safetensors import safe_open
-        path = model if os.path.isdir(model) else __import__(
-            "huggingface_hub").snapshot_download(model, local_files_only=True)
+        try:
+            path = model if os.path.isdir(model) else __import__(
+                "huggingface_hub").snapshot_download(model, local_files_only=True)
+        except Exception as e:                                   # noqa: BLE001
+            sys.exit(f"{model} is not downloaded locally ({e}). --stream reads the "
+                     f"safetensors shards from disk; download them first, e.g.\n"
+                     f"  huggingface-cli download {model}")
         with open(os.path.join(path, "model.safetensors.index.json")) as f:
             self.where = json.load(f)["weight_map"]
         self.path, self.open, self.handles = path, safe_open, {}
+        self.delete = delete
+        self.left = Counter(self.where.values())
+        self.read = set()
 
     def __contains__(self, key):
         return key in self.where
 
+    def __iter__(self):
+        return iter(self.where)
+
     def __getitem__(self, key):
+        t = self._handle(key).get_tensor(key)
+        self.consume(key)
+        return t
+
+    def slice(self, key, e):
+        """Row `e` of a stacked tensor, reading only its bytes. No deletion
+        bookkeeping: the caller consume()s the key after the last row."""
+        return self._handle(key).get_slice(key)[e]
+
+    def _handle(self, key):
         shard = self.where[key]
         if shard not in self.handles:
             self.handles[shard] = self.open(os.path.join(self.path, shard), framework="pt")
-        return self.handles[shard].get_tensor(key)
+        return self.handles[shard]
+
+    def consume(self, key):
+        """Mark one tensor fully read. One decrement per distinct tensor, so
+        a re-read (the embedding is read for client.bin and again for the MTP
+        head) cannot delete a shard early."""
+        if not self.delete or key in self.read or key not in self.where:
+            return
+        self.read.add(key)
+        shard = self.where[key]
+        self.left[shard] -= 1
+        if self.left[shard] <= 0:
+            self.handles.pop(shard, None)
+            try:
+                os.remove(os.path.join(self.path, shard))
+                print(f"  freed {shard}")
+            except OSError as e:
+                print(f"  could not delete {shard}: {e}")
 
 
 def export_mtp(model, out_dir, dtype, draft_vocab, embed=None, lm_head=None):
@@ -331,6 +617,13 @@ def parse_args():
                         "only the stored weights lose precision.")
     p.add_argument("--no-verify", action="store_true",
                    help="skip the round-trip check (faster, less safe)")
+    p.add_argument("--stream", action="store_true",
+                   help="read tensors one at a time from the checkpoint's safetensors "
+                        "shards instead of loading the model into RAM. For checkpoints "
+                        "larger than memory; needs the shards downloaded locally")
+    p.add_argument("--delete-shards", action="store_true",
+                   help="with --stream: delete each shard once all its tensors are read, "
+                        "to cap peak disk during conversion")
     p.add_argument("--mtp-only", action="store_true",
                    help="add the MTP draft head (mtp.bin) to an already converted --out "
                         "dir, reading only its tensors from the checkpoint")
@@ -380,11 +673,24 @@ def check_supported(cfg, sd, n_layer, head_dim, layer_types=None):
         errs.append(f"model_type {model_type}: Gemma normalises with (1 + weight) and "
                     f"scales embeddings by sqrt(hidden); the rmsnorm kernel does neither")
 
-    for attr in ("num_experts", "num_local_experts", "n_routed_experts"):
-        if getattr(cfg, attr, None):
-            errs.append(f"{attr}={getattr(cfg, attr)}: mixture-of-experts FFN, "
-                        f"but the MLP is a dense gate/up/down SwiGLU")
-            break
+    moe = moe_dims(cfg)
+    if getattr(cfg, "num_local_experts", None) and not moe:
+        errs.append(f"num_local_experts={cfg.num_local_experts}: a Mixtral-shaped MoE "
+                    f"(block_sparse_moe); only the Qwen3-family mlp.gate/mlp.experts "
+                    f"layout is implemented")
+    if moe:
+        if moe["inter"] % 4:
+            errs.append(f"moe_intermediate_size {moe['inter']} is not a multiple of 4; "
+                        f"the MoE kernels read vec4")
+        if not (1 <= moe["top_k"] <= moe["n_exp"]):
+            errs.append(f"num_experts_per_tok {moe['top_k']} outside [1, {moe['n_exp']}]")
+        if moe["n_exp"] > 1024:
+            errs.append(f"num_experts {moe['n_exp']} exceeds the route kernel's 1024")
+
+    # Qwen3's plain attention: QK-norm, and an attention width of
+    # n_head*head_dim that need not equal hidden. Detected from the state
+    # dict, recorded in the manifest as qk_norm.
+    qk_norm = not hybrid and "model.layers.0.self_attn.q_norm.weight" in sd
 
     # --- attention shape ---
     n_head = cfg.num_attention_heads
@@ -399,7 +705,7 @@ def check_supported(cfg, sd, n_layer, head_dim, layer_types=None):
     # full-attention layer's o_proj (FULL_ATTN_BLOCK_TENSORS) maps
     # n_head*head_dim to hidden explicitly (Qwen3.8-27B: 24*256=6144 -> 5120),
     # so the check applies only to the non-hybrid path below.
-    if not hybrid and n_head * head_dim != cfg.hidden_size:
+    if not hybrid and not qk_norm and n_head * head_dim != cfg.hidden_size:
         errs.append(f"n_head*head_dim ({n_head * head_dim}) != hidden_size "
                     f"({cfg.hidden_size}); the kernels assume attention output is "
                     f"exactly the residual width")
@@ -440,11 +746,20 @@ def check_supported(cfg, sd, n_layer, head_dim, layer_types=None):
                         f"linear_num_key_heads {nK}: l2NormalizeHeads' "
                         f"repeat-interleave folding needs an integer group factor")
 
+        moe_layers = set(moe_layer_set(cfg, n_layer)) if moe else set()
         for i, kind in enumerate(layer_types):
             prefix = f"model.layers.{i}."
             present = {k[len(prefix):] for k in sd if k.startswith(prefix)}
-            table = FULL_ATTN_BLOCK_TENSORS if kind == "full_attention" else LINEAR_ATTN_BLOCK_TENSORS
-            expected = {suffix for _, suffix in table}
+            fused = f"{prefix}linear_attn.in_proj_qkvz.weight" in sd
+            if kind != "full_attention" and fused:
+                expected = LINEAR_ATTN_FUSED_SUFFIXES | DENSE_FFN_SUFFIXES
+            else:
+                table = (FULL_ATTN_BLOCK_TENSORS if kind == "full_attention"
+                         else LINEAR_ATTN_BLOCK_TENSORS)
+                expected = {suffix for _, suffix in table}
+            if i in moe_layers:
+                stacked = f"{prefix}mlp.experts.gate_up_proj" in sd
+                expected = (expected - DENSE_FFN_SUFFIXES) | moe_ffn_suffixes(cfg, moe, stacked)
             missing = expected - present
             extra = present - expected
             if missing:
@@ -453,16 +768,29 @@ def check_supported(cfg, sd, n_layer, head_dim, layer_types=None):
                 errs.append(f"layer {i} ({kind}) carries tensors the forward pass "
                             f"ignores: {sorted(extra)}. Exporting would silently drop them")
     else:
-        prefix = "model.layers.0."
-        present = {k[len(prefix):] for k in sd if k.startswith(prefix)}
-        expected = {suffix for _, suffix in BLOCK_TENSORS}
-        missing = expected - present
-        extra = present - expected
-        if missing:
-            errs.append(f"layer 0 is missing {sorted(missing)}: not a Llama-shaped block")
-        if extra:
-            errs.append(f"layer 0 carries tensors the forward pass ignores: {sorted(extra)}. "
-                        f"Exporting would silently drop them")
+        moe_layers = set(moe_layer_set(cfg, n_layer)) if moe else set()
+        attn = {s for _, s in BLOCK_TENSORS} - DENSE_FFN_SUFFIXES
+        if qk_norm:
+            attn |= {"self_attn.q_norm.weight", "self_attn.k_norm.weight"}
+        # A MoE checkpoint can mix routed and dense layers (mlp_only_layers),
+        # so every layer is diffed; a dense one has identical layers and layer
+        # 0 stands for all.
+        for i in (range(n_layer) if moe else [0]):
+            prefix = f"model.layers.{i}."
+            present = {k[len(prefix):] for k in sd if k.startswith(prefix)}
+            stacked = f"{prefix}mlp.experts.gate_up_proj" in sd
+            expected = attn | (moe_ffn_suffixes(cfg, moe, stacked) if i in moe_layers
+                               else DENSE_FFN_SUFFIXES)
+            missing = expected - present
+            extra = present - expected
+            if missing:
+                errs.append(f"layer {i} is missing {sorted(missing)[:8]}"
+                            + ("..." if len(missing) > 8 else "")
+                            + (": not a Llama-shaped block" if not moe else ""))
+            if extra:
+                errs.append(f"layer {i} carries tensors the forward pass ignores: "
+                            f"{sorted(extra)[:8]}" + ("..." if len(extra) > 8 else "")
+                            + ". Exporting would silently drop them")
 
     # --- what the loader needs ---
     for key in ("model.embed_tokens.weight", "model.norm.weight"):
@@ -700,6 +1028,10 @@ def main():
     hybrid = len(set(layer_types)) > 1
     n_full = layer_types.count("full_attention") if hybrid else 0
     n_lin = n_layer - n_full if hybrid else 0
+    moe = moe_dims(cfg)
+    moe_set = set(moe_layer_set(cfg, n_layer)) if moe else set()
+    if moe and args.dtype == "f16":
+        sys.exit("MoE expert kernels read f32 or q8 weights; use --dtype q8 (or f32)")
 
     # f32 everywhere: the browser download is 4 bytes per parameter.
     if hybrid:
@@ -723,18 +1055,27 @@ def main():
     width = {"f16": 2, "q8": 1 + 4 / Q8_GROUP}.get(args.dtype, 4)
     print(f"  ~{approx / 1e6:.0f} M params -> {approx * width / 1e6:.0f} MB as {args.dtype}")
 
-    print("Loading weights...")
-    model, loading_info = AutoModelForCausalLM.from_pretrained(
-        args.model, dtype="auto", output_loading_info=True)
-    model = model.eval()
-    sd = model.state_dict()
+    if args.stream:
+        # One tensor at a time from the shards: nothing but the tensor being
+        # packed (and the embedding table) is ever in RAM. The per-layer key
+        # diff below reads only shard names.
+        print("Streaming weights from the safetensors shards...")
+        sd = Shards(args.model, delete=args.delete_shards)
+        loading_info = None
+    else:
+        print("Loading weights...")
+        model, loading_info = AutoModelForCausalLM.from_pretrained(
+            args.model, dtype="auto", output_loading_info=True)
+        model = model.eval()
+        sd = model.state_dict()
 
     # A multimodal checkpoint's vision-tower and MTP tensors are not in sd,
     # since AutoModelForCausalLM instantiates only the text backbone. They are
     # listed in from_pretrained's unexpected-keys report. Each is checked
     # against KNOWN_DROP_PREFIXES, so a naming mismatch that dropped real
     # text-model tensors is a hard error.
-    if hybrid:
+    unknown, missing = [], []
+    if hybrid and loading_info is not None:
         unexpected = loading_info.get("unexpected_keys") or []
         missing = loading_info.get("missing_keys") or []
         known_dropped = [k for k in unexpected if k.startswith(KNOWN_DROP_PREFIXES)]
@@ -745,7 +1086,7 @@ def main():
                   f"(text-only chat): {known_dropped[0]}{extra}")
 
     errs = check_supported(cfg, sd, n_layer, head_dim, layer_types)
-    if hybrid:
+    if hybrid and loading_info is not None:
         if unknown:
             errs.append(f"checkpoint carries tensors this converter doesn't recognize and "
                         f"can't classify as known-dropped vision/MTP weights: {unknown[:10]}"
@@ -760,6 +1101,8 @@ def main():
             print(f"  x {e}")
         print("\nNothing was written. See the module docstring for what is supported.")
         sys.exit(1)
+
+    qk_norm = not hybrid and "model.layers.0.self_attn.q_norm.weight" in sd
 
     print("Reading the tokenizer's chat template...")
     fmt = chat_format(args.model)
@@ -810,6 +1153,19 @@ def main():
         # generation would not stop at a turn boundary.
         manifest["eos_token_id"] = AutoTokenizer.from_pretrained(args.model).eos_token_id
 
+    if qk_norm:
+        manifest["qk_norm"] = True
+    if moe:
+        manifest["moe_num_experts"] = moe["n_exp"]
+        manifest["moe_top_k"] = moe["top_k"]
+        manifest["moe_intermediate_size"] = moe["inter"]
+        manifest["moe_norm_topk"] = moe["norm_topk"]
+        if moe["shared_inter"]:
+            manifest["moe_shared_expert_intermediate_size"] = moe["shared_inter"]
+            manifest["moe_shared_gate"] = True
+        manifest["moe_layers"] = sorted(moe_set)
+        manifest["experts"] = {}
+
     if hybrid:
         # rot_dim: the client's partial rotary takes a dimension, not a
         # fraction. The fraction is in rope_parameters/rope_scaling
@@ -844,6 +1200,9 @@ def main():
 
     print("Packing client.bin...")
     packed = {}  # filename -> {tensor name: array}, kept only for blocks the verify step below checks
+    # The two sampled experts of the first MoE block, captured as they are
+    # packed: with --delete-shards the source may be gone by verify time.
+    packed_experts = {}
     norm_arr = f32(sd["model.norm.weight"])
     if hybrid:
         norm_arr = norm_arr + 1.0
@@ -867,20 +1226,58 @@ def main():
         manifest["files"]["lm_head.bin"] = pack_file(out_dir, "lm_head.bin", lm_head, args.dtype)
 
     # --- Per-block weights ---
+    # The router stays f32 like conv1d: small, and quantization noise near a
+    # routing tie changes which experts run.
+    force_f32 = FORCE_F32_NAMES | {"router"}
+    MOE_DENSE = ("gate_proj", "up_proj", "down_proj")
     for i in range(n_layer):
         filename = f"block_{i:02d}.bin"
+        is_moe = i in moe_set
         if hybrid:
             kind = layer_types[i]
-            tensors = (full_attn_layer_tensors(sd, i, cfg) if kind == "full_attention"
-                       else linear_attn_layer_tensors(sd, i, dims))
-            print(f"Packing {filename} ({kind})...")
+            if kind == "full_attention":
+                tensors = full_attn_layer_tensors(sd, i, cfg, ffn=not is_moe)
+            elif f"model.layers.{i}.linear_attn.in_proj_qkvz.weight" in sd:
+                tensors = linear_attn_fused_layer_tensors(sd, i, dims)
+                # The fused builder carries no FFN; a dense layer's rides along.
+                if not is_moe:
+                    p = f"model.layers.{i}"
+                    tensors += [(n, f32(sd[f"{p}.mlp.{n}.weight"])) for n in MOE_DENSE]
+            else:
+                tensors = linear_attn_layer_tensors(sd, i, dims, ffn=not is_moe)
+            if is_moe:
+                tensors += moe_ffn_tensors(sd, i, cfg, moe, plus_one=True)
+            print(f"Packing {filename} ({kind}{', moe' if is_moe else ''})...")
             manifest["files"][filename] = pack_file(out_dir, filename, tensors, args.dtype,
-                                                      force_f32=FORCE_F32_NAMES)
+                                                      force_f32=force_f32)
+        elif qk_norm:
+            tensors = qwen3_attn_layer_tensors(sd, i, cfg)
+            if is_moe:
+                tensors += moe_ffn_tensors(sd, i, cfg, moe, plus_one=False)
+            else:
+                p = f"model.layers.{i}"
+                tensors += [(name, f32(sd[f"{p}.mlp.{name}.weight"])) for name in MOE_DENSE]
+            print(f"Packing {filename}{' (moe)' if is_moe else ''}...")
+            manifest["files"][filename] = pack_file(out_dir, filename, tensors, args.dtype,
+                                                      force_f32=force_f32)
         else:
             p = f"model.layers.{i}"
             tensors = [(name, f32(sd[f"{p}.{key}"])) for name, key in BLOCK_TENSORS]
             print(f"Packing {filename}...")
             manifest["files"][filename] = pack_file(out_dir, filename, tensors, args.dtype)
+        if is_moe:
+            def experts_of(layer):
+                for e in range(moe["n_exp"]):
+                    tensors_e = expert_tensors(sd, layer, e)
+                    if (layer == min(moe_set) and not args.no_verify
+                            and e in (0, moe["n_exp"] - 1)):
+                        packed_experts[e] = dict(tensors_e)
+                    yield tensors_e
+            manifest["experts"][f"block_{i:02d}"] = pack_expert_file(
+                out_dir, f"block_{i:02d}.experts.bin", experts_of(i), args.dtype)
+            if isinstance(sd, Shards):
+                sd.consume(f"model.layers.{i}.mlp.experts.gate_up_proj")
+                sd.consume(f"model.layers.{i}.mlp.experts.down_proj")
         if i in verify_block_idxs:
             packed[filename] = dict(tensors)
 
@@ -965,8 +1362,16 @@ def main():
                           if layer_types[i] == "full_attention" else
                           ["input_layernorm", "in_proj_q", "in_proj_k", "conv1d_v",
                            "gate_params", "down_proj"])
+            elif qk_norm:
+                names = ["input_layernorm", "q_proj", "q_norm", "k_proj", "down_proj"]
             else:
                 names = ["input_layernorm", "q_proj", "k_proj", "down_proj"]
+            # A MoE block has no dense FFN; its router (and shared expert)
+            # stand in. The routed expert tables are checked separately below.
+            if i in moe_set:
+                names = [n for n in names if n not in MOE_DENSE] + ["router"]
+                if moe["shared_inter"]:
+                    names.append("shared_down_proj")
             for name in names:
                 key = (f"block_{i:02d}.bin", name)
                 if key not in seen:
@@ -1013,12 +1418,51 @@ def main():
             worst = max(worst, err)
             print(f"  ok  {fname}:{tname}  shape {list(loaded.shape)}"
                   + (f"  max |Δ| {err:.2e}" if entry_dtype != "f32" else ""))
+        # A sample of expert records, read back through the record geometry
+        # the browser uses (offset arithmetic, slice table), so a wrong
+        # record_bytes or slice offset fails here, not in a tab.
+        if moe:
+            first = min(moe_set)
+            desc = manifest["experts"][f"block_{first:02d}"]
+            for e in (0, moe["n_exp"] - 1):
+                want = packed_experts[e]
+                with open(f"{out_dir}/{desc['file']}", "rb") as f:
+                    f.seek(e * desc["record_bytes"])
+                    rec = f.read(desc["record_bytes"])
+                for sl in desc["slices"]:
+                    if sl["dtype"] == "q8":
+                        n, k = sl["shape"]
+                        group = sl["group"]
+                        ngroup = (k + group - 1) // group
+                        q = np.frombuffer(rec, np.int8, n * k, sl["offset"]).reshape(n, k)
+                        scale = np.frombuffer(rec, np.float32, n * ngroup,
+                                              sl["scales_offset"]).reshape(n, ngroup)
+                        pad = ngroup * group - k
+                        qq = np.pad(q, ((0, 0), (0, pad))) if pad else q
+                        back = (qq.astype(np.float32).reshape(n, ngroup, group)
+                                * scale[:, :, None]).reshape(n, ngroup * group)[:, :k]
+                        span = float(np.abs(want[sl["name"]]).max()) or 1.0
+                        rel = float(np.abs(back - want[sl["name"]]).max()) / span
+                        if rel > 1.5 / 254:
+                            sys.exit(f"FAIL {desc['file']} expert {e} {sl['name']}: q8 "
+                                     f"round trip off by {rel * 100:.2f}% of max|w|")
+                    else:
+                        dt = NUMPY_DTYPE[sl["dtype"]]
+                        back = np.frombuffer(rec, dt, sl["shape"][0] * sl["shape"][1],
+                                             sl["offset"]).reshape(sl["shape"])
+                        if not np.array_equal(back, cast(want[sl["name"]], sl["dtype"])):
+                            sys.exit(f"FAIL {desc['file']} expert {e} {sl['name']}: "
+                                     f"round trip is not bit-exact")
+                print(f"  ok  {desc['file']} expert {e}: all slices round-trip")
+
         if args.dtype == "q8":
             print(f"  worst dequantisation error: {worst * 100:.3f}% of max|w|")
         elif args.dtype != "f32":
             print(f"  worst rounding error across the sampled tensors: {worst:.2e}")
 
     total = sum(os.path.getsize(f"{out_dir}/{f}") for f in manifest["files"])
+    total += sum(os.path.getsize(f"{out_dir}/{d['file']}")
+                 for d in manifest.get("experts", {}).values())
     print(f"\nAll checks passed.  {total / 1e6:.1f} MB across "
           f"{len(manifest['files'])} files in {out_dir}/")
     print(f"\nTo serve it, set checkpoint.json to "

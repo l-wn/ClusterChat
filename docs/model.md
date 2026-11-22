@@ -198,6 +198,55 @@ by how often they are adopted, held while a probe has promised one, and dropped
 with the page index when a claim grows, since both are indexed by a block
 layout that just changed.
 
+## MoE FFN (Qwen3-MoE / Qwen3-Next routed experts)
+
+On a checkpoint with `moe_num_experts`, the blocks named in `moe_layers`
+replace the dense SwiGLU with a routed mixture (both attention kinds call the
+same FFN, so this composes with the hybrid layout):
+
+```
+h      = rmsnorm(x, post_attention_layernorm)
+logits = h @ router^T                   # [T, nExp (+1 shared-gate column)]
+sel, w = top-K of logits per row        # moe_route
+hk     = silu(h @ gate_e^T) * (h @ up_e^T)      e = sel[k]     # moe_gus
+x     += sum over k, in slot order, of w[k] * (hk @ down_e^T)  # moe_dnc
+x     += sigmoid(logits[:, nExp]) * SwiGLU_shared(h)           # when shared
+```
+
+The expert tables are stacked ([nExp*inter, H] gate/up, [nExp*H, inter] down,
+q8 like any projection) and indexed through `sel`, so the same compiled
+kernels serve a resident model (sel holds expert ids) and an offloaded one
+(sel holds pool slot ids): only the base address a copy wrote changes, never
+the arithmetic. The router stays f32 (quantization noise near a routing tie
+would change which experts run). The shared expert is a dense SwiGLU through
+the ordinary matmul path, with its sigmoid gate read from the router's extra
+column (the converter appends `shared_expert_gate` as the router's last row).
+
+**Routing is order-total.** Ranking compares u32 sort keys (sign-flipped IEEE
+bits; -0 keyed as +0; NaN keyed below everything), ties broken by the lower
+expert id, so a tie resolves identically on every GPU at any batch width. The
+combine weights are HF's `norm_topk_prob` semantics: `exp(l_k - l_top)` over
+the picked sum (renormalised), or over the full softmax when false. Routing
+is a pure function of the row, which is what keeps batching, speculation and
+splitting bit-exact through a MoE layer (`moe row in batch == row alone` in
+kernels.test.js).
+
+**Exactness is per engine, not across engines.** Within the mesh, a row's
+routing and combine are bit-identical however the work is split. Against
+HuggingFace, routing is a discontinuous function of the logits: where a row's
+K-th and (K+1)-th logits are within accumulated float drift (the int8 KV
+cache contributes most of it), the two implementations can honestly pick
+different experts. Trained checkpoints route with wide margins almost
+everywhere; the tiny oracle fixtures enforce a margin
+(tools/dump_tiny_moe_oracle.py) so their 20-step greedy decode must match HF
+token for token, and tools/verify.gpu.mjs checks exactly that.
+
+Weight-format detail: a MoE block's routed tables live in their own
+`block_NN.experts.bin` — `nExp` records, 4 KiB-aligned, each
+`gate|up|down` (q8: int8 data then f32 scales per slice) — described by the
+manifest's `experts` section. The resident loader re-stacks records into the
+kernels' tables; the offload tiers read one expert as one contiguous record.
+
 ## Gated DeltaNet block (Qwen3.8-27B linear attention)
 
 No KV cache: each session carries a fixed-size recurrent state per layer,
@@ -345,6 +394,9 @@ dispatch shape:
 | `copy_f32` | a buffer copy inside a compute pass (speculative snapshots, the MTP head's inputs) |
 | `argmax_rows` | each row's argmax as an f32 token id (the MTP draft chain) |
 | `topk_stage` | per-row top M (value, index), bitonic sort of 1024 per workgroup, staged (GPU sampling) |
+| `moe_route` | per-row top-K experts + combine weights, order-total (MoE FFN above) |
+| `moe_gus`, `moe_dnc` | the routed experts' SwiGLU, and down + weighted combine + residual add; f32 and q8 builds |
+| `sigmoid_scale_add` | `out[t] += sigmoid(g[t]) * y[t]`: the shared expert's gate |
 
 ## Verification
 

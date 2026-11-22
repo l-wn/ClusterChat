@@ -15,7 +15,7 @@
 // Files are fetched one at a time, so onProgress can drive a UI and peak host
 // memory is one file plus the embedding table.
 
-import { uploadF32, uploadF16, uploadQ8, isQ8, q8Of, DIMS } from './kernels.js';
+import { uploadF32, uploadF16, uploadQ8, isQ8, q8Of, DIMS, MOE_EXPERTS_MAX } from './kernels.js';
 import { DTYPE_BYTES, storedBytes, fileBytes } from '../split.js';
 
 // Weight formats the kernels can read. f16 and q8 reduce the download and the
@@ -176,6 +176,12 @@ export function dimsFromManifest(manifest) {
         bytes:      DTYPES[manifest.dtype ?? 'f32']?.bytes ?? 4,
         layer_types,
         hybrid,
+        // Qwen3-family attention: q/k RMSNorm after projection, and an
+        // attention output width of n_head*head_dim, which need not equal
+        // hidden (o_proj is rectangular). Hybrid checkpoints have both
+        // already; this flag carries them on a uniform-attention checkpoint
+        // (qwen3_moe).
+        qkNorm: !!manifest.qk_norm,
         // Actual file sizes, for split.js's blockWeightBytes() and endBytes().
         // Undefined when the manifest lists no files.
         stored:     storedBytes(manifest),
@@ -187,6 +193,26 @@ export function dimsFromManifest(manifest) {
         // The MTP draft head (tools/convert_hf.py export_mtp()): its file and
         // how many vocabulary rows it drafts over. Undefined without one.
         mtp: manifest.mtp ? { file: manifest.mtp.file, draftVocab: manifest.mtp.draft_vocab } : undefined,
+        // The MoE FFN's widths (docs/model.md, MoE FFN). `layers` is the set
+        // of block indices whose FFN is routed — every block when the
+        // manifest does not say (qwen3_moe's decoder_sparse_step can leave
+        // some dense). `nExpS` is the router matmul's output width: the
+        // expert logits plus one trailing shared-gate column when the shared
+        // expert is gated (the converter appends that row to the router).
+        moe: manifest.moe_num_experts ? (() => {
+            const sharedGate = !!manifest.moe_shared_gate;
+            return {
+                nExp:        manifest.moe_num_experts,
+                K:           manifest.moe_top_k,
+                inter:       manifest.moe_intermediate_size,
+                sharedInter: manifest.moe_shared_expert_intermediate_size ?? 0,
+                sharedGate,
+                normTopk:    manifest.moe_norm_topk !== false,
+                nExpS:       manifest.moe_num_experts + (sharedGate ? 1 : 0),
+                layers:      new Set(manifest.moe_layers
+                                 ?? Array.from({ length: manifest.n_layer }, (_, i) => i)),
+            };
+        })() : undefined,
         linear: hybrid ? {
             nK:  manifest.linear_num_key_heads,
             nV:  manifest.linear_num_value_heads,
@@ -217,9 +243,9 @@ export function checkManifest(manifest, d = dimsFromManifest(manifest)) {
         problems.push(`dtype ${manifest.dtype}, but only ${Object.keys(DTYPES).join('/')} `
             + `are implemented`);
 
-    // Non-hybrid checkpoints only: a hybrid full-attention layer's q width
-    // differs from hidden (Qwen3.8-27B: 6144 vs 5120).
-    if (!d.hybrid && d.n_heads * d.head_dim !== d.hidden)
+    // A hybrid or qk_norm checkpoint's full-attention q width may differ
+    // from hidden (Qwen3.8-27B: 6144 vs 5120; Qwen3-30B-A3B: 4096 vs 2048).
+    if (!d.hybrid && !d.qkNorm && d.n_heads * d.head_dim !== d.hidden)
         problems.push(`n_head*head_dim (${d.n_heads * d.head_dim}) != hidden (${d.hidden})`);
     if (d.hybrid && d.linear.nV % d.linear.nK !== 0)
         problems.push(`linear_num_value_heads (${d.linear.nV}) not divisible by `
@@ -229,6 +255,23 @@ export function checkManifest(manifest, d = dimsFromManifest(manifest)) {
         problems.push(`n_head (${d.n_heads}) not divisible by n_kv_head (${d.n_kv_heads})`);
     if (d.head_dim % 2 !== 0)
         problems.push(`head_dim (${d.head_dim}) must be even for RoPE's split-half pairing`);
+    if (d.moe) {
+        if (!(d.moe.K >= 1) || d.moe.K > d.moe.nExp)
+            problems.push(`moe_top_k (${d.moe.K}) must be in [1, moe_num_experts (${d.moe.nExp})]`);
+        if (d.moe.nExp > MOE_EXPERTS_MAX)
+            problems.push(`moe_num_experts (${d.moe.nExp}) exceeds the route kernel's `
+                + `${MOE_EXPERTS_MAX}`);
+        if (d.moe.inter % 4 || d.hidden % 4)
+            problems.push(`moe_intermediate_size (${d.moe.inter}) and hidden (${d.hidden}) `
+                + `must be multiples of 4: the MoE kernels read vec4 with no scalar fallback`);
+        if (manifest.dtype === 'f16')
+            problems.push('f16 expert weights: the MoE kernels read f32 or q8 only');
+        for (const i of d.moe.layers) {
+            if (!expertsDesc(manifest, i))
+                problems.push(`moe_layers names block ${i} but the manifest has no `
+                    + `experts entry for it`);
+        }
+    }
     if (manifest.rope_scaling) {
         const need = ['factor', 'low_freq_factor', 'high_freq_factor',
             'original_max_position_embeddings'];
@@ -444,6 +487,36 @@ export async function loadFile(baseUrl, filename, onBytes,
     return out.buffer;
 }
 
+// loadFile for a consumer that wants the bytes as they arrive instead of one
+// ArrayBuffer at the end: each ranged chunk goes to `sink(at, bytes)` and is
+// then dropped, so a file larger than memory can stream into an OPFS copy or
+// a mapped park buffer (experts.js parkWriter, expert-disk.js ingest). `from`
+// resumes mid-file (an ingest's checkpoint). `bytes` — the file's size from
+// the manifest — is required: this path never buffers, so it cannot fall back
+// to a whole-body GET.
+export async function loadFileInto(baseUrl, filename, sink,
+                                   { bytes, from = 0, onBytes, stallMs, retries } = {}) {
+    const url = `${baseUrl}/${filename}`;
+    if (!(bytes > 0)) throw new Error(`${filename}: loadFileInto needs the manifest size`);
+    let done = from;
+    while (done < bytes) {
+        const to = Math.min(done + CHUNK, bytes) - 1;
+        const { status, buf } = await fetchRange(url, done, to, { stallMs, retries });
+        if (!buf.byteLength) throw new Error(`${filename}: empty range at ${done}`);
+        // A server that ignores Range answers 200 with the whole body; feed
+        // the part asked for and finish.
+        const got = status === 206 ? new Uint8Array(buf)
+                                   : new Uint8Array(buf, done, Math.min(bytes - done, buf.byteLength - done));
+        // Counted before the sink runs: a sink may transfer the chunk's
+        // buffer to a worker (the OPFS ingest does), and a view on a detached
+        // buffer reads byteLength 0 — which would refetch this range forever.
+        const n = got.byteLength;
+        await sink(done, got);
+        done += n;
+        onBytes?.(done, bytes);
+    }
+}
+
 // One .bin → { name: GPUBuffer }, checking each tensor's shape against
 // `expected`, which maps name → shape.
 //
@@ -559,8 +632,10 @@ function fullAttnBlockShapes(d) {
         up_proj:                  [d.ffn, H],
         down_proj:                [H, d.ffn],
     };
-    if (d.hybrid) {
-        shapes.attn_gate = [qDim, H];
+    // The attention output gate rides only on the hybrid family's layers;
+    // QK-norm also on plain Qwen3 attention (d.qkNorm).
+    if (d.hybrid) shapes.attn_gate = [qDim, H];
+    if (d.hybrid || d.qkNorm) {
         shapes.q_norm = [d.head_dim];
         shapes.k_norm = [d.head_dim];
     }
@@ -594,8 +669,112 @@ function linearAttnBlockShapes(d) {
     };
 }
 
-function blockShapes(d, kind = 'full_attention') {
-    return kind === 'linear_attention' ? linearAttnBlockShapes(d) : fullAttnBlockShapes(d);
+// `index` is the block's global index, which decides whether its FFN is the
+// dense SwiGLU or the routed mixture: a MoE block drops gate/up/down for the
+// router (and the shared expert's three projections, when it has one). The
+// routed expert tables live in their own file (loadExperts), not here.
+function blockShapes(d, kind = 'full_attention', index = null) {
+    const shapes = kind === 'linear_attention' ? linearAttnBlockShapes(d) : fullAttnBlockShapes(d);
+    if (index == null || !d.moe?.layers.has(index)) return shapes;
+    const H = d.hidden, m = d.moe;
+    delete shapes.gate_proj;
+    delete shapes.up_proj;
+    delete shapes.down_proj;
+    shapes.router = [m.nExpS, H];
+    if (m.sharedInter > 0) {
+        shapes.shared_gate_proj = [m.sharedInter, H];
+        shapes.shared_up_proj   = [m.sharedInter, H];
+        shapes.shared_down_proj = [H, m.sharedInter];
+    }
+    return shapes;
+}
+
+// The manifest's record descriptor for one MoE block's experts file, or
+// undefined. Keyed without the extension, so the layout can change without
+// renaming the section.
+export function expertsDesc(manifest, index) {
+    return manifest.experts?.[`block_${String(index).padStart(2, '0')}`];
+}
+
+// Fetch one MoE block's experts file and assemble its per-expert records into
+// the stacked tables the MoE kernels index ([nExp*inter, H] gate/up and
+// [nExp*H, inter] down, plus stacked scales for q8). Records are 4 KiB-
+// aligned so the offload tiers read one expert in one contiguous read; the
+// resident path pays one de-interleaving pass here instead.
+export async function loadExperts(device, { baseUrl, manifest, d, index, onBytes } = {}) {
+    baseUrl ??= await activeWeights();
+    const desc = expertsDesc(manifest, index);
+    if (!desc) throw new Error(`block ${index}: manifest has no experts entry`);
+    const blob = await loadFile(baseUrl, desc.file, onBytes, { bytes: desc.size });
+    return uploadExpertRecords(device, blob, desc, d);
+}
+
+// The record → stacked-table assembly, shared with the offload tiers' ingest
+// checks. `blob` holds `desc.experts` records of `desc.record_bytes` each.
+export function uploadExpertRecords(device, blob, desc, d) {
+    const m = d.moe;
+    const expect = {
+        gate: [m.inter, d.hidden], up: [m.inter, d.hidden], down: [d.hidden, m.inter],
+    };
+    const n = desc.experts;
+    if (blob.byteLength < n * desc.record_bytes)
+        throw new Error(`${desc.file}: ${blob.byteLength} bytes for ${n} records of `
+            + `${desc.record_bytes}`);
+    const out = {};
+    let total = 0;
+    // Two scopes, as uploadTensors: a failed createBuffer is 'out-of-memory',
+    // and the writeBuffer that follows on the invalid buffer is 'validation'.
+    device.pushErrorScope('out-of-memory');
+    device.pushErrorScope('validation');
+    const byName = new Map((desc.slices ?? []).map((s) => [s.name, s]));
+    try {
+        for (const [name, shape] of Object.entries(expect)) {
+            const sl = byName.get(name);
+            if (!sl) throw new Error(`${desc.file}: no slice named ${name}`);
+            if (sl.shape.length !== 2 || sl.shape[0] !== shape[0] || sl.shape[1] !== shape[1])
+                throw new Error(`${desc.file}:${name} shape [${sl.shape}], expected [${shape}]`);
+            if (sl.dtype === 'q8') {
+                if (sl.scales_offset == null || !sl.group)
+                    throw new Error(`${desc.file}:${name} is q8 but carries no scales/group`);
+                const data = new Uint8Array(n * sl.size);
+                const scales = new Float32Array(n * (sl.scales_size / 4));
+                for (let e = 0; e < n; e++) {
+                    const at = e * desc.record_bytes;
+                    data.set(new Uint8Array(blob, at + sl.offset, sl.size), e * sl.size);
+                    scales.set(new Float32Array(blob, at + sl.scales_offset, sl.scales_size / 4),
+                               e * (sl.scales_size / 4));
+                }
+                out[name] = uploadQ8(device, data, scales, sl.group);
+                total += data.byteLength + scales.byteLength;
+            } else if (sl.dtype === 'f32' || sl.dtype == null) {
+                const data = new Float32Array(n * (sl.size / 4));
+                for (let e = 0; e < n; e++) {
+                    data.set(new Float32Array(blob, e * desc.record_bytes + sl.offset, sl.size / 4),
+                             e * (sl.size / 4));
+                }
+                out[name] = uploadF32(device, data);
+                total += data.byteLength;
+            } else {
+                throw new Error(`${desc.file}:${name} dtype ${sl.dtype}: the MoE kernels `
+                    + `read f32 or q8 only`);
+            }
+        }
+    } catch (err) {
+        device.popErrorScope().catch(() => {});
+        device.popErrorScope().catch(() => {});
+        destroyTensors(...Object.values(out));
+        throw err;
+    }
+    // Popped in the reverse of the push order.
+    return device.popErrorScope().then(async (validation) => {
+        const oom = await device.popErrorScope();
+        if (oom || validation) {
+            destroyTensors(...Object.values(out));
+            throw new Error(`${desc.file}: GPU ran out of memory uploading the expert tables `
+                + `(${(oom ?? validation).message || 'out of memory'})`);
+        }
+        return Object.defineProperty(out, 'bytes', { value: total, writable: true });
+    });
 }
 
 // f16 weights need a device created with `shader-f16`. Checked before the
@@ -614,7 +793,7 @@ function dtypeOf(device, manifest, baseUrl) {
 // Load and upload one block, the unit a peer downloads and starts serving.
 // `index` is the block's index in the model, not in the caller's range.
 export async function loadBlock(device, { baseUrl, manifest, d, index,
-                                          onBytes } = {}) {
+                                          onBytes, experts } = {}) {
     baseUrl ??= await activeWeights();
     const fn = `block_${String(index).padStart(2, '0')}.bin`;
     const blob = await loadFile(baseUrl, fn, onBytes, { bytes: fileBytes(manifest, fn) });
@@ -622,8 +801,20 @@ export async function loadBlock(device, { baseUrl, manifest, d, index,
     // absent). It is attached to the weights, and model.js's block()
     // dispatches on it.
     const kind = d.layer_types?.[index] ?? 'full_attention';
-    const uploaded = await uploadTensors(device, blob, manifest.files[fn], fn, blockShapes(d, kind),
-        dtypeOf(device, manifest, baseUrl));
+    const uploaded = await uploadTensors(device, blob, manifest.files[fn], fn,
+        blockShapes(d, kind, index), dtypeOf(device, manifest, baseUrl));
+    // A MoE block's routed expert tables ride in their own file. Resident
+    // path: fetched and stacked here; an offloading engine skips this and
+    // routes the records to its expert store instead (`experts: false`).
+    if (d.moe?.layers.has(index) && experts !== false) {
+        try {
+            uploaded.experts = await loadExperts(device, { baseUrl, manifest, d, index, onBytes });
+        } catch (err) {
+            destroyTensors(...Object.values(uploaded));
+            throw err;
+        }
+        uploaded.bytes += uploaded.experts.bytes;
+    }
     return Object.assign(uploaded, { kind });
 }
 

@@ -45,6 +45,7 @@ const COPY_DST  = 0x08;
 const COPY_SRC  = 0x04;
 const UNIFORM   = 0x40;
 const MAP_READ  = 0x01;
+const MAP_WRITE = 0x02;
 
 // Uniform payloads. WGSL rounds uniform struct sizes up to a multiple of 16
 // bytes, so uniforms are built as 4 or 8 u32 slots, unused slots zero.
@@ -125,6 +126,15 @@ export function uploadQ8(device, data, scales, group) {
     return buf;
 }
 
+// An empty q8-shaped buffer pair, for the expert store's VRAM pools: slots
+// are filled by copyBufferToBuffer from parked or disk-read records, and the
+// kernels read it like any uploadQ8 result.
+export function makeQ8Storage(device, byteLength, scalesByteLength, group) {
+    const buf = makeStorage(device, byteLength);
+    q8Meta.set(buf, { scales: makeStorage(device, scalesByteLength), group });
+    return buf;
+}
+
 export function uploadU32(device, data) {
     const buf = device.createBuffer({
         size: Math.max(data.byteLength, 16),
@@ -138,6 +148,20 @@ export function makeStorage(device, byteLength, extraUsage = 0) {
     return device.createBuffer({
         size: Math.max(byteLength, 16),
         usage: STORAGE | COPY_DST | COPY_SRC | extraUsage,
+    });
+}
+
+// A host-visible upload buffer, mapped at creation: the CPU writes into its
+// mapped range, unmaps it, and the GPU's copy engine reads it as a copy
+// source. On a discrete GPU Dawn places MAP_WRITE memory in the upload heap —
+// system RAM — so the bytes never cost VRAM; the expert store parks offloaded
+// layers' experts in these (experts.js). A mapped buffer may not be referenced
+// by submitted commands, so the writer unmaps before the first copy.
+export function makeUpload(device, byteLength) {
+    return device.createBuffer({
+        size: Math.max(byteLength, 16),
+        usage: MAP_WRITE | COPY_SRC,
+        mappedAtCreation: true,
     });
 }
 
@@ -1859,6 +1883,425 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
+// --- MoE FFN (Qwen3-MoE / Qwen3-Next / Qwen4 mixture-of-experts layers) ---
+//
+// The routed MLP replaces the dense SwiGLU on a MoE layer: a router scores
+// `nExp` experts per row, the top K run, and their outputs are combined with
+// the router's weights (docs/model.md, MoE FFN). The shared expert, when the
+// checkpoint has one, is a dense SwiGLU over the same input and goes through
+// matmulNobias like any other projection; only the routed experts need
+// kernels of their own, because which rows of the expert tables a row reads
+// depends on that row's routing.
+//
+// Expert weights are stacked: gate/up are [nExp*inter, H] and down is
+// [nExp*H, inter], expert `e` owning rows [e*inter, (e+1)*inter) (or [e*H,
+// (e+1)*H)). The kernels index them through `sel`, so the same compiled
+// source serves a resident model (sel holds expert ids, the buffers hold all
+// nExp experts) and an offloaded one (sel holds pool slot ids, the buffers
+// hold P slots). Only the base address a copy wrote changes, never the
+// arithmetic — which is what keeps an offloaded peer's bits the resident
+// peer's.
+//
+// Every kernel is per-row work: a (row, slot, column) output has the same
+// lane split, accumulation expression and reduction tree at any batch width,
+// so a batched row gets the bits a one-row call gives, as the matmul GEMVs
+// guarantee (docs/model.md, Matching plain decoding row by row).
+
+// --- moe_route ---
+// Per row of logits: pick the top K experts and their combine weights.
+//
+//   sel[row*K + k]   the k-th expert, by (logit desc, index asc)
+//   selw[row*K + k]  norm = 1: exp(l_k - l_0) / sum over the K picked
+//                    norm = 0: exp(l_k - max) / sum over all nExp (softmax)
+//
+// Ranking is order-total via a u32 sort key (sign-flipped IEEE bits), so a
+// tie between equal logits — including +0/-0, which share a key — always
+// resolves to the lower expert id, on every GPU, at any batch width. A NaN
+// logit keys to 0, below every real value. The two weight modes are HF's
+// norm_topk_prob: softmax-then-renormalise-over-the-picked is computed as
+// exp(l_k - l_0) over the picked sum, which is the same value with the
+// numerics fixed to the row's own K logits.
+//
+// `stride` is the logits row stride: nExp, plus trailing columns the router
+// matmul also produced that routing must ignore (a shared-expert gate row).
+// bindings: logits, sel, selw, u{T, nExp, K, stride, norm}    dispatch: T
+const ROUTE_WG = 256;
+export const MOE_EXPERTS_MAX = 1024;
+export const moeRouteSrc = (norm) => memoSrc(`moe_route:${norm}`, () => /* wgsl */ `
+struct U { T: u32, nExp: u32, K: u32, stride: u32, norm: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read>       logits: array<f32>;
+@group(0) @binding(1) var<storage, read_write> sel:    array<u32>;
+@group(0) @binding(2) var<storage, read_write> selw:   array<f32>;
+@group(0) @binding(3) var<uniform>             u:      U;
+
+// Keys of every expert's logit; a picked expert's key is zeroed so the next
+// round skips it. 0 is below every real logit's key (even -inf's), so a
+// zeroed entry can never win a later round.
+var<workgroup> keys: array<u32, ${MOE_EXPERTS_MAX}u>;
+var<workgroup> rv: array<u32, ${ROUTE_WG}u>;
+var<workgroup> ri: array<u32, ${ROUTE_WG}u>;
+var<workgroup> red: array<f32, ${ROUTE_WG}u>;
+
+// Monotone f32 -> u32: compare(key(a), key(b)) == compare(a, b) for every
+// non-NaN pair. -0 maps to +0's key first, so the two tie (and the index
+// decides), as a CPU float compare would. NaN maps to 0, below everything.
+fn keyOf(v: f32) -> u32 {
+    var b = bitcast<u32>(select(v, 0.0, v == 0.0));
+    if ((b & 0x7f800000u) == 0x7f800000u && (b & 0x007fffffu) != 0u) { return 0u; }
+    return select(~b, b | 0x80000000u, (b & 0x80000000u) == 0u);
+}
+
+@compute @workgroup_size(${ROUTE_WG})
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wg.x;
+    let base = row * u.stride;
+    let t = lid.x;
+
+    for (var i = t; i < u.nExp; i += ${ROUTE_WG}u) {
+        keys[i] = keyOf(logits[base + i]);
+    }
+    workgroupBarrier();
+
+    // K rounds of argmax over the keys. Each thread scans its strided slice
+    // (higher key wins, lower index breaks ties), then a fixed tree reduces
+    // the ${ROUTE_WG} candidates. The shapes depend only on nExp, so a row's
+    // selection is the same in any batch.
+    for (var k = 0u; k < u.K; k++) {
+        var bestK = 0u;
+        var bestI = 0xffffffffu;
+        for (var i = t; i < u.nExp; i += ${ROUTE_WG}u) {
+            let kk = keys[i];
+            if (kk > bestK || (kk == bestK && i < bestI)) { bestK = kk; bestI = i; }
+        }
+        rv[t] = bestK;
+        ri[t] = bestI;
+        workgroupBarrier();
+        for (var s = ${ROUTE_WG}u / 2u; s > 0u; s >>= 1u) {
+            if (t < s) {
+                let ov = rv[t + s];
+                let oi = ri[t + s];
+                if (ov > rv[t] || (ov == rv[t] && oi < ri[t])) { rv[t] = ov; ri[t] = oi; }
+            }
+            workgroupBarrier();
+        }
+        if (t == 0u) {
+            sel[row * u.K + k] = ri[0];
+            keys[ri[0]] = 0u;
+        }
+        workgroupBarrier();
+    }
+
+    // Weights. The picked sum runs in slot order on one thread (K is small),
+    // so the bits do not depend on the workgroup size.
+    let top = logits[base + sel[row * u.K]];
+${norm ? `
+    if (t == 0u) {
+        var sum = 0.0;
+        for (var k = 0u; k < u.K; k++) {
+            sum += exp(logits[base + sel[row * u.K + k]] - top);
+        }
+        for (var k = 0u; k < u.K; k++) {
+            selw[row * u.K + k] = exp(logits[base + sel[row * u.K + k]] - top) / sum;
+        }
+    }
+` : `
+    // Full softmax over all nExp: strided per-thread partials, then the same
+    // fixed tree as the argmax. The top expert's logit is the true max.
+    var part = 0.0;
+    for (var i = t; i < u.nExp; i += ${ROUTE_WG}u) {
+        part += exp(logits[base + i] - top);
+    }
+    red[t] = part;
+    workgroupBarrier();
+    for (var s = ${ROUTE_WG}u / 2u; s > 0u; s >>= 1u) {
+        if (t < s) { red[t] += red[t + s]; }
+        workgroupBarrier();
+    }
+    if (t == 0u) {
+        for (var k = 0u; k < u.K; k++) {
+            selw[row * u.K + k] = exp(logits[base + sel[row * u.K + k]] - top) / red[0];
+        }
+    }
+`}
+}
+`);
+
+// --- moe_gus ---
+// The gate/up half of each routed expert, SiLU fused:
+//
+//   h[(row*K + slot) * inter + col] = silu(x[row] . gate_e[col]) * (x[row] . up_e[col])
+//   with e = sel[row*K + slot]
+//
+// One workgroup per (pair of row and slot, group of columns), with the
+// GEMV's lane split: LANES threads share a column, adjacent lanes read
+// adjacent addresses of the expert's row. Both dot products accumulate in the
+// loop, so each weight row is read once.
+// bindings: x, gate, up, sel, h, u{T, H, K, inter}
+// dispatch: ceil(inter/COLS), T*K
+const MOE_LANES = 32, MOE_COLS = 8;
+export const moeGusSrc = () => memoSrc('moe_gus', () => /* wgsl */ `
+struct U { T: u32, H: u32, K: u32, inter: u32 }
+@group(0) @binding(0) var<storage, read>       X:    array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read>       G:    array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read>       P:    array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read>       sel:  array<u32>;
+@group(0) @binding(4) var<storage, read_write> h:    array<f32>;
+@group(0) @binding(5) var<uniform>             u:    U;
+
+var<workgroup> redG: array<f32, ${MOE_LANES * MOE_COLS}u>;
+var<workgroup> redU: array<f32, ${MOE_LANES * MOE_COLS}u>;
+
+@compute @workgroup_size(${MOE_LANES * MOE_COLS})
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    let lane = tid % ${MOE_LANES}u;
+    let col = wg.x * ${MOE_COLS}u + tid / ${MOE_LANES}u;
+    let pair = wg.y;
+    let row = pair / u.K;
+    let e = sel[pair];
+    let live = col < u.inter;
+
+    var accG = 0.0;
+    var accU = 0.0;
+    if (live) {
+        let K4 = u.H / 4u;
+        let xBase = row * K4;
+        let wBase = (e * u.inter + col) * K4;
+        for (var i = lane; i < K4; i += ${MOE_LANES}u) {
+            let xv = X[xBase + i];
+            accG += dot(xv, G[wBase + i]);
+            accU += dot(xv, P[wBase + i]);
+        }
+    }
+
+    redG[tid] = accG;
+    redU[tid] = accU;
+    workgroupBarrier();
+    for (var s = ${MOE_LANES}u / 2u; s > 0u; s >>= 1u) {
+        if (lane < s) { redG[tid] += redG[tid + s]; redU[tid] += redU[tid + s]; }
+        workgroupBarrier();
+    }
+
+    if (lane == 0u && live) {
+        let g = redG[tid];
+        h[pair * u.inter + col] = g / (1.0 + exp(-g)) * redU[tid];
+    }
+}
+`);
+
+// moe_gus over q8 expert weights: the GEMV's quantization-group lane layout
+// (matmulGemvQ8Src), one group's words per lane set, the scale applied to
+// each group's dot product. Scales are stacked like the weights: expert e's
+// row r uses GS/PS[(e*inter + r) * nGroup + g].
+// bindings: x, gate, gateScales, up, upScales, sel, h, u{T, H, K, inter}
+// dispatch: ceil(inter/COLS), T*K
+export const moeGusQ8Src = (group) => memoSrc(`moe_gus_q8:${group}`, () => {
+    const LANES = group / 4;
+    const COLS = Math.max(1, Math.floor(256 / LANES));
+    const WG = LANES * COLS;
+    return /* wgsl */ `
+struct U { T: u32, H: u32, K: u32, inter: u32 }
+@group(0) @binding(0) var<storage, read>       X:   array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read>       G:   array<u32>;
+@group(0) @binding(2) var<storage, read>       GS:  array<f32>;
+@group(0) @binding(3) var<storage, read>       P:   array<u32>;
+@group(0) @binding(4) var<storage, read>       PS:  array<f32>;
+@group(0) @binding(5) var<storage, read>       sel: array<u32>;
+@group(0) @binding(6) var<storage, read_write> h:   array<f32>;
+@group(0) @binding(7) var<uniform>             u:   U;
+
+var<workgroup> redG: array<f32, ${WG}u>;
+var<workgroup> redU: array<f32, ${WG}u>;
+
+@compute @workgroup_size(${WG})
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    let lane = tid % ${LANES}u;
+    let col = wg.x * ${COLS}u + tid / ${LANES}u;
+    let pair = wg.y;
+    let row = pair / u.K;
+    let e = sel[pair];
+    let live = col < u.inter;
+
+    let K4 = u.H / 4u;
+    let nGroup = (u.H + ${group}u - 1u) / ${group}u;
+
+    var accG = 0.0;
+    var accU = 0.0;
+    if (live) {
+        let xBase = row * K4;
+        let wBase = (e * u.inter + col) * K4;
+        let sBase = (e * u.inter + col) * nGroup;
+        for (var g = 0u; g < nGroup; g++) {
+            let idx = g * ${LANES}u + lane;
+            if (idx < K4) {
+                let xv = X[xBase + idx];
+                accG += GS[sBase + g] * dot(xv, vec4<f32>(unpack4xI8(G[wBase + idx])));
+                accU += PS[sBase + g] * dot(xv, vec4<f32>(unpack4xI8(P[wBase + idx])));
+            }
+        }
+    }
+
+    redG[tid] = accG;
+    redU[tid] = accU;
+    workgroupBarrier();
+    for (var s = ${LANES}u / 2u; s > 0u; s >>= 1u) {
+        if (lane < s) { redG[tid] += redG[tid + s]; redU[tid] += redU[tid + s]; }
+        workgroupBarrier();
+    }
+
+    if (lane == 0u && live) {
+        let g = redG[tid];
+        h[pair * u.inter + col] = g / (1.0 + exp(-g)) * redU[tid];
+    }
+}
+`;
+});
+
+// --- moe_dnc ---
+// The down projection of every routed expert, the weighted combine, and the
+// residual add, in one dispatch:
+//
+//   x[row*H + col] += sum over slots k (in slot order) of
+//                     selw[row*K + k] * (h[row*K + k] . down_e[col])
+//
+// Slots run in a uniform sequential loop, each dot with the GEMV lane split
+// and a fixed tree, and one f32 accumulator per (row, col) — the combine
+// order is the selection order, always, so the bits never depend on batch
+// width or on where the expert weights live.
+// bindings: h, down, sel, selw, x, u{T, H, K, inter}
+// dispatch: ceil(H/COLS), T
+export const moeDncSrc = () => memoSrc('moe_dnc', () => /* wgsl */ `
+struct U { T: u32, H: u32, K: u32, inter: u32 }
+@group(0) @binding(0) var<storage, read>       h:    array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read>       D:    array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read>       sel:  array<u32>;
+@group(0) @binding(3) var<storage, read>       selw: array<f32>;
+@group(0) @binding(4) var<storage, read_write> x:    array<f32>;
+@group(0) @binding(5) var<uniform>             u:    U;
+
+var<workgroup> red: array<f32, ${MOE_LANES * MOE_COLS}u>;
+
+@compute @workgroup_size(${MOE_LANES * MOE_COLS})
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    let lane = tid % ${MOE_LANES}u;
+    let col = wg.x * ${MOE_COLS}u + tid / ${MOE_LANES}u;
+    let row = wg.y;
+    let live = col < u.H;
+    let colBase = tid - lane;
+
+    var acc = 0.0;
+    for (var k = 0u; k < u.K; k++) {
+        let e = sel[row * u.K + k];
+        var dotv = 0.0;
+        if (live) {
+            let K4 = u.inter / 4u;
+            let hBase = (row * u.K + k) * K4;
+            let wBase = (e * u.H + col) * K4;
+            for (var i = lane; i < K4; i += ${MOE_LANES}u) {
+                dotv += dot(h[hBase + i], D[wBase + i]);
+            }
+        }
+        red[tid] = dotv;
+        workgroupBarrier();
+        for (var s = ${MOE_LANES}u / 2u; s > 0u; s >>= 1u) {
+            if (lane < s) { red[tid] += red[tid + s]; }
+            workgroupBarrier();
+        }
+        acc += selw[row * u.K + k] * red[colBase];
+        workgroupBarrier();
+    }
+
+    if (lane == 0u && live) { x[row * u.H + col] += acc; }
+}
+`);
+
+// moe_dnc over q8 expert weights. Group scales apply per group's dot product,
+// inside each slot's reduction.
+// bindings: h, down, downScales, sel, selw, x, u{T, H, K, inter}
+// dispatch: ceil(H/COLS), T
+export const moeDncQ8Src = (group) => memoSrc(`moe_dnc_q8:${group}`, () => {
+    const LANES = group / 4;
+    const COLS = Math.max(1, Math.floor(256 / LANES));
+    const WG = LANES * COLS;
+    return /* wgsl */ `
+struct U { T: u32, H: u32, K: u32, inter: u32 }
+@group(0) @binding(0) var<storage, read>       h:    array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read>       D:    array<u32>;
+@group(0) @binding(2) var<storage, read>       DS:   array<f32>;
+@group(0) @binding(3) var<storage, read>       sel:  array<u32>;
+@group(0) @binding(4) var<storage, read>       selw: array<f32>;
+@group(0) @binding(5) var<storage, read_write> x:    array<f32>;
+@group(0) @binding(6) var<uniform>             u:    U;
+
+var<workgroup> red: array<f32, ${WG}u>;
+
+@compute @workgroup_size(${WG})
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    let lane = tid % ${LANES}u;
+    let col = wg.x * ${COLS}u + tid / ${LANES}u;
+    let row = wg.y;
+    let live = col < u.H;
+    let colBase = tid - lane;
+
+    let K4 = u.inter / 4u;
+    let nGroup = (u.inter + ${group}u - 1u) / ${group}u;
+
+    var acc = 0.0;
+    for (var k = 0u; k < u.K; k++) {
+        let e = sel[row * u.K + k];
+        var dotv = 0.0;
+        if (live) {
+            let hBase = (row * u.K + k) * K4;
+            let wBase = (e * u.H + col) * K4;
+            let sBase = (e * u.H + col) * nGroup;
+            for (var g = 0u; g < nGroup; g++) {
+                let idx = g * ${LANES}u + lane;
+                if (idx < K4) {
+                    dotv += DS[sBase + g] * dot(h[hBase + idx], vec4<f32>(unpack4xI8(D[wBase + idx])));
+                }
+            }
+        }
+        red[tid] = dotv;
+        workgroupBarrier();
+        for (var s = ${LANES}u / 2u; s > 0u; s >>= 1u) {
+            if (lane < s) { red[tid] += red[tid + s]; }
+            workgroupBarrier();
+        }
+        acc += selw[row * u.K + k] * red[colBase];
+        workgroupBarrier();
+    }
+
+    if (lane == 0u && live) { x[row * u.H + col] += acc; }
+}
+`;
+});
+
+// --- sigmoid_scale_add ---
+// out[t*H + i] += sigmoid(g[t*stride + off]) * y[t*H + i]: the shared
+// expert's per-row gate (Qwen3-Next's sigmoid(shared_expert_gate . h)). The
+// gate logit is a column of the router's output, so `stride`/`off` address it
+// there and no separate matmul runs.
+// bindings: g, y, out, u{T, H, stride, off}      dispatch: ceil(T*H/256)
+KERNEL.sigmoid_scale_add = /* wgsl */ `
+struct U { T: u32, H: u32, stride: u32, off: u32 }
+@group(0) @binding(0) var<storage, read>       g:   array<f32>;
+@group(0) @binding(1) var<storage, read>       y:   array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+@group(0) @binding(3) var<uniform>             u:   U;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = gid.x;
+    if (n >= u.T * u.H) { return; }
+    let t = n / u.H;
+    let s = 1.0 / (1.0 + exp(-g[t * u.stride + u.off]));
+    out[n] += s * y[n];
+}
+`;
+
 // --- 4. Ops: one wrapper per kernel ---
 //
 // Every wrapper takes (device, pass, ...buffers, ...dims), records a dispatch
@@ -2207,4 +2650,62 @@ export function sigmoidMul(device, pass, gate, a, out, N) {
     const u  = uniform(device, u4(N));
     const bg = bind(device, p, [gate, a, out, u]);
     dispatch(pass, p, bg, Math.ceil(N / 256), 1, 1, 'sigmoid_mul');
+}
+
+// Top-K expert routing for T rows of router logits (see moe_route). `stride`
+// is the logits row width (nExp plus any trailing shared-gate column), `norm`
+// HF's norm_topk_prob.
+export function moeRoute(device, pass, logits, sel, selw, T, nExp, K, stride, norm) {
+    const p  = getPipeline(device, moeRouteSrc(!!norm));
+    const u  = uniform(device, u8(T, nExp, K, stride, norm ? 1 : 0));
+    const bg = bind(device, p, [logits, sel, selw, u]);
+    dispatch(pass, p, bg, T, 1, 1, pass.prof && `moe_route ${nExp}→${K}`);
+}
+
+// h[(t*K+k)*inter + c] = silu(x[t] . gate_e[c]) * (x[t] . up_e[c]), with
+// e = sel[t*K+k]. `gate`/`up` are the stacked expert tables ([nExp*inter, H],
+// or a pool's P slots); both must share one storage dtype.
+export function moeGus(device, pass, x, gate, up, sel, h, T, K, H, inter) {
+    const q8 = q8Of(gate);
+    const name = pass.prof && `moe_gus ${q8 ? 'q8' : 'f32'} ${H}→${inter}×${K}`;
+    if (q8) {
+        const p    = getPipeline(device, moeGusQ8Src(q8.group));
+        const cols = Math.max(1, Math.floor(256 / (q8.group / 4)));
+        const u    = uniform(device, u4(T, H, K, inter));
+        const bg   = bind(device, p, [x, gate, q8.scales, up, q8Of(up).scales, sel, h, u]);
+        dispatch(pass, p, bg, Math.ceil(inter / cols), T * K, 1, name);
+        return;
+    }
+    const p  = getPipeline(device, moeGusSrc());
+    const u  = uniform(device, u4(T, H, K, inter));
+    const bg = bind(device, p, [x, gate, up, sel, h, u]);
+    dispatch(pass, p, bg, Math.ceil(inter / 8), T * K, 1, name);
+}
+
+// x[t] += sum over slots of selw[t*K+k] * (h[t*K+k] . down_e), the routed
+// experts' down projection, combine and residual add (see moe_dnc).
+export function moeDnc(device, pass, h, down, sel, selw, x, T, K, inter, H) {
+    const q8 = q8Of(down);
+    const name = pass.prof && `moe_dnc ${q8 ? 'q8' : 'f32'} ${inter}→${H}×${K}`;
+    if (q8) {
+        const p    = getPipeline(device, moeDncQ8Src(q8.group));
+        const cols = Math.max(1, Math.floor(256 / (q8.group / 4)));
+        const u    = uniform(device, u4(T, H, K, inter));
+        const bg   = bind(device, p, [h, down, q8.scales, sel, selw, x, u]);
+        dispatch(pass, p, bg, Math.ceil(H / cols), T, 1, name);
+        return;
+    }
+    const p  = getPipeline(device, moeDncSrc());
+    const u  = uniform(device, u4(T, H, K, inter));
+    const bg = bind(device, p, [h, down, sel, selw, x, u]);
+    dispatch(pass, p, bg, Math.ceil(H / 8), T, 1, name);
+}
+
+// out[t] += sigmoid(g[t*stride + off]) * y[t]: the shared expert's gate,
+// read straight out of the router's logits.
+export function sigmoidScaleAdd(device, pass, g, y, out, T, H, stride, off) {
+    const p  = getPipeline(device, KERNEL.sigmoid_scale_add);
+    const u  = uniform(device, u4(T, H, stride, off));
+    const bg = bind(device, p, [g, y, out, u]);
+    dispatch(pass, p, bg, Math.ceil((T * H) / 256), 1, 1, 'sigmoid_scale_add');
 }

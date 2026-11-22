@@ -11,15 +11,20 @@
 
 import { adapterLabel, GEMV_ROWS_MAX } from './model/kernels.js';
 import { checkDims, scratchBytes, segScratchBytes } from './model/model.js';
-import { loadManifest, loadBlock, loadEmbed, loadHead, loadMtp, dimsFromManifest } from './model/loader.js';
-import { Runner, KEEP_WARM_MS } from './model/stage.js';
+import { loadManifest, loadBlock, loadEmbed, loadHead, loadMtp, dimsFromManifest,
+         expertsDesc, loadFileInto } from './model/loader.js';
+import { makeExpertStore } from './model/experts.js';
+import { ingestExperts, OpfsExpertReader, persistStorage, expertFileName,
+         EXPERT_DISK_DIR } from './model/expert-disk.js';
+import { Runner, KEEP_WARM_MS, COALESCE_WINDOW } from './model/stage.js';
 import { encode, decode, source as tokenizerSource } from './model/tokenizer.js';
 import { runAllTests } from './dev/kernels.test.js';
 import { smokeForward } from './dev/smoke.js';
 import { ContextFullError } from './errors.js';
 import { Mesh } from './net.js';
 import { makeRouter, makeConversation, T_MAX } from './route.js';
-import { blockBytes, endBytes, mtpBytes, floorBlocks, positions, describeRange, DEFAULT_CTX, SLOTS,
+import { blockBytes, offloadBlockBytes, endBytes, mtpBytes, floorBlocks, positions, blockRange,
+         describeRange, DEFAULT_CTX, SLOTS,
          SESSIONS, SNAP_SLOTS, runnerSessions, runnerSnaps, runnerCtx } from './split.js';
 
 // How long a Runner must be idle before #growClaim() takes another step, so
@@ -59,6 +64,21 @@ const keepChunk = (samples, a) => samples.push({ kind: 'prefill', n: a.n, rt: a.
 // it. Every existing `import { ContextFullError } from './engine.js'` still
 // resolves. Imported as well as re-exported, because a bare `export … from`
 // binds nothing locally and #prepare() constructs one.
+// serve()'s `experts` option, normalized: null (resident — the default, and
+// the only choice on a dense model), or the offload mode with its two budgets
+// in bytes. `ramBytes` is a pledge: mode 'ram' refuses to park past it
+// (experts.js), and in mode 'disk' it funds the T1 cache instead.
+function offloadOpts(experts) {
+    if (!experts || !experts.mode || experts.mode === 'resident') return null;
+    if (experts.mode !== 'ram' && experts.mode !== 'disk') {
+        throw new Error(`experts mode '${experts.mode}': resident, ram or disk`);
+    }
+    return { mode: experts.mode,
+             ramBytes: experts.ramBytes ?? 4 * 2 ** 30,
+             vramBytes: experts.vramBytes ?? 2 ** 30,
+             readers: experts.readers };
+}
+
 export { ContextFullError };
 
 export class Engine {
@@ -93,6 +113,8 @@ export class Engine {
     #growRetryMs = GROW_RETRY_MS;
     #loadOverride = null;    // test-only replacement for #load
     #openOverride = null;    // test-only replacement for opening a new device in #reload
+    #offload = null;         // normalized expert-offload opts (serve's `experts`), null when resident
+    #reader = null;          // the OPFS expert reader (offload mode 'disk')
     #device = null;          // the device the runner lives on. A loss of any other is ignored
     #serveArgs = null;       // how serve() sized the runner, for a reload after a loss
     #good = null;            // [lo, hi): the holding the last whole pass ran on
@@ -252,7 +274,7 @@ export class Engine {
     async serve({ blocks = null, vram = null, at = null, slowMs = 0, floor = null,
                   sessions = undefined, ctx = undefined, pageTokens = undefined,
                   snapEvery = undefined, snapSlots = undefined,
-                  waitMs = undefined } = {}) {
+                  waitMs = undefined, experts = undefined } = {}) {
         const { net, manifest, baseUrl } = this;
         // Chats kept in memory and the context window: the caller's numbers
         // (the dev harness), else the mesh's from the welcome. Read once: a
@@ -268,6 +290,10 @@ export class Engine {
             const problems = checkDims(d);
             if (problems.length) throw new Error(`${manifest.model}: ${problems.join('; ')}`);
             this.#dims = d;
+            // Expert offload is a per-peer resource knob (?experts=ram|disk,
+            // ?expertRam=, ?expertVram= — read by the page like ?gb=), never a
+            // mesh-creation variable. Meaningless on a dense model.
+            this.#offload = d.moe ? offloadOpts(experts) : null;
 
             if (!net.blocks || !net.positions) {
                 throw new Error('the signaling server did not say how the model is split. ' +
@@ -397,10 +423,16 @@ export class Engine {
             // The range is not known yet, so blocks are priced at their mean
             // cost and one end is assumed (a claim short of the whole model
             // holds at most one). The scratch is needed whatever is held.
-            const fixed = scratchBytes(d, T_MAX, ctx)
+            // An offloading peer reserves the store's pools and region once
+            // (plus a coalescing-wide scratch), and each MoE block then costs
+            // its resident price minus the experts file the store parks.
+            const off = this.#offload;
+            const fixed = scratchBytes(d, off ? COALESCE_WINDOW * T_MAX : T_MAX, ctx)
                 + (this.#batch ? segScratchBytes(d, GEMV_ROWS_MAX) : 0)
-                + Math.max(endBytes(d, 'embed'), endBytes(d, 'head'));
-            return clamp((vram - fixed) / blockBytes(d, { nMax: ctx, sessions, slots, snaps }));
+                + Math.max(endBytes(d, 'embed'), endBytes(d, 'head'))
+                + (off ? off.vramBytes : 0);
+            const per = (off ? offloadBlockBytes : blockBytes)(d, { nMax: ctx, sessions, slots, snaps });
+            return clamp((vram - fixed) / per);
         }
         return clamp(floor ?? floorBlocks(d, N));
     }
@@ -414,10 +446,13 @@ export class Engine {
         const { net } = this;
         const L = d.n_layer, N = positions(L);
 
+        // Under expert offload the scratch holds a coalescing window of
+        // prefill chunks (stage.js #coalesce), not just one.
+        const tMax = this.#offload ? COALESCE_WINDOW * T_MAX : T_MAX;
         device.pushErrorScope('out-of-memory');
         device.pushErrorScope('validation');
         const runner = new Runner(device, d, { layers: [] },
-            { lo, hi, have: lo, nMax: ctx, tMax: T_MAX, slots, sessions,
+            { lo, hi, have: lo, nMax: ctx, tMax, slots, sessions,
               keepWarmMs: this.#keepWarm ? KEEP_WARM_MS : 0,
               share: this.#share, peerId: net.id,
               ...(this.#batch ? {} : { batchRows: 1 }),
@@ -433,6 +468,34 @@ export class Engine {
                 + `GPU cannot hold as many blocks as were claimed for it.`);
         }
         this.#runner = runner;
+
+        // The expert store: pools and region allocated up front (P is split
+        // over the claim's offloaded layers, so the set must be known), the
+        // experts themselves parked or ingested per layer in the loop below —
+        // a position is announced only once its experts are servable. Store
+        // layers are keyed as the Runner keys them (block index - blockLo).
+        const blockLo = blockRange(lo, hi, L)[0];
+        let store = null;
+        if (this.#offload) {
+            const layers = [], descs = new Map();
+            for (const b of d.moe.layers) {
+                if (b < blockLo || b >= blockRange(lo, hi, L)[1]) continue;
+                layers.push(b - blockLo);
+                descs.set(b - blockLo, expertsDesc(this.manifest, b));
+            }
+            if (layers.length) {
+                const o = this.#offload;
+                store = makeExpertStore(device, d, {
+                    layers, descs, mode: o.mode, vramBytes: o.vramBytes,
+                    ramBytes: o.ramBytes, rows: tMax,
+                    // In disk mode the RAM pledge funds the T1 cache; the
+                    // reader arrives after the first layer's ingest.
+                    disk: o.mode === 'disk' ? { t1Bytes: o.ramBytes } : null,
+                }).build({ K: d.moe.K });
+                await store.checkAlloc();
+                runner.attachExperts(store);
+            }
+        }
 
         for (let p = lo; p < hi; p++) {
             if (this.#runner !== runner) throw new Error('the GPU was lost while downloading');
@@ -456,6 +519,12 @@ export class Engine {
             const weights = await this.#load(device, d, p, step);
 
             if (this.#runner !== runner) throw new Error('the GPU was lost while downloading');
+            // An offloaded block's expert records go to the store, not the
+            // GPU (#load fetched the block with `experts: false`).
+            if (store?.held(p - 1 - blockLo)) {
+                await this.#takeExperts(store, p - 1, p - 1 - blockLo, step);
+                if (this.#runner !== runner) throw new Error('the GPU was lost while downloading');
+            }
             runner.append(weights);
             const warm = await this.#check(runner);
             if (this.#runner !== runner) throw new Error('the GPU was lost during a warm-up pass');
@@ -500,6 +569,16 @@ export class Engine {
         for (;;) {
             const r = this.#runner;
             if (!r || this.#device !== device) return;
+            // An offloading runner does not grow: the store's slot pools were
+            // split over the claim's offloaded layers once (experts.js
+            // build()), and re-splitting them under live traffic is not worth
+            // the machinery. Fix the holding with ?blocks=/?gb=/?at= instead.
+            if (r.experts) {
+                this.#emit('status', { code: 'offload',
+                    text: `Holding ${describeRange(r.lo, r.have, L)} with offloaded experts; ` +
+                          'growth is off while experts are offloaded.' });
+                return;
+            }
             // A head holder takes the MTP draft head before widening.
             if (this.#mtpWanted && r.head && r.have === r.hi && d.mtp && !r.mtp && this.#mtpTried !== r) {
                 this.#mtpTried = r;
@@ -695,7 +774,43 @@ export class Engine {
         const have = this.#runner?.w;
         if (p === 0) return loadEmbed(device, { baseUrl, manifest, d, onBytes, have });
         if (p === positions(d.n_layer) - 1) return loadHead(device, { baseUrl, manifest, d, onBytes, have });
-        return loadBlock(device, { baseUrl, manifest, d, index: p - 1, onBytes });
+        // An offloading peer skips the resident expert upload; #fill routes
+        // the records to the store instead (#takeExperts).
+        const offloaded = this.#offload && d.moe?.layers.has(p - 1);
+        return loadBlock(device, { baseUrl, manifest, d, index: p - 1, onBytes,
+                                   ...(offloaded && { experts: false }) });
+    }
+
+    // One offloaded block's expert records, into the store: streamed straight
+    // into the mapped park buffers (mode 'ram'), or copied into OPFS once and
+    // read on demand from there (mode 'disk'; resumable, content-keyed —
+    // expert-disk.js). Layer files are named by the block's global index, so
+    // a peer serving a different range later still finds its copy.
+    async #takeExperts(store, b, layer, step) {
+        const { manifest, baseUrl } = this;
+        const desc = expertsDesc(manifest, b);
+        if (this.#offload.mode === 'ram') {
+            const w = store.parkWriter(layer);
+            await loadFileInto(baseUrl, desc.file, (at, bytes) => w.write(at, bytes),
+                               { bytes: desc.size, onBytes: step });
+            w.finish();
+            return;
+        }
+        await persistStorage();
+        const { key } = await ingestExperts({ baseUrl, manifest,
+            layers: new Map([[b, desc]]),
+            onProgress: ({ done, total }) => step(done, total) });
+        if (!this.#reader) {
+            // `?expertReaders=` tunes the OPFS read width. Measured neutral on
+            // the 30B (the disk tier is not read-parallelism bound: per token
+            // the 48 cut round-trips dominate, disk wait is ~40% of them), so
+            // the default stays 4; the knob is kept for faster storage.
+            this.#reader = await OpfsExpertReader.open([], {
+                dir: [EXPERT_DISK_DIR, key], workers: this.#offload.readers ?? 4 });
+            store.setDisk({ reader: this.#reader });
+        }
+        await this.#reader.openLayer(layer, desc, expertFileName(b));
+        store.attach(layer);
     }
 
     // What position `p` will add to `r.vramBytes`, from the manifest's file

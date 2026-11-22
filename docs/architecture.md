@@ -952,6 +952,56 @@ Known gaps:
   tabs have joined the server. An invite is as secret as wherever it was
   pasted (browser history and sync included); anyone holding it is a member.
 
+## Expert offload
+
+A MoE block's routed expert tables are most of its bytes, and any one token
+uses only K of them. A peer can therefore serve MoE blocks whose experts do
+not fit its VRAM: `?experts=ram` or `?experts=disk`, with `?expertVram=GiB`
+(the slot pools and the region) and `?expertRam=GiB` (the parked tier's hard
+pledge, or in disk mode the T1 cache). A per-peer resource knob like `?gb=`,
+read by the page and passed to `engine.serve()` — never a mesh-creation
+variable, and invisible on the wire: the server prices claims as if resident.
+
+Three tiers (`web/model/experts.js`):
+
+- **pool** — per offloaded layer, a VRAM pool of P expert slots, per-layer
+  LRU. The MoE kernels are slot-indirect, so they run on a pool with a CPU
+  remap of expert ids to slot ids — the same kernels, the same bytes at
+  another base address, which is why an offloaded peer computes the resident
+  peer's bits.
+- **parked** (`ram`) — every expert record in host-visible
+  `MAP_WRITE|COPY_SRC` buffers, written once at load and unmapped; the copy
+  engine pulls a slot out at PCIe speed with no CPU work per byte. The only
+  VRAM cost is the pool.
+- **disk** — expert records in OPFS (`web/model/expert-disk.js`), one file
+  per layer under a content-keyed directory, ingested by a resumable ranged
+  copy (records are already in engine layout — nothing converts). Reads go
+  through workers holding sync access handles (striped across idle workers),
+  land via a mapped staging ring or `queue.writeBuffer`, and a T1 RAM cache
+  (segmented LRU, admit-on-second-miss) keeps the recent set.
+
+A pass crossing an offloaded layer runs its attention and routing, then
+**cuts** (`stage.js #cut`): submits, reads the K selections back (map-kicked
+in Chrome, `web/model/mapkick.js`), has the store read and place the missed
+experts, and resumes on a fresh encoder — one GPU round trip per offloaded
+layer per pass. A pass too wide for the pool (a prefill chunk) runs on the
+region: one transient whole-layer table set shared by the offloaded layers.
+Prefill chunks of one session queued together coalesce into one layer-major
+pass (`#coalesce`), so an offloaded layer's experts are fetched once per
+window instead of per chunk — bit-identical by construction, and per-chunk
+pages, hashes and prefix sharing are untouched.
+
+While a store is attached: speculative verify is refused through the existing
+`nospec` path (a verify routes several times a plain token's experts and would
+thrash the pool), growth is off (the pools were split over the claim once),
+and GPU profiling is off (a cut spans encoders). The counters (`moeCuts`,
+`cutMs`, pool/T1 hits, disk reads/bytes/wait, region loads, `coalesced`) ride
+the runner snapshot under `experts` — visible via `window.ccRunner()`.
+
+The guard for all of it: offloaded output equals resident output to the bit
+(`web/dev/experts.test.js`, `tools/experts.gpu.mjs`, and the `offload`/
+`offloaddisk` mesh scenarios).
+
 ## Precision and limits
 
 Weights are f32, f16 or q8 (see `model.md`); everything else is f32. Every page

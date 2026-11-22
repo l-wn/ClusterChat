@@ -968,7 +968,8 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
 
     applyVramLimit();
     // Not awaited. serve() reports its own failures; the catch is for bugs.
-    engine.serve({ blocks: blocksParam(), vram: vramParam(), at, slowMs: slowMs() })
+    engine.serve({ blocks: blocksParam(), vram: vramParam(), at, slowMs: slowMs(),
+                   experts: expertsParam() })
         .then(({ note: msg, code, cause, grows }) => {
             // serve() resolves once the first claim is filled, but a tab that
             // grows keeps downloading a piece at a time for a good while after
@@ -1026,6 +1027,18 @@ function blocksParam() {
 function vramParam() {
     const q = new URLSearchParams(location.search);
     return q.has('gb') ? Number(q.get('gb')) * 2 ** 30 : null;
+}
+
+// `?experts=ram|disk` with `?expertRam=GiB` / `?expertVram=GiB`: offload a MoE
+// model's routed experts out of VRAM (experts.js). A per-peer resource knob
+// like `?gb=`, read here and handed to engine.serve; null when absent.
+function expertsParam() {
+    const q = new URLSearchParams(location.search);
+    const mode = q.get('experts');
+    if (!mode) return null;
+    const gib = (k) => q.has(k) ? Number(q.get(k)) * 2 ** 30 : undefined;
+    return { mode, ramBytes: gib('expertRam') ?? gib('expertram'),
+             vramBytes: gib('expertVram') ?? gib('expertvram') };
 }
 
 // `?at=lo-hi`: take exactly this range, not the server's placement. A

@@ -83,7 +83,9 @@ async function loadJson(url) {
 // hybrid checks are in verify_qwen_spike.js and verify_qwen_dispatch.js,
 // against oracle/qwen3.8-27b-spike/.
 export async function loadOracle(d, base = ORACLE_URL) {
-    const names = d.hybrid
+    // Hybrid and MoE manifests get the coarse set: their block-0 sub-stages
+    // are not the dense path's (no plain gate/up on a routed FFN).
+    const names = (d.hybrid || d.moe)
         ? ['embeddings', 'final_norm', 'logits']
         : [
             'embeddings', 'block00_ln1', 'block00_q', 'block00_k', 'block00_v',
@@ -270,7 +272,12 @@ export async function verifyAgainstOracle(device, d, w, oracle,
 // loadBlock() also sets a `kind` string on its result, which is skipped.
 function destroyBuffers(obj) {
     for (const buf of Object.values(obj)) {
-        if (!buf || typeof buf.destroy !== 'function') continue;
+        if (!buf) continue;
+        // A MoE block's expert tables ride as a nested object.
+        if (typeof buf.destroy !== 'function') {
+            if (buf === obj.experts) destroyBuffers(buf);
+            continue;
+        }
         if (isQ8(buf)) q8Of(buf).scales.destroy();
         buf.destroy();
     }
@@ -283,11 +290,20 @@ function destroyBuffers(obj) {
 // The KV cache for every layer stays allocated (it is small at these context
 // lengths), so the 20-step greedy decode works: each step re-streams every
 // block.
+// `tolScale` relaxes the diagnostic tolerances uniformly (the exact checks —
+// argmax and the greedy decode — never move). The tiny random-init fixtures
+// need it: the engine quantizes KV to int8 by design, and a fixture whose
+// attention writes are strong (tools/dump_tiny_moe_oracle.py) differs from
+// HF's f32 KV by ~1/254 of the write — a structural floor, not a bug. Real
+// trained checkpoints verify at 1x.
 export async function verifyAgainstOracleStreaming(device, { baseUrl, manifest, d }, oracle,
                                                     { maxDecodeSteps = 20, dtype = 'f32',
-                                                      blockWindow = 8, onProgress } = {}) {
+                                                      blockWindow = 8, onProgress,
+                                                      tolScale = 1 } = {}) {
     const r = makeReporter();
-    const TOL = dtype === 'q8' ? TOL_Q8 : TOL_F32;
+    const base = dtype === 'q8' ? TOL_Q8 : TOL_F32;
+    const TOL = tolScale === 1 ? base : Object.fromEntries(Object.entries(base).map(
+        ([k, t]) => [k, { ...t, atol: (t.atol ?? 0) * tolScale }]));
     const H = d.hidden, D = d.head_dim;
     const progress = (msg) => onProgress?.(msg);
 
@@ -356,13 +372,14 @@ export async function verifyAgainstOracleStreaming(device, { baseUrl, manifest, 
     r.close('embeddings', await read(s.x, T * H), oracle.embeddings.data, TOL.embed);
 
     // --- 2. block 0 ---
-    // Hybrid (Qwen-style) manifests skip the sub-stage diffs, as in
+    // Hybrid (Qwen-style) and MoE manifests skip the sub-stage diffs, as in
     // verifyAgainstOracle (see loadOracle).
+    const coarse = d.hybrid || !!d.moe;
     progress(`prefill block 1/${d.n_layer}`);
     const b0 = await loadBlock(device, { baseUrl, manifest, d, index: 0 });
     w.layers[0] = b0;
 
-    if (!d.hybrid) {
+    if (!coarse) {
         run('ln1', (pass) => rmsnorm(device, pass, s.x, b0.input_layernorm, s.h, T, H));
         r.close('block00 rmsnorm (input_layernorm)', await read(s.h, T * H),
             oracle.block00_ln1.data, TOL.block0);
@@ -370,7 +387,7 @@ export async function verifyAgainstOracleStreaming(device, { baseUrl, manifest, 
 
     run('block00', (pass) => block(device, pass, d, w, 0, cache, s, T, 0));
 
-    if (!d.hybrid) {
+    if (!coarse) {
         const kvDim = d.n_kv_heads * D;
         r.close('block00 q_proj', await read(s.q, T * d.n_heads * D), oracle.block00_q.data, TOL.block0);
         r.close('block00 k_proj', await read(s.k, T * kvDim), oracle.block00_k.data, TOL.block0);

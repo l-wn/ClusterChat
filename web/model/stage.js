@@ -16,11 +16,13 @@
 
 import { F32, makeStorage, makeReadback, readF32, gatherEmbedNoPos, rmsnorm, matmulNobias,
          withPass, counters, copyF32, topkRows, topkPairs, roundF16, GEMV_ROWS_MAX } from './kernels.js';
-import { blockSegs, makeSegScratch, makeCache, makeScratch, makeRecurrentState, recurrentStateBytes,
+import { blockSegs, blockAttnSegs, blockRound, moeFfnRoute, moeFfnExperts,
+         makeSegScratch, makeCache, makeScratch, makeRecurrentState, recurrentStateBytes,
          makePagePool, makeSessionFrame, ensurePages, freePages, pageAt,
          dropIndex, putIndex, adoptPages, refPages, unrefPages, takePage, makeReplayLayer,
          replayLayerBytes, mtpBlock, mtpChain, makeMtpScratch } from './model.js';
 import { makeGpuProf } from './gpuprof.js';
+import { mapRead, KICK_DEFAULT } from './mapkick.js';
 import { sampleFromLogitsRow } from './generate.js';
 import { sampleFromCandidates, candidatesFor, TOPK_MAX } from './sampling.js';
 import { toF16, fromF16 } from '../f16.js';
@@ -60,6 +62,12 @@ export const ACTIVE_MS = 5000;
 export const KEEP_WARM_MS = 3000;
 const WARM_DEPTH = 3;
 const WARM_ITERS = 16384;
+
+// How many of a session's chaining prefill chunks one pass may carry under
+// expert offload (#coalesce). Matches route.js's PREFILL_WINDOW: more would
+// never be queued at once anyway. The scratch must hold the window's rows —
+// engine.js sizes tMax for it when a store is attached.
+export const COALESCE_WINDOW = 4;
 
 // One workgroup running a dependent fma chain: the GPU counts as busy while
 // it runs, and it uses one SM and no memory bandwidth. b = [x0, a, c, out].
@@ -146,6 +154,11 @@ export class Runner {
         this.sampleRows = Math.max(SPEC_COLS, this.batchRows);
         this.seg = this.batchRows > 1 ? makeSegScratch(device, d, this.batchRows, this.scratch) : null;
         this.ids = makeStorage(device, tMax * F32);          // token ids, for the embedding
+        // The expert store, when this Runner's MoE layers are offloaded
+        // (attachExperts). selReadback is the cut's selection readback,
+        // allocated on first use.
+        this.experts = null;
+        this.selReadback = null;
         // Bytes of weights uploaded for this Runner, as measured by loader.js
         // (`weights.bytes`). Used by vramBytes.
         this.weightBytes = w.layers.reduce((n, l) => n + (l.bytes ?? 0), 0) + (w.bytes ?? 0);
@@ -228,6 +241,10 @@ export class Runner {
         this.turn = null;
         this.counts = { admitted: 0, evicted: 0, cold: 0, released: 0, refused: 0, waited: 0,
                         nospec: 0, batched: 0, batchedJobs: 0,
+                        // Prefill passes that carried several chunks of one
+                        // session, and the chunks they carried (#coalesce;
+                        // expert offload only).
+                        coalesced: 0, coalescedChunks: 0,
                         // Pages content-addressed, and entries dropped because
                         // the page's bytes changed (#indexPages).
                         indexed: 0, indexDropped: 0,
@@ -304,7 +321,8 @@ export class Runner {
         if (this.specReadback) bytes += this.specReadback.size;
         if (this.topk) bytes += this.topk.bytes;
         if (this.warmKernel) bytes += this.warmKernel.bytes;
-        return bytes + (this.mtpBytes ?? 0);
+        if (this.selReadback) bytes += this.selReadback.size;
+        return bytes + (this.mtpBytes ?? 0) + (this.experts?.bytes.vram ?? 0);
     }
 
     // --- The MTP draft head ---
@@ -340,6 +358,25 @@ export class Runner {
     #mtpCache(frame) {
         return { K: [this.mtpK], V: [this.mtpV], pages: frame.pages, pageTokens: frame.pageTokens,
                  N_max: frame.N_max };
+    }
+
+    // --- The expert store (MoE offload) ---
+    //
+    // A Runner whose MoE layers' routed experts are offloaded (experts.js)
+    // carries the store here. A held layer skips blockSegs: #pass runs its
+    // attention and routing, then #cut reads the selection back and resumes
+    // on the store's buffers — the same kernels, the same bytes at another
+    // base address, so an offloaded peer computes the resident peer's bits.
+    // Speculative verify is refused while a store is attached (#specSlot).
+    attachExperts(store) {
+        for (let i = 0; i < this.w.layers.length; i++) {
+            const L = this.w.layers[i];
+            if (L.router && !L.experts && !store.held(i)) {
+                throw new Error(`layer ${i} has a router but neither resident `
+                    + `expert tables nor a slot in the store`);
+            }
+        }
+        this.experts = store;
     }
 
     // After sampling `t` from row `a` of a job: keep that row's hidden state
@@ -392,6 +429,12 @@ export class Runner {
             this.counts.nospec++;
             return Object.assign(new Error(`no speculative replay slot here (${why})`), { nospec: true });
         };
+        // An offloading Runner never verifies: a verify pass routes several
+        // times a plain token's distinct experts and would thrash the expert
+        // pool (measurement showed it dead). The nospec refusal reaches the
+        // enqueuer, which re-sends plain and decodes the rest of the turn
+        // without speculation — no new flag, no protocol change.
+        if (this.experts) throw refuse('expert offload');
         let slot = this.specFree.pop() ?? this.#specSteal();
         if (!slot) {
             if (this.specLive.size >= this.specSlots) throw refuse(`${this.specSlots} in use`);
@@ -701,7 +744,12 @@ export class Runner {
     async #drain() {
         while (this.tasks.length) {
             const [task] = this.tasks.splice(this.#next(), 1);
-            const run = task.job ? this.#runJobs([task.job, ...this.#batchWith(task.job)]) : task.run();
+            // #coalesce and #batchWith are exclusive by construction: one
+            // takes only the lead's own prefill chunks, the other never takes
+            // a prefill lead.
+            const run = task.job
+                ? this.#runJobs([task.job, ...this.#batchWith(task.job), ...this.#coalesce(task.job)])
+                : task.run();
             try { await run; } catch { /* a task reports its own failure */ }
         }
         this.draining = false;
@@ -758,6 +806,39 @@ export class Runner {
     // pass its earlier ones, and nothing passes a task with no session.
     // Nothing waits for a batch to fill: jobs that arrive while a pass runs
     // make the next one.
+    // Coalescing (offload only): the queued prefill chunks of `lead`'s own
+    // session that chain exactly after it (each starts where the one before
+    // ends), taken off the queue to run as one pass. The layer loop is
+    // layer-major over the pass's segments, so chunk c+1's attention reads
+    // the KV rows chunk c's dispatches wrote earlier in the same pass, the
+    // recurrence folds in order, and every row leaves through the same
+    // roundF16 — bit-identical to running them one at a time. The point is
+    // the cut: an offloaded layer's experts are fetched once per window
+    // instead of once per chunk. Resident scheduling is untouched.
+    #coalesce(lead) {
+        if (!this.experts || !lead.h.fill || lead.h.s === WARMUP || lead.h.replay) return [];
+        const jobs = [];
+        let end = lead.h.past + lead.h.n, rows = lead.h.n;
+        for (let i = 0; i < this.tasks.length && jobs.length < COALESCE_WINDOW - 1; i++) {
+            const task = this.tasks[i];
+            if (task.s === null) break;              // nothing passes a barrier
+            if (task.s !== lead.h.s) continue;
+            if (!task.fill) break;                   // keep the session's order
+            const h = task.job.h;
+            if (h.replay || h.prof || h.past !== end || h.pos !== lead.h.pos
+                || rows + h.n > this.tMax) break;
+            jobs.push(task.job);
+            end += h.n;
+            rows += h.n;
+            this.tasks.splice(i--, 1);
+        }
+        if (jobs.length) {
+            this.counts.coalesced++;
+            this.counts.coalescedChunks += jobs.length + 1;
+        }
+        return jobs;
+    }
+
     #batchWith(lead) {
         if (this.batchRows < 2 || !this.#batchable(lead.h)) return [];
         const seen = new Set([lead.h.s]);
@@ -1153,12 +1234,15 @@ export class Runner {
     // throws `stale`, which route.js drops without answering.
     //
     // Returns { reset, keep }: keep is null when nothing is rolled back.
-    #checkFed(session, cache, at, last, past, exact = false, rb = false) {
+    #checkFed(session, cache, at, last, past, exact = false, rb = false, chainFrom = null) {
         const reset = [];
         let keep = null;
         for (let p = Math.max(at, 1); p < last; p++) {
             const b = p - 1;
-            const fed = cache.fed.get(b) ?? 0;
+            // A coalesced prefill chunk (#coalesce) runs in the same pass as
+            // the chunks before it, whose rows end at `chainFrom`: by the time
+            // its dispatches run they are fed, so the check counts them.
+            const fed = Math.max(cache.fed.get(b) ?? 0, chainFrom ?? 0);
             const rc = cache.recurrent[b - this.blockLo];
             const sp = cache.specAt?.get(b);
             let k = null;
@@ -1697,12 +1781,23 @@ export class Runner {
     async #runJobs(jobs) {
         let t0 = performance.now(), c0 = counters();
         const groups = new Map();
+        // Coalesced prefill chunks (#coalesce) chain: chunk c+1's rows start
+        // where chunk c's end, and both run in one pass, so #checkFed must
+        // count c's rows as fed when it checks c+1. `ends` tracks each
+        // session's chain through this jobs list; a chunk that fails #prepare
+        // breaks its session's chain, so the ones behind it refuse as cold
+        // instead of running over missing rows.
+        const ends = new Map();
         for (const job of jobs) {
+            const h = job.h;
+            const chainFrom = h.fill && ends.get(h.s) === h.past ? h.past : null;
             let plan;
-            try { plan = await this.#prepare(job.h, job.hidden, job.want); } catch (err) {
+            try { plan = await this.#prepare(job.h, job.hidden, job.want, chainFrom); } catch (err) {
                 this.#failed(job, err);
+                ends.delete(h.s);
                 continue;
             }
+            if (h.fill) ends.set(h.s, h.past + h.n);
             // A chunk another session already computed is answered here: it
             // joins no pass, and #timed never sees it, since a service time of
             // nothing would have this peer report itself as faster than it is
@@ -1755,7 +1850,7 @@ export class Runner {
     // Check a job and get its session ready to run: the cut, the frame, the
     // rows each block holds, the replay slot, the KV pages. Throws before
     // anything changes if the job cannot run. Returns what #pass needs.
-    async #prepare(h, hidden, want) {
+    async #prepare(h, hidden, want, chainFrom = null) {
         const { d } = this;
         const T = h.n, H = d.hidden;
 
@@ -1864,7 +1959,7 @@ export class Runner {
             }
         }
         const { reset, keep } = h.s === WARMUP ? { reset: [], keep: null }
-            : this.#checkFed(h.s, cache, at, last, h.past, !!h.auto, !!h.rb);
+            : this.#checkFed(h.s, cache, at, last, h.past, !!h.auto, !!h.rb, chainFrom);
         // The replay slot, when a linear_attention block here snapshots (a
         // verify) or rolls back (the job after one). Leased before anything
         // changes, so a `nospec` refusal leaves the session as it was.
@@ -1969,12 +2064,15 @@ export class Runner {
 
         // GPU timing requested by the enqueuer (gpuprof.js). Not for a replay
         // or a warm-up: neither produces a token. A job asking for it runs
-        // alone.
-        const prof = !one || h0.replay || h0.s === WARMUP ? null : makeGpuProf(device, h0.prof);
+        // alone. Not under expert offload either: a cut splits the pass
+        // across encoders and the profiler spans one.
+        const prof = !one || h0.replay || h0.s === WARMUP || this.experts
+            ? null : makeGpuProf(device, h0.prof);
 
         const segs = plans.map((p) => ({ cache: p.cache, T_past: p.h.past, n: p.T, rowOff: p.rowOff,
                                          spec: p.spec }));
-        const enc = device.createCommandEncoder({ label: `positions ${at}–${to - 1}` });
+        const lbl = `positions ${at}–${to - 1}`;
+        let enc = device.createCommandEncoder({ label: lbl });
         // Clear recurrent state that holds rows when the job restarts from
         // `past` 0 (see #checkFed), before the pass that reads it.
         for (const p of plans) {
@@ -1982,7 +2080,13 @@ export class Runner {
                 for (const buf of [rc.S, rc.histQ, rc.histK, rc.histV]) enc.clearBuffer(buf);
             }
         }
-        withPass(enc, (pass) => {
+        // One compute pass for the whole hop — except at a layer whose
+        // experts are offloaded, where #cut ends the pass, submits, reads the
+        // routing back and resumes on a fresh encoder, so `enc`/`pass` rotate
+        // mid-loop. Without a store this is withPass() unrolled: the same one
+        // encoder, one pass, one submit as ever.
+        let pass = prof ? prof.pass(enc, lbl) : enc.beginComputePass({ label: lbl });
+        try {
             prof?.at('embed');
             if (gather) {
                 gatherEmbedNoPos(device, pass, this.ids, this.w.wte, s.x, T, H);
@@ -1995,6 +2099,20 @@ export class Runner {
             // position `p` is block `p - 1`, which is layer `p - 1 - blockLo`.
             for (let p = first; p < last; p++) {
                 const layer = p - 1 - this.blockLo;
+                if (this.experts?.held(layer)) {
+                    // The cut: attention and routing on the current pass, then
+                    // read the selection back and resume with the experts half
+                    // on the store's buffers. blockAttnSegs + moeFfnRoute +
+                    // moeFfnExperts + blockRound is exactly blockSegs for a
+                    // MoE layer (model.js).
+                    blockAttnSegs(device, pass, d, this.w, layer, segs, s, this.seg);
+                    moeFfnRoute(device, pass, d, this.w.layers[layer], s, T);
+                    pass.end();
+                    pass = null;
+                    ({ enc, pass } = await this.#cut(enc, layer, T, plans, lbl));
+                    blockRound(device, pass, d, s, T);
+                    continue;
+                }
                 prof?.at(this.w.layers[layer].kind === 'linear_attention' ? 'linear' : 'full');
                 blockSegs(device, pass, d, this.w, layer, segs, s, this.seg);
             }
@@ -2042,7 +2160,9 @@ export class Runner {
                 // Its last row is the next job's row 0.
                 if (filling) copyF32(device, pass, s.x, p.cache.mtpH, H, off + (p.T - 1) * H, 0);
             }
-        }, `positions ${at}–${to - 1}`, prof);
+        } finally {
+            pass?.end();
+        }
 
         // The readback copy is on the same encoder, outside the pass, in the
         // same submit. A job that ends at the head reads back the logits rows
@@ -2111,13 +2231,62 @@ export class Runner {
         const t4 = performance.now();
         const gpu = prof?.collect();
         const c1 = counters();
-        const pass = { out, M, topk, t0, t1, t2, t3, t4, c0, c1, gpu, batch: plans.length };
+        const done = { out, M, topk, t0, t1, t2, t3, t4, c0, c1, gpu, batch: plans.length };
         const results = [];
         for (let i = 0; i < plans.length; i++) {
-            try { results.push({ value: await this.#finish(plans[i], queued[i], pass) }); }
+            try { results.push({ value: await this.#finish(plans[i], queued[i], done) }); }
             catch (err) { results.push({ err }); }
         }
         return results;
+    }
+
+    // The cut at one offloaded MoE layer: everything encoded so far —
+    // including this layer's attention and routing — is submitted, the
+    // routed selection is read back (map-kicked in Chrome), the store reads
+    // what the plan will miss (prepare: disk reads; also where T1 evicts and
+    // the ring recycles, on the everything-is-submitted contract), and a
+    // fresh encoder gets the slot fills (plan), the remap and the expert
+    // kernels. The remap's writeBuffer lands in queue order: after the
+    // submitted cut, before the fresh encoder's kernels.
+    //
+    // One GPU round trip per offloaded layer per pass. A failure here (a
+    // disk read lost) leaves the step half run — earlier layers wrote their
+    // KV rows and folded their recurrent state, but the job did not finish —
+    // so the affected sessions' frames are released: their next job arrives
+    // cold and the enqueuer rebuilds through the usual repair path.
+    async #cut(enc, layer, T, plans, lbl) {
+        const { device, d, scratch: s } = this;
+        const store = this.experts, K = d.moe.K;
+        const bytes = T * K * 4;
+        const t0 = performance.now();
+        const rb = this.selReadback ??= makeReadback(device, this.tMax * K * 4);
+        enc.copyBufferToBuffer(s.moeSel, 0, rb, 0, bytes);
+        device.queue.submit([enc.finish()]);
+        try {
+            await mapRead(device, rb, 0, bytes, KICK_DEFAULT);
+            const sel = new Uint32Array(rb.getMappedRange(0, bytes).slice(0));
+            rb.unmap();
+            await store.prepare(layer, sel, T, K);
+            const e2 = device.createCommandEncoder({ label: lbl });
+            const r = store.plan(e2, layer, sel, T, K);
+            let selBuf = s.moeSel, tables;
+            if (r.remap) {
+                device.queue.writeBuffer(store.selSlots, 0, r.remap);
+                selBuf = store.selSlots;
+                tables = store.pools(layer);
+            } else {
+                tables = store.regionTables();
+            }
+            const pass = e2.beginComputePass({ label: lbl });
+            moeFfnExperts(device, pass, d, this.w.layers[layer], s, T, tables, selBuf);
+            store.counts.moeCuts++;
+            store.counts.cutMs += performance.now() - t0;
+            return { enc: e2, pass };
+        } catch (err) {
+            for (const p of plans) if (p.h.s !== WARMUP) this.#release(p.h.s);
+            throw Object.assign(new Error(`the expert cut at layer ${layer} failed `
+                + `(${err?.message ?? err})`), { cause: err });
+        }
     }
 
     // One job's part of a pass, after its readback: sample at the head, or

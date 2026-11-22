@@ -64,6 +64,19 @@ const LIN_NV = num('linear-value-heads', HIDDEN / LIN_DV);
 const LIN_NK = num('linear-key-heads', Math.max(1, LIN_NV / 2));
 const LIN_K4 = num('linear-conv', 4);
 
+// A mixture-of-experts FFN on every block (composes with --hybrid): a router
+// picks MOE_TOPK of MOE_EXP experts per row, each a small SwiGLU, and
+// --moe-shared adds a gated shared expert, which is qwen3_next's shape
+// (qwen3_moe has none). Expert tables go to block_NN.experts.bin in the
+// per-expert record format tools/convert_hf.py writes, so the loader's and
+// the offload tiers' record paths are both exercised.
+const MOE       = has('moe');
+const MOE_EXP   = num('moe-experts', 8);
+const MOE_TOPK  = num('moe-topk', 2);
+const MOE_INTER = num('moe-inter', HIDDEN / 2);
+const MOE_SHARED = has('moe-shared');
+const EXPERT_ALIGN = 4096;
+
 const ATTN_SCALE = num('attn-scale', 0.6);
 const MLP_SCALE  = num('mlp-scale', 0.25);
 // How peaked attention is. Random q/k projections give scores of order 1, so
@@ -338,6 +351,66 @@ const gateParams = (nV) => {
 
 const linKeyDim = LIN_NK * LIN_DV, linValueDim = LIN_NV * LIN_DV;
 
+// --- MoE: the router rows and the experts record file ---
+
+// The experts manifest section convert_hf.py also writes: per block, the
+// record geometry and each slice's offset within one record. Slices here are
+// f32 (the fixture is f32 end to end); the converter writes q8 ones with the
+// same field names plus group/scales_offset/scales_size.
+const expertsManifest = {};
+
+// Routing must vary with the token, or every row would pick the same experts
+// and the untaken experts' weights would be dead weight no test can catch.
+// Router logits of order a few means the top-2 set changes across tokens.
+const ROUTE_SCALE = 4;
+
+function writeExperts(blockName) {
+    const slices = [];
+    let at = 0;
+    const slice = (name, rows, cols) => {
+        slices.push({ name, shape: [rows, cols], dtype: 'f32', offset: at,
+                      size: rows * cols * 4 });
+        at += rows * cols * 4;
+    };
+    slice('gate', MOE_INTER, H);
+    slice('up',   MOE_INTER, H);
+    slice('down', H, MOE_INTER);
+    const recordBytes = Math.ceil(at / EXPERT_ALIGN) * EXPERT_ALIGN;
+
+    const buf = Buffer.alloc(MOE_EXP * recordBytes);
+    for (let e = 0; e < MOE_EXP; e++) {
+        const tensors = {
+            gate: proj(MOE_INTER, H),
+            up:   proj(MOE_INTER, H),
+            down: mlpOut(H, MOE_INTER),
+        };
+        for (const sl of slices) {
+            const a = tensors[sl.name];
+            Buffer.from(a.buffer, a.byteOffset, a.byteLength)
+                .copy(buf, e * recordBytes + sl.offset);
+        }
+    }
+    const file = `${blockName}.experts.bin`;
+    writeFileSync(`${OUT}/${file}`, buf);
+    expertsManifest[blockName] = {
+        file, experts: MOE_EXP, record_bytes: recordBytes, align: EXPERT_ALIGN,
+        size: buf.length, slices,
+    };
+    return buf.length;
+}
+
+// The MoE replacement for a block's FFN tensor list: the router (with the
+// shared expert's gate row appended when gated) and the shared expert.
+const moeFfnTensors = () => [
+    { name: 'router', shape: [MOE_EXP + (MOE_SHARED ? 1 : 0), H],
+      data: proj(MOE_EXP + (MOE_SHARED ? 1 : 0), H, ROUTE_SCALE) },
+    ...(MOE_SHARED ? [
+        { name: 'shared_gate_proj', shape: [MOE_INTER, H], data: proj(MOE_INTER, H) },
+        { name: 'shared_up_proj',   shape: [MOE_INTER, H], data: proj(MOE_INTER, H) },
+        { name: 'shared_down_proj', shape: [H, MOE_INTER], data: mlpOut(H, MOE_INTER) },
+    ] : []),
+];
+
 for (let i = 0; i < N_LAYER; i++) {
     const fn = `block_${String(i).padStart(2, '0')}.bin`;
     if (LAYER_TYPES?.[i] === 'linear_attention') {
@@ -360,10 +433,13 @@ for (let i = 0; i < N_LAYER; i++) {
             { name: 'gate_params', shape: [2 * LIN_NV],     data: gateParams(LIN_NV) },
             { name: 'gated_norm',  shape: [LIN_DV],         data: ones(LIN_DV) },
             { name: 'out_proj',    shape: [H, linValueDim], data: attnOut(H, linValueDim) },
-            { name: 'gate_proj',                shape: [FFN, H],   data: proj(FFN, H) },
-            { name: 'up_proj',                  shape: [FFN, H],   data: proj(FFN, H) },
-            { name: 'down_proj',                shape: [H, FFN],   data: mlpOut(H, FFN) },
+            ...(MOE ? moeFfnTensors() : [
+                { name: 'gate_proj', shape: [FFN, H], data: proj(FFN, H) },
+                { name: 'up_proj',   shape: [FFN, H], data: proj(FFN, H) },
+                { name: 'down_proj', shape: [H, FFN], data: mlpOut(H, FFN) },
+            ]),
         ]);
+        if (MOE) bytes += writeExperts(`block_${String(i).padStart(2, '0')}`);
         continue;
     }
     bytes += write(fn, [
@@ -373,9 +449,11 @@ for (let i = 0; i < N_LAYER; i++) {
         { name: 'v_proj',                   shape: [kvDim, H],  data: proj(kvDim, H) },
         { name: 'o_proj',                   shape: [H, qDim],   data: attnOut(H, qDim) },
         { name: 'post_attention_layernorm', shape: [H],         data: ones(H) },
-        { name: 'gate_proj',                shape: [FFN, H],    data: proj(FFN, H) },
-        { name: 'up_proj',                  shape: [FFN, H],    data: proj(FFN, H) },
-        { name: 'down_proj',                shape: [H, FFN],    data: mlpOut(H, FFN) },
+        ...(MOE ? moeFfnTensors() : [
+            { name: 'gate_proj', shape: [FFN, H],  data: proj(FFN, H) },
+            { name: 'up_proj',   shape: [FFN, H],  data: proj(FFN, H) },
+            { name: 'down_proj', shape: [H, FFN],  data: mlpOut(H, FFN) },
+        ]),
         // A hybrid checkpoint's full_attention blocks are gated and
         // QK-normalised (loader.js's fullAttnBlockShapes). `attn_gate` goes
         // through sigmoid and multiplies the attention output, so a zero-mean
@@ -386,10 +464,11 @@ for (let i = 0; i < N_LAYER; i++) {
             { name: 'k_norm',    shape: [HEAD_DIM],    data: ones(HEAD_DIM) },
         ] : []),
     ]);
+    if (MOE) bytes += writeExperts(`block_${String(i).padStart(2, '0')}`);
 }
 
 const manifest = {
-    model: `tiny-test-${N_LAYER}L-${H}h${HYBRID ? '-hybrid' : ''}`,
+    model: `tiny-test-${N_LAYER}L-${H}h${HYBRID ? '-hybrid' : ''}${MOE ? '-moe' : ''}`,
     arch: 'llama',
     hidden: H,
     n_layer: N_LAYER,
@@ -413,6 +492,16 @@ const manifest = {
     eos_token_id: tk.eos,
     // A hybrid checkpoint. loader.js reads `layer_types` to decide each
     // block's kind, and the `linear_*` widths to size the recurrent state.
+    ...(MOE && {
+        moe_num_experts: MOE_EXP,
+        moe_top_k: MOE_TOPK,
+        moe_intermediate_size: MOE_INTER,
+        moe_norm_topk: true,
+        ...(MOE_SHARED && { moe_shared_expert_intermediate_size: MOE_INTER,
+                            moe_shared_gate: true }),
+        moe_layers: Array.from({ length: N_LAYER }, (_, i) => i),
+        experts: expertsManifest,
+    }),
     ...(HYBRID && {
         layer_types: LAYER_TYPES,
         linear_num_key_heads: LIN_NK,
@@ -422,7 +511,9 @@ const manifest = {
         linear_conv_kernel_dim: LIN_K4,
     }),
     // Not read by any code. Records how this checkpoint was generated.
-    generated_by: `tools/tinymodel.mjs --seed ${SEED}${HYBRID ? ' --hybrid' : ''}`,
+    generated_by: `tools/tinymodel.mjs --seed ${SEED}${HYBRID ? ' --hybrid' : ''}`
+        + `${MOE ? ` --moe --moe-experts ${MOE_EXP} --moe-topk ${MOE_TOPK}` : ''}`
+        + `${MOE_SHARED ? ' --moe-shared' : ''}`,
     files,
 };
 
@@ -432,5 +523,6 @@ writeFileSync(`${OUT}/tokenizer/tokenizer.json`, `${JSON.stringify(tk.json)}\n`)
 const kinds = LAYER_TYPES
     ? ` (${LAYER_TYPES.filter((k) => k === 'linear_attention').length} linear, `
         + `${LAYER_TYPES.filter((k) => k === 'full_attention').length} full)` : '';
-console.log(`${OUT}: ${manifest.model}, ${N_LAYER} blocks${kinds} over ${N_LAYER + 2} positions, ` +
+const moeDesc = MOE ? `, ${MOE_EXP} experts top-${MOE_TOPK}${MOE_SHARED ? '+shared' : ''}` : '';
+console.log(`${OUT}: ${manifest.model}, ${N_LAYER} blocks${kinds}${moeDesc} over ${N_LAYER + 2} positions, ` +
     `vocab ${VOCAB}, ${(bytes / 1024).toFixed(0)} KiB of weights (seed ${SEED})`);
