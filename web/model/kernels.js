@@ -1159,15 +1159,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 // product is scaled once.
 //
 // One `pages` lookup per thread, since each thread has one `t_a`.
-// bindings: Q, K_cache, scores, u{T_new,T_act,page,D,n_heads,group,r0,T_q}, pages
+//
+// The `sel` template variant (QSA): `t_a` becomes a slot of the per-row
+// selection list written by qsa_select (stride `sel` u32 per row: count, then
+// ids ascending), the row indexed by r0 + t_n, and T_act is the list capacity
+// (sel - 1). Over a full list it reproduces the dense kernel's bits: the
+// addressed rows and the summation order are identical.
+// bindings: Q, K_cache, scores, u{T_new,T_act,page,D,n_heads,group,r0,T_q}, pages[, sel]
 // dispatch: ceil(T_new/8), ceil(T_act/8), n_heads
-KERNEL.qk_scores_gqa = /* wgsl */ `
+export const qkScoresSrc = (sel = 0) => memoSrc(`qk_scores_gqa:${sel}`, () => /* wgsl */ `
 struct U { T_new: u32, T_act: u32, page: u32, D: u32, n_heads: u32, group: u32, r0: u32, T_q: u32 }
 @group(0) @binding(0) var<storage, read>       Q       : array<f32>;
 @group(0) @binding(1) var<storage, read>       K_cache : array<u32>;
 @group(0) @binding(2) var<storage, read_write> scores  : array<f32>;
 @group(0) @binding(3) var<uniform>             u       : U;
 @group(0) @binding(4) var<storage, read>       pages   : array<u32>;
+${sel ? `@group(0) @binding(5) var<storage, read> sel : array<u32>;` : ''}
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1176,6 +1183,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let h    = gid.z;
 
     if (t_n >= u.T_new || t_a >= u.T_act || h >= u.n_heads) { return; }
+${sel ? `
+    let row = (u.r0 + t_n) * ${sel}u;
+    if (t_a >= sel[row]) { return; }
+    let t = sel[row + 1u + t_a];` : `
+    let t = t_a;`}
 
     let QB = min(32u, u.D);
     let nb = u.D / QB;
@@ -1183,7 +1195,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let kv_h = h / u.group;
     let n_kv = u.n_heads / u.group;
     let Q_base = h*u.T_q*u.D + (u.r0 + t_n)*u.D;
-    let at = ((pages[t_a / u.page]*n_kv + kv_h)*u.page + t_a % u.page) * RW;
+    let at = ((pages[t / u.page]*n_kv + kv_h)*u.page + t % u.page) * RW;
 
     var sum = 0.0;
     for (var b = 0u; b < nb; b++) {
@@ -1199,22 +1211,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let scale = 1.0 / sqrt(f32(u.D));
     scores[h*u.T_new*u.T_act + t_n*u.T_act + t_a] = sum * scale;
 }
-`;
+`);
+KERNEL.qk_scores_gqa = qkScoresSrc(0);
 
 // --- causal_softmax ---
 // Row-wise softmax over scores[n_heads, T_new, T_act], masking j > T_past + i.
 // One workgroup per (row, head), three cooperative passes: max, exp+sum, scale.
-// bindings: scores, u{T_new,T_act,T_past,n_heads}   dispatch: T_new, n_heads
+//
+// The `sel` template variant (QSA): columns are slots of the per-row selection
+// list, all visible by construction (qsa_select emits only positions the row
+// may attend to, its own included), so the mask becomes slot < count and
+// `T_past` carries r0, the first row's index into the list buffer. A count is
+// never 0: a row always selects at least its own position.
+// bindings: scores, u{T_new,T_act,T_past,n_heads}[, sel]   dispatch: T_new, n_heads
 //
 // Structured like rmsnorm. `red` is used for both reductions, so there is a
 // barrier after reading row_max and before the sum overwrites it. Without it
 // one thread could overwrite red[0] while another is still reading the max.
 const SOFTMAX_WG = 256;
 
-KERNEL.causal_softmax = /* wgsl */ `
+export const causalSoftmaxSrc = (sel = 0) => memoSrc(`causal_softmax:${sel}`, () => /* wgsl */ `
 struct U { T_new: u32, T_act: u32, T_past: u32, n_heads: u32 }
 @group(0) @binding(0) var<storage, read_write> scores : array<f32>;
 @group(0) @binding(1) var<uniform>             u     : U;
+${sel ? `@group(0) @binding(2) var<storage, read> sel : array<u32>;` : ''}
 
 var<workgroup> red: array<f32, ${SOFTMAX_WG}u>;
 
@@ -1229,7 +1249,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
     // Inclusive: column k is visible to row i iff k <= T_past + i. k = 0
     // always qualifies, so a live row has at least one term and the sum below
     // is never zero.
-    let limit = u.T_past + i;
+${sel ? `    let limit = sel[(u.T_past + i) * ${sel}u] - 1u;`
+      : `    let limit = u.T_past + i;`}
 
     // --- pass 1: row max ---
     var m = -1e30;
@@ -1274,7 +1295,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
         }
     }
 }
-`;
+`);
+KERNEL.causal_softmax = causalSoftmaxSrc(0);
 
 // --- attn_av_gqa ---
 // out[n_heads, T_q, D] rows r0 .. r0+T_new-1 = scores @ V_cache. Same GQA
@@ -1283,15 +1305,21 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
 // Each thread walks the whole time axis, so the outer loop is over pages and
 // the inner loop over slots: one `pages` lookup per page, not per token. With
 // a contiguous cache (`page` >= T_act) the outer loop runs once.
-// bindings: scores, V_cache, out, u{T_new,T_act,page,D,n_heads,group,r0,T_q}, pages
+//
+// The `sel` template variant (QSA) walks the per-row selection list instead:
+// selected rows are scattered across pages, so it pays one `pages` lookup per
+// selected row (like qk_scores), the run structure gone. Summation stays in
+// slot order, so a full list reproduces the dense kernel's bits.
+// bindings: scores, V_cache, out, u{T_new,T_act,page,D,n_heads,group,r0,T_q}, pages[, sel]
 // dispatch: ceil(T_new/8), ceil(D/8), n_heads
-KERNEL.attn_av_gqa = /* wgsl */ `
+export const attnAVSrc = (sel = 0) => memoSrc(`attn_av_gqa:${sel}`, () => /* wgsl */ `
 struct U { T_new: u32, T_act: u32, page: u32, D: u32, n_heads: u32, group: u32, r0: u32, T_q: u32 }
 @group(0) @binding(0) var<storage, read>       scores  : array<f32>;
 @group(0) @binding(1) var<storage, read>       V_cache : array<u32>;
 @group(0) @binding(2) var<storage, read_write> out     : array<f32>;
 @group(0) @binding(3) var<uniform>             u       : U;
 @group(0) @binding(4) var<storage, read>       pages   : array<u32>;
+${sel ? `@group(0) @binding(5) var<storage, read> sel : array<u32>;` : ''}
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1312,7 +1340,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sc    = u.D / 4u + d / QB;
 
     var sum = 0.0;
-    var i = 0u;
+${sel ? `    let rowb = (u.r0 + t_n) * ${sel}u;
+    let n_sel = sel[rowb];
+    for (var j = 0u; j < n_sel; j++) {
+        let t = sel[rowb + 1u + j];
+        let r = ((pages[t / u.page]*n_kv + h_kv)*u.page + t % u.page) * RW;
+        let q = f32(extractBits(bitcast<i32>(V_cache[r + word]), shift, 8u));
+        sum += scores[scores_base + j] * (q * bitcast<f32>(V_cache[r + sc]));
+    }` : `    var i = 0u;
     loop {
         if (i >= u.T_act) { break; }
         let phys = pages[i / u.page];
@@ -1327,11 +1362,353 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             sum += scores[scores_base + i + j] * (q * bitcast<f32>(V_cache[r + sc]));
         }
         i += n;
-    }
+    }`}
 
     out[h*u.T_q*u.D + (u.r0 + t_n)*u.D + d] = sum;
 }
+`);
+KERNEL.attn_av_gqa = attnAVSrc(0);
+
+// --- QSA (Qwen Sparse Attention) indexer ---
+// A tiny MQA scorer deciding which KV rows an indexed_attention layer reads
+// (docs/model.md). Per token, one fused projection (matmul_nobias on
+// indexer_qk_proj) yields nh query heads and one raw key. qsa_prep norms and
+// ropes the queries and stores the raw key — unrotated, unnormed — in the
+// session's rawK at its absolute position. qsa_pool averages each complete
+// block of `ratio` raw keys, norms and ropes the mean at the block's first
+// position. qsa_score sums relu'd head dots per (row, visible block), and
+// qsa_select keeps the top blockTopk blocks per row under the order-total
+// rule (scores are >= 0, so the sort key is the f32 bits with -0 and NaN
+// flushed to 0; ties go to the lower block id), emitting the members
+// ascending plus the incomplete tail. Attention then runs the `sel` template
+// variants of qk_scores_gqa / causal_softmax / attn_av_gqa over the list.
+//
+// rawK and pooled are f16 pairs in u32 words. The rounding is rne16() —
+// round_f16's integer arithmetic as a function — then pack2x16float, which is
+// exact on an already-representable value. pack2x16float's own rounding is
+// implementation-defined and must never see an unrounded f32: a one-bit
+// difference here flips a near-tie selection, which is a different attention
+// pattern, not a tolerance.
+//
+// Selection must be an order-total pure per-row function: the same row
+// selects the same blocks whatever the batch around it, which the bitwise
+// 1-row-vs-batch test in kernels.test.js pins.
+
+// Blocks one qsa_select workgroup can rank: its sort arrays are fixed at
+// this size, so a frame's context is capped at ratio * this many positions
+// (Flash-Next at ratio 4: 4096 — exactly milestone E's context).
+export const QSA_BLOCKS_MAX = 1024;
+
+const RNE16_WGSL = /* wgsl */ `
+// round_f16's arithmetic as a function: f32 -> nearest f16 value (ties to
+// even) kept as f32, so pack2x16float converts it exactly.
+fn rne16(v: f32) -> f32 {
+    let b = bitcast<u32>(v);
+    let sign = b & 0x80000000u;
+    let m = b & 0x7fffffffu;
+    if (m > 0x7f800000u) { return v; }                               // NaN
+    if (m > 0x477fe000u) { return bitcast<f32>(sign | 0x477fe000u); }  // past 65504
+    if (m < 0x38800000u) {
+        let q = round(bitcast<f32>(m) * 16777216.0) / 16777216.0;
+        return bitcast<f32>(sign | bitcast<u32>(q));
+    }
+    let rest = m & 0x1fffu;
+    var r = m & ~0x1fffu;
+    if (rest > 0x1000u || (rest == 0x1000u && (r & 0x2000u) != 0u)) { r += 0x2000u; }
+    return bitcast<f32>(sign | r);
+}
 `;
+
+// --- qsa_prep ---
+// proj[T, (NH+1)*IXD] (the fused indexer projection's output) → the roped
+// query heads qQ[T, NH*IXD] and the session's raw keys rawK[pos][IXD/2] (f16
+// pairs). Queries: RMSNorm over IXD × qnorm (the (1+w) fold is in the
+// weight), then rope on the first ROT dims at the row's absolute position,
+// with the same split-half pairing and table as the attention rope. The raw
+// key head is stored untouched but for the f16 rounding.
+// bindings: proj, qnorm, qQ, rawK, u{T,T_past}, tbl
+// dispatch: NH+1, T  (one workgroup per head per token)
+export const qsaPrepSrc = (IXD, NH, ROT, eps) => memoSrc(
+    `qsa_prep:${IXD}:${NH}:${ROT}:${eps}`, () => /* wgsl */ `
+struct U { T: u32, T_past: u32, _a: u32, _b: u32 }
+@group(0) @binding(0) var<storage, read>       proj : array<f32>;
+@group(0) @binding(1) var<storage, read>       qnorm: array<f32>;
+@group(0) @binding(2) var<storage, read_write> qQ   : array<f32>;
+@group(0) @binding(3) var<storage, read_write> rawK : array<u32>;
+@group(0) @binding(4) var<uniform>             u    : U;
+@group(0) @binding(5) var<storage, read>       tbl  : array<f32>;
+${RNE16_WGSL}
+var<workgroup> red: array<f32, 64u>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let h = wg.x;
+    let t = wg.y;
+    let base = t * ${(NH + 1) * IXD}u + h * ${IXD}u;
+
+    if (h == ${NH}u) {
+        // The raw key head: no norm, no rope, f16-rounded pairs.
+        for (var c = lid.x; c < ${IXD / 2}u; c += 64u) {
+            let a = rne16(proj[base + 2u*c]);
+            let b = rne16(proj[base + 2u*c + 1u]);
+            rawK[(u.T_past + t) * ${IXD / 2}u + c] = pack2x16float(vec2<f32>(a, b));
+        }
+        return;
+    }
+
+    var acc = 0.0;
+    for (var c = lid.x; c < ${IXD}u; c += 64u) {
+        let v = proj[base + c];
+        acc += v * v;
+    }
+    red[lid.x] = acc;
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s >>= 1u) {
+        if (lid.x < s) { red[lid.x] += red[lid.x + s]; }
+        workgroupBarrier();
+    }
+    let inv = inverseSqrt(red[0] / ${f32lit(IXD)} + ${f32lit(eps)});
+
+    let half = ${ROT / 2}u;
+    for (var c = lid.x; c < ${IXD}u; c += 64u) {
+        var v = proj[base + c] * inv * qnorm[c];
+        if (c < ${ROT}u) {
+            // Both pair members recomputed, as store_kv does, so no thread
+            // depends on another's write.
+            let i = c % half;
+            let k = ((u.T_past + t) * half + i) * 2u;
+            let cs = tbl[k];
+            let sn = tbl[k + 1u];
+            let a = proj[base + i] * inv * qnorm[i];
+            let o = proj[base + i + half] * inv * qnorm[i + half];
+            if (c < half) { v = a*cs - o*sn; } else { v = o*cs + a*sn; }
+        }
+        qQ[t * ${NH * IXD}u + h * ${IXD}u + c] = v;
+    }
+}
+`);
+
+// --- qsa_pool ---
+// pooled[b] for the blocks completed by this pass: the f32 mean of the
+// block's RATIO raw keys, RMSNorm × knorm, roped at the block's first
+// position (b*RATIO), f16-rounded. A block is (re)pooled whenever its last
+// member falls in the pass, so a chunk ending mid-block leaves it unpooled
+// and the next pass re-pools it from rawK — rawK is full-length, not a ring.
+// bindings: rawK, knorm, pooled, u{b0,nB}, tbl
+// dispatch: nB  (one workgroup per block)
+export const qsaPoolSrc = (IXD, RATIO, ROT, eps) => memoSrc(
+    `qsa_pool:${IXD}:${RATIO}:${ROT}:${eps}`, () => /* wgsl */ `
+struct U { b0: u32, nB: u32, _a: u32, _b: u32 }
+@group(0) @binding(0) var<storage, read>       rawK  : array<u32>;
+@group(0) @binding(1) var<storage, read>       knorm : array<f32>;
+@group(0) @binding(2) var<storage, read_write> pooled: array<u32>;
+@group(0) @binding(3) var<uniform>             u     : U;
+@group(0) @binding(4) var<storage, read>       tbl   : array<f32>;
+${RNE16_WGSL}
+var<workgroup> red : array<f32, 64u>;
+var<workgroup> mean: array<f32, ${IXD}u>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let b = u.b0 + wg.x;
+
+    var acc = 0.0;
+    for (var c = lid.x; c < ${IXD}u; c += 64u) {
+        var m = 0.0;
+        for (var r = 0u; r < ${RATIO}u; r++) {
+            let w = rawK[(b * ${RATIO}u + r) * ${IXD / 2}u + c / 2u];
+            let p = unpack2x16float(w);
+            m += select(p.x, p.y, (c & 1u) == 1u);
+        }
+        m = m / ${f32lit(RATIO)};
+        mean[c] = m;
+        acc += m * m;
+    }
+    red[lid.x] = acc;
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s >>= 1u) {
+        if (lid.x < s) { red[lid.x] += red[lid.x + s]; }
+        workgroupBarrier();
+    }
+    let inv = inverseSqrt(red[0] / ${f32lit(IXD)} + ${f32lit(eps)});
+
+    let half = ${ROT / 2}u;
+    let pos = b * ${RATIO}u;
+    for (var c2 = lid.x; c2 < ${IXD / 2}u; c2 += 64u) {
+        var o = vec2<f32>(0.0);
+        for (var j = 0u; j < 2u; j++) {
+            let c = 2u*c2 + j;
+            var v = mean[c] * inv * knorm[c];
+            if (c < ${ROT}u) {
+                let i = c % half;
+                let k = (pos * half + i) * 2u;
+                let cs = tbl[k];
+                let sn = tbl[k + 1u];
+                let a = mean[i] * inv * knorm[i];
+                let oo = mean[i + half] * inv * knorm[i + half];
+                if (c < half) { v = a*cs - oo*sn; } else { v = oo*cs + a*sn; }
+            }
+            if (j == 0u) { o.x = rne16(v); } else { o.y = rne16(v); }
+        }
+        pooled[b * ${IXD / 2}u + c2] = pack2x16float(o);
+    }
+}
+`);
+
+// --- qsa_score ---
+// scores[t, b] = sum over heads of relu(qQ[t,h] . pooled[b]) / sqrt(IXD),
+// for every complete block visible to row t (b < (T_past + t + 1) / RATIO).
+// The dot runs in fixed order — pairs ascending, heads ascending — so a
+// row's scores are identical for any batch shape around it.
+// bindings: qQ, pooled, scores, u{T,T_past,Bcap}
+// dispatch: ceil(T/8), ceil(nB/8)
+export const qsaScoreSrc = (IXD, NH, RATIO) => memoSrc(
+    `qsa_score:${IXD}:${NH}:${RATIO}`, () => /* wgsl */ `
+struct U { T: u32, T_past: u32, Bcap: u32, _a: u32 }
+@group(0) @binding(0) var<storage, read>       qQ    : array<f32>;
+@group(0) @binding(1) var<storage, read>       pooled: array<u32>;
+@group(0) @binding(2) var<storage, read_write> scores: array<f32>;
+@group(0) @binding(3) var<uniform>             u     : U;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let t = gid.x;
+    let b = gid.y;
+    if (t >= u.T) { return; }
+    let nblk = (u.T_past + t + 1u) / ${RATIO}u;
+    if (b >= nblk) { return; }
+
+    var s = 0.0;
+    for (var h = 0u; h < ${NH}u; h++) {
+        var d = 0.0;
+        let qb = t * ${NH * IXD}u + h * ${IXD}u;
+        for (var w = 0u; w < ${IXD / 2}u; w++) {
+            let p = unpack2x16float(pooled[b * ${IXD / 2}u + w]);
+            d = d + qQ[qb + 2u*w] * p.x + qQ[qb + 2u*w + 1u] * p.y;
+        }
+        s += max(d, 0.0);
+    }
+    scores[t * u.Bcap + b] = s * ${f32lit(1 / Math.sqrt(IXD))};
+}
+`);
+
+// --- qsa_select ---
+// The per-row selection list the gather attention kernels read:
+// sel[t*STRIDE] = count, then the selected positions ascending. A row whose
+// visible complete blocks fit the budget selects everything (0 .. pos) — the
+// list the dense path equals. Otherwise: the top K blocks by the order-total
+// key (f32 score bits, -0/NaN flushed to 0, ties to the lower block id, via
+// the same 1024-pair bitonic sort as topk_stage), their members emitted in
+// ascending block order (flags + a workgroup prefix sum), then the
+// incomplete tail block's positions, the row's own included.
+// bindings: scores, sel, u{T,T_past,Bcap}
+// dispatch: T  (one workgroup per row)
+export const qsaSelectSrc = (RATIO, K, STRIDE) => memoSrc(
+    `qsa_select:${RATIO}:${K}:${STRIDE}`, () => /* wgsl */ `
+struct U { T: u32, T_past: u32, Bcap: u32, _a: u32 }
+@group(0) @binding(0) var<storage, read>       scores: array<f32>;
+@group(0) @binding(1) var<storage, read_write> sel   : array<u32>;
+@group(0) @binding(2) var<uniform>             u     : U;
+
+var<workgroup> sk : array<u32, ${QSA_BLOCKS_MAX}u>;
+var<workgroup> sid: array<u32, ${QSA_BLOCKS_MAX}u>;
+
+fn better(ak: u32, ai: u32, bk: u32, bi: u32) -> bool {
+    return ak > bk || (ak == bk && ai < bi);
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wg.x;
+    let pos = u.T_past + row;
+    let nblk = (pos + 1u) / ${RATIO}u;
+    let out = row * ${STRIDE}u;
+
+    if (nblk <= ${K}u) {
+        // Everything visible fits the budget: the full ascending list, which
+        // the dense kernels' pattern equals.
+        for (var j = lid.x; j <= pos; j += 256u) { sel[out + 1u + j] = j; }
+        if (lid.x == 0u) { sel[out] = pos + 1u; }
+        return;
+    }
+
+    for (var q = 0u; q < ${QSA_BLOCKS_MAX / 256}u; q++) {
+        let i = lid.x + q * 256u;
+        if (i < nblk) {
+            let s = scores[row * u.Bcap + i];
+            sk[i]  = select(0u, bitcast<u32>(s), s > 0.0);
+            sid[i] = i;
+        } else {
+            // Key 0 with the largest id sorts after every real block.
+            sk[i]  = 0u;
+            sid[i] = 0xffffffffu;
+        }
+    }
+    workgroupBarrier();
+    for (var size = 2u; size <= ${QSA_BLOCKS_MAX}u; size <<= 1u) {
+        for (var stride = size >> 1u; stride > 0u; stride >>= 1u) {
+            for (var q = 0u; q < ${QSA_BLOCKS_MAX / 256}u; q++) {
+                let i = lid.x + q * 256u;
+                let l = i ^ stride;
+                if (l > i) {
+                    let up = (i & size) == 0u;
+                    if (up == better(sk[l], sid[l], sk[i], sid[i])) {
+                        let tk = sk[i]; sk[i] = sk[l]; sk[l] = tk;
+                        let ti = sid[i]; sid[i] = sid[l]; sid[l] = ti;
+                    }
+                }
+            }
+            workgroupBarrier();
+        }
+    }
+
+    // The chosen block ids, kept in registers so the sort arrays can be
+    // reused as flags and prefix sums.
+    var chosen: array<u32, ${Math.ceil(K / 256)}u>;
+    for (var q = 0u; q < ${Math.ceil(K / 256)}u; q++) {
+        let m = lid.x + q * 256u;
+        chosen[q] = select(0xffffffffu, sid[m], m < ${K}u);
+    }
+    workgroupBarrier();
+    for (var q = 0u; q < ${QSA_BLOCKS_MAX / 256}u; q++) { sk[lid.x + q * 256u] = 0u; }
+    workgroupBarrier();
+    for (var q = 0u; q < ${Math.ceil(K / 256)}u; q++) {
+        if (chosen[q] != 0xffffffffu) { sk[chosen[q]] = 1u; }
+    }
+    workgroupBarrier();
+    // Flags survive in sid; sk becomes the inclusive prefix sum.
+    for (var q = 0u; q < ${QSA_BLOCKS_MAX / 256}u; q++) {
+        let i = lid.x + q * 256u;
+        sid[i] = sk[i];
+    }
+    workgroupBarrier();
+    for (var s = 1u; s < ${QSA_BLOCKS_MAX}u; s <<= 1u) {
+        var add: array<u32, ${QSA_BLOCKS_MAX / 256}u>;
+        for (var q = 0u; q < ${QSA_BLOCKS_MAX / 256}u; q++) {
+            let i = lid.x + q * 256u;
+            add[q] = select(0u, sk[i - s], i >= s);
+        }
+        workgroupBarrier();
+        for (var q = 0u; q < ${QSA_BLOCKS_MAX / 256}u; q++) {
+            let i = lid.x + q * 256u;
+            sk[i] = sk[i] + add[q];
+        }
+        workgroupBarrier();
+    }
+    for (var q = 0u; q < ${QSA_BLOCKS_MAX / 256}u; q++) {
+        let b = lid.x + q * 256u;
+        if (b < nblk && sid[b] == 1u) {
+            let at = out + 1u + (sk[b] - 1u) * ${RATIO}u;
+            for (var j = 0u; j < ${RATIO}u; j++) { sel[at + j] = b * ${RATIO}u + j; }
+        }
+    }
+    let nTail = pos + 1u - nblk * ${RATIO}u;
+    for (var j = lid.x; j < nTail; j += 256u) {
+        sel[out + 1u + ${K * RATIO}u + j] = nblk * ${RATIO}u + j;
+    }
+    if (lid.x == 0u) { sel[out] = ${K * RATIO}u + nTail; }
+}
+`);
 
 // --- merge_heads ---
 // [n_heads, T, D] → [T, n_heads*D]. Inverse of reshape_heads.
@@ -2501,32 +2878,84 @@ export function rope(device, pass, buf, nHeads, T, D, T_past, timeStride, row0 =
 }
 
 // scores[nHeads, T_new, T_act] = Q @ K_cache^T / sqrt(D), for Q's rows
-// r0 .. r0+T_new-1 of T_q (T_q = T_new, r0 = 0: every row).
+// r0 .. r0+T_new-1 of T_q (T_q = T_new, r0 = 0: every row). `sel` is QSA's
+// per-row selection list (stride u32 per row); with it, T_act is the list
+// capacity and columns are list slots.
 export function qkScoresGQA(device, pass, Q, Kcache, scores,
                             T_new, T_act, pageTokens, D, nHeads, group, pages = null,
-                            r0 = 0, T_q = T_new) {
-    const p  = getPipeline(device, KERNEL.qk_scores_gqa);
+                            r0 = 0, T_q = T_new, sel = null, selStride = 0) {
+    const p  = getPipeline(device, qkScoresSrc(sel ? selStride : 0));
     const u  = uniform(device, u8(T_new, T_act, pageTokens, D, nHeads, group, r0, T_q));
-    const bg = bind(device, p, [Q, Kcache, scores, u, pages ?? onePage(device)]);
+    const bufs = [Q, Kcache, scores, u, pages ?? onePage(device)];
+    if (sel) bufs.push(sel);
+    const bg = bind(device, p, bufs);
     dispatch(pass, p, bg, Math.ceil(T_new / 8), Math.ceil(T_act / 8), nHeads, 'qk_scores');
 }
 
-// In-place causal softmax over scores[nHeads, T_new, T_act]
-export function causalSoftmax(device, pass, scores, T_new, T_act, T_past, nHeads) {
-    const p  = getPipeline(device, KERNEL.causal_softmax);
+// In-place causal softmax over scores[nHeads, T_new, T_act]. With `sel`, the
+// mask is each row's selection count and `T_past` carries r0 (the first
+// row's index into the list buffer) instead.
+export function causalSoftmax(device, pass, scores, T_new, T_act, T_past, nHeads,
+                              sel = null, selStride = 0) {
+    const p  = getPipeline(device, causalSoftmaxSrc(sel ? selStride : 0));
     const u  = uniform(device, u4(T_new, T_act, T_past, nHeads));
-    const bg = bind(device, p, [scores, u]);
+    const bg = bind(device, p, sel ? [scores, u, sel] : [scores, u]);
     dispatch(pass, p, bg, T_new, nHeads, 1, 'causal_softmax');
 }
 
 // out[nHeads, T_q, D] rows r0 .. r0+T_new-1 = scores @ V_cache
 export function attnAVGQA(device, pass, scores, Vcache, out,
                           T_new, T_act, pageTokens, D, nHeads, group, pages = null,
-                          r0 = 0, T_q = T_new) {
-    const p  = getPipeline(device, KERNEL.attn_av_gqa);
+                          r0 = 0, T_q = T_new, sel = null, selStride = 0) {
+    const p  = getPipeline(device, attnAVSrc(sel ? selStride : 0));
     const u  = uniform(device, u8(T_new, T_act, pageTokens, D, nHeads, group, r0, T_q));
-    const bg = bind(device, p, [scores, Vcache, out, u, pages ?? onePage(device)]);
+    const bufs = [scores, Vcache, out, u, pages ?? onePage(device)];
+    if (sel) bufs.push(sel);
+    const bg = bind(device, p, bufs);
     dispatch(pass, p, bg, Math.ceil(T_new / 8), Math.ceil(D / 8), nHeads, 'attn_av');
+}
+
+// --- QSA indexer wrappers (see the kernel section's overview) ---
+
+// proj[T, (nh+1)*ixD] → roped queries qQ[T, nh*ixD] + raw keys into the
+// session's rawK at absolute positions T_past ..
+export function qsaPrep(device, pass, proj, qnorm, qQ, rawK, T, T_past, nh, ixD,
+                        rot, eps, theta, scaling = undefined) {
+    const p   = getPipeline(device, qsaPrepSrc(ixD, nh, rot, eps));
+    const u   = uniform(device, u4(T, T_past));
+    const tbl = ropeTable(device, rot, theta, T_past + T, scaling);
+    const bg  = bind(device, p, [proj, qnorm, qQ, rawK, u, tbl]);
+    dispatch(pass, p, bg, nh + 1, T, 1, 'qsa_prep');
+}
+
+// Pool blocks [b0, b0+nB) of the session's rawK into pooled keys.
+export function qsaPool(device, pass, rawK, knorm, pooled, b0, nB, ixD, ratio,
+                        rot, eps, theta, scaling = undefined) {
+    if (nB <= 0) return;
+    const p   = getPipeline(device, qsaPoolSrc(ixD, ratio, rot, eps));
+    const u   = uniform(device, u4(b0, nB));
+    const tbl = ropeTable(device, rot, theta, (b0 + nB) * ratio, scaling);
+    const bg  = bind(device, p, [rawK, knorm, pooled, u, tbl]);
+    dispatch(pass, p, bg, nB, 1, 1, 'qsa_pool');
+}
+
+// scores[t, b] over visible complete blocks; `bMax` bounds the dispatch
+// (blocks visible to the last row), `bCap` is the buffer's row stride.
+export function qsaScore(device, pass, qQ, pooled, scores, T, T_past, nh, ixD,
+                         ratio, bMax, bCap) {
+    const p  = getPipeline(device, qsaScoreSrc(ixD, nh, ratio));
+    const u  = uniform(device, u4(T, T_past, bCap));
+    const bg = bind(device, p, [qQ, pooled, scores, u]);
+    dispatch(pass, p, bg, Math.ceil(T / 8), Math.ceil(Math.max(bMax, 1) / 8), 1, 'qsa_score');
+}
+
+// The per-row selection lists for T rows at T_past. `k` is blockTopk and
+// `stride` the list stride (budget + ratio u32 per row).
+export function qsaSelect(device, pass, scores, sel, T, T_past, ratio, k, bCap, stride) {
+    const p  = getPipeline(device, qsaSelectSrc(ratio, k, stride));
+    const u  = uniform(device, u4(T, T_past, bCap));
+    const bg = bind(device, p, [scores, sel, u]);
+    dispatch(pass, p, bg, T, 1, 1, 'qsa_select');
 }
 
 // heads[nHeads, T, D] → out[T, nHeads*D]

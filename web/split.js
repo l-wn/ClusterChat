@@ -194,6 +194,10 @@ export const kvQB = (d) => Math.min(32, d.head_dim);
 // int8 row followed by its scales.
 export const kvRowBytes = (d) => d.n_kv_heads * (d.head_dim + 4 * d.head_dim / kvQB(d));
 
+// Values in one boundary row crossing peers: the residual stream, or on an
+// hc checkpoint its hc.count parallel streams laid end to end.
+export const rowWidth = (d) => d.hidden * (d.hc?.count ?? 1);
+
 // Dimensions under both spellings: the manifest's (`n_head`, `n_kv_head`) and
 // loader.js's (`n_heads`, `n_kv_heads`). `bytes` is the size of one stored
 // weight. It does not apply to KV, which is priced by kvRowBytes().
@@ -229,6 +233,16 @@ export const costDims = (m) => ({
         layers:      new Set(m.moe_layers
                          ?? Array.from({ length: m.n_layer }, (_, i) => i)),
     } : undefined),
+    // The QSA indexer's widths, for qsaStateBytes() and the indexed_attention
+    // weight formula: loader.js's `indexer` or the manifest's nested section.
+    indexer: m.indexer ? {
+        nHeads:  m.indexer.nHeads ?? m.indexer.n_heads,
+        headDim: m.indexer.headDim ?? m.indexer.head_dim,
+        budget:  m.indexer.budget,
+        ratio:   m.indexer.ratio,
+    } : undefined,
+    // Hyper-connections, for rowWidth() and the hc weight term.
+    hc: m.hc ? { count: m.hc.count, lowrank: m.hc.lowrank } : undefined,
     // For endBytes(): the embedding and LM head tables.
     vocab:        m.vocab,
     tied_lm_head: m.tied_lm_head,
@@ -268,7 +282,9 @@ export function storedBytes(m) {
         blocks,
         experts,
         wte:     tensor('client.bin', 'wte'),
-        norm:    tensor('client.bin', 'norm'),
+        // The final collapse: a lone `norm`, or an hc checkpoint's mixer trio.
+        norm:    ['norm', 'mixer_norm', 'mixer_down', 'mixer_up']
+                     .reduce((n, t) => n + tensor('client.bin', t), 0),
         // 0, not undefined: a tied checkpoint has no lm_head.bin.
         lm_head: fileBytes(m, 'lm_head.bin') ?? 0,
         // The MTP draft head's bundle, 0 without one.
@@ -299,12 +315,20 @@ function formulaWeightBytes(d, kind, index = null) {
     const H = d.hidden, kv = d.n_kv_heads * d.head_dim, qDim = d.n_heads * d.head_dim;
     const ffn = ffnWeights(d, index);
     const hybrid = new Set(d.layer_types ?? []).size > 1;
+    // Hyper-connections swap the two per-block norms (inside ffnWeights'
+    // H*2) for two site blocks of norm + lowrank mix + inject rows.
+    const W = rowWidth(d);
+    const hc = d.hc ? 2 * (W + 2 * d.hc.lowrank * W + d.hc.count * W) - 2 * H : 0;
     if (kind === 'linear_attention' && d.linear) {
         const { nV, K4, keyDim, valueDim } = d.linear;
         return (keyDim * H * 2 + valueDim * H * 2 + nV * H * 2 + H * valueDim
-            + (keyDim * 2 + valueDim) * K4 + ffn) * (d.bytes ?? 4);
+            + (keyDim * 2 + valueDim) * K4 + ffn + hc) * (d.bytes ?? 4);
     }
-    return (qDim * H * (hybrid ? 3 : 2) + kv * H * 2 + ffn) * (d.bytes ?? 4);
+    // indexed_attention is the gated full_attention block plus the indexer's
+    // fused projection and two head-dim norms.
+    const ix = kind === 'indexed_attention' && d.indexer
+        ? (d.indexer.nHeads + 1) * d.indexer.headDim * H + 2 * d.indexer.headDim : 0;
+    return (qDim * H * (hybrid ? 3 : 2) + kv * H * 2 + ffn + hc + ix) * (d.bytes ?? 4);
 }
 
 // The FFN's weights (in weight counts, not bytes): the dense SwiGLU, or on a
@@ -344,12 +368,13 @@ export function blockWeightBytes(d, { index, kind } = {}) {
 
 // The fraction of blocks that keep a KV cache. 1 unless the checkpoint is
 // hybrid: Qwen3.8-27B runs Gated DeltaNet on 48 of its 64 layers, which hold a
-// fixed-size recurrent state instead. Averaged over the model, because a claim
-// is priced before its blocks are known.
+// fixed-size recurrent state instead. qwen4's indexed_attention layers keep KV
+// like full_attention (the indexer only masks what attention reads). Averaged
+// over the model, because a claim is priced before its blocks are known.
 export const kvShare = (d) => {
     const kinds = d.layer_types;
     if (!kinds?.length) return 1;
-    return kinds.filter((k) => k === 'full_attention').length / kinds.length;
+    return kinds.filter((k) => k !== 'linear_attention').length / kinds.length;
 };
 
 // One session's recurrent state on one linear_attention layer (model.js's
@@ -360,6 +385,17 @@ export function recurrentStateBytes(d) {
     const { nV, Dk, Dv, K4, keyDim, valueDim } = d.linear;
     const Kh = K4 - 1;
     return (nV * Dk * Dv + Kh * keyDim * 2 + Kh * valueDim) * 4;
+}
+
+// One session's QSA indexer state on one indexed_attention layer: the raw
+// per-position indexer keys and the per-block pooled keys, both f16 sized to
+// the frame's context. Position-addressed and rewindable, unlike the
+// recurrent state, but per-session all the same — adoption copies it from a
+// snapshot, so it is priced for sessions and snapshots alike.
+export function qsaStateBytes(d, nMax = DEFAULT_CTX) {
+    const ix = d.indexer;
+    if (!ix) return 0;
+    return (nMax + Math.ceil(nMax / ix.ratio)) * ix.headDim * 2;
 }
 
 // The widest speculative verify job, in tokens: the last sampled token plus
@@ -389,9 +425,23 @@ export function replayLayerBytes(d, cols = SPEC_COLS) {
 export function blockBytes(d, { nMax = DEFAULT_CTX, slots = SLOTS, sessions = SESSIONS, spec = slots,
                                 snaps = SNAP_SLOTS, kind, index } = {}) {
     if (index != null) kind = d.layer_types?.[index] ?? 'full_attention';
-    const share = kind ? (kind === 'linear_attention' ? 0 : 1) : kvShare(d);
-    return blockWeightBytes(d, { index, kind }) + kvRowBytes(d) * nMax * 2 * slots * share
-        + (recurrentStateBytes(d) * (sessions + snaps) + replayLayerBytes(d) * spec) * (1 - share);
+    // Per-kind state: a KV share of the pool, a recurrent state (+ replay
+    // slots) per frame, or — indexed_attention — KV plus the indexer state
+    // per frame and snapshot. Additive per kind, since indexed layers carry
+    // both a position-addressed cache and per-session state.
+    const stateBytes = (k) => {
+        if (k === 'linear_attention')
+            return recurrentStateBytes(d) * (sessions + snaps) + replayLayerBytes(d) * spec;
+        const kv = kvRowBytes(d) * nMax * 2 * slots;
+        if (k === 'indexed_attention')
+            return kv + qsaStateBytes(d, nMax) * (sessions + snaps);
+        return kv;
+    };
+    const weights = blockWeightBytes(d, { index, kind });
+    if (kind) return weights + stateBytes(kind);
+    const kinds = d.layer_types;
+    if (!kinds?.length) return weights + stateBytes('full_attention');
+    return weights + kinds.reduce((a, k) => a + stateBytes(k), 0) / kinds.length;
 }
 
 // The expert-file bytes of one block (`index`), or the mean over the model

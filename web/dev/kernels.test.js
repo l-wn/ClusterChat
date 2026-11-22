@@ -20,6 +20,7 @@ import {
     qkScoresGQA, causalSoftmax, attnAVGQA, mergeHeads, addInplace, siluMul, withPass,
     sigmoidMul, roundF16, causalConv1d, l2NormalizeHeads, gatedDeltaNetStep, updateConvHistory,
     moeRoute, moeGus, moeDnc, sigmoidScaleAdd,
+    qsaPrep, qsaPool, qsaScore, qsaSelect,
 } from '../model/kernels.js';
 import { sampleFromLogitsRow, sampleFromCandidates, candidatesFor } from '../model/sampling.js';
 import { toF16, fromF16 } from '../f16.js';
@@ -1666,6 +1667,401 @@ async function testSigmoidScaleAdd(device, r) {
     r.close('sigmoid_scale_add', await readF32(device, ob, T * H * F32), want, 1e-5);
 }
 
+// --- QSA indexer ---
+// CPU references for the indexer chain (docs/model.md, QSA). The prep/pool
+// refs compute from the raw projections; the score ref reads the GPU's own
+// qQ/pooled readbacks (the int8Cache discipline), so it checks the scoring
+// arithmetic on the exact values the kernel reads. The select ref is the
+// order-total rule itself, compared exactly.
+
+// One value through round_f16's rounding, via web/f16.js (bit-identical).
+const f16r = (v) => fromF16(toF16(Float32Array.of(v)))[0];
+
+// cos/sin as the GPU table holds them: f64 angles rounded once to f32.
+function qsaAngles(rot, theta, pos) {
+    const half = rot / 2, out = new Float32Array(half * 2);
+    for (let i = 0; i < half; i++) {
+        const ang = pos * Math.pow(theta, -(2 * i) / rot);
+        out[i * 2] = Math.fround(Math.cos(ang));
+        out[i * 2 + 1] = Math.fround(Math.sin(ang));
+    }
+    return out;
+}
+
+// Rotate the first `rot` channels of one row at absolute position `pos`.
+function qsaRopeRow(row, rot, theta, pos) {
+    const out = Float32Array.from(row), half = rot / 2, tbl = qsaAngles(rot, theta, pos);
+    for (let i = 0; i < half; i++) {
+        const c = tbl[i * 2], s = tbl[i * 2 + 1];
+        const a = row[i], b = row[i + half];
+        out[i] = a * c - b * s;
+        out[i + half] = b * c + a * s;
+    }
+    return out;
+}
+
+// Queries: RMSNorm × qnorm, roped at the row's position. Raw keys: f16-rounded.
+function cpuQsaPrep(proj, qnorm, T, T_past, nh, ixD, rot, eps, theta) {
+    const qQ = new Float32Array(T * nh * ixD), raw = new Float32Array(T * ixD);
+    for (let t = 0; t < T; t++) {
+        for (let h = 0; h < nh; h++) {
+            const base = t * (nh + 1) * ixD + h * ixD;
+            let ms = 0;
+            for (let c = 0; c < ixD; c++) { const v = proj[base + c]; ms += v * v; }
+            const inv = 1 / Math.sqrt(ms / ixD + eps);
+            const normed = new Float32Array(ixD);
+            for (let c = 0; c < ixD; c++) normed[c] = proj[base + c] * inv * qnorm[c];
+            qQ.set(qsaRopeRow(normed, rot, theta, T_past + t), t * nh * ixD + h * ixD);
+        }
+        const kb = t * (nh + 1) * ixD + nh * ixD;
+        for (let c = 0; c < ixD; c++) raw[t * ixD + c] = f16r(proj[kb + c]);
+    }
+    return { qQ, raw };
+}
+
+// Pooled keys for blocks [b0, b0+nB): mean of ratio raw rows, RMSNorm × knorm,
+// roped at the block's first position, f16-rounded. `raw` is indexed by
+// absolute position.
+function cpuQsaPool(raw, knorm, b0, nB, ixD, ratio, rot, eps, theta) {
+    const out = new Float32Array(nB * ixD);
+    for (let n = 0; n < nB; n++) {
+        const b = b0 + n;
+        const mean = new Float32Array(ixD);
+        for (let c = 0; c < ixD; c++) {
+            let m = 0;
+            for (let j = 0; j < ratio; j++) m += raw[(b * ratio + j) * ixD + c];
+            mean[c] = m / ratio;
+        }
+        let ms = 0;
+        for (let c = 0; c < ixD; c++) ms += mean[c] * mean[c];
+        const inv = 1 / Math.sqrt(ms / ixD + eps);
+        const normed = new Float32Array(ixD);
+        for (let c = 0; c < ixD; c++) normed[c] = mean[c] * inv * knorm[c];
+        const roped = qsaRopeRow(normed, rot, theta, b * ratio);
+        for (let c = 0; c < ixD; c++) out[n * ixD + c] = f16r(roped[c]);
+    }
+    return out;
+}
+
+// Sum of relu'd head dots over visible complete blocks, in the kernel's order.
+function cpuQsaScore(qQ, pooled, T, T_past, nh, ixD, ratio, bCap) {
+    const out = new Float32Array(T * bCap);
+    for (let t = 0; t < T; t++) {
+        const nblk = Math.floor((T_past + t + 1) / ratio);
+        for (let b = 0; b < nblk; b++) {
+            let s = 0;
+            for (let h = 0; h < nh; h++) {
+                let d = 0;
+                for (let c = 0; c < ixD; c++)
+                    d += qQ[t * nh * ixD + h * ixD + c] * pooled[b * ixD + c];
+                s += Math.max(d, 0);
+            }
+            out[t * bCap + b] = s / Math.sqrt(ixD);
+        }
+    }
+    return out;
+}
+
+// The order-total selection rule: key = the f32 bits of a score, with -0 and
+// NaN flushed to 0 (scores are relu sums, so every real key is >= 0 and the
+// bits order like the floats); larger key first, ties to the lower block id.
+// Selected members ascending, then the incomplete tail.
+function cpuQsaSelect(scores, T, T_past, ratio, k, bCap, stride) {
+    const sel = new Uint32Array(T * stride);
+    const f = new Float32Array(1), ub = new Uint32Array(f.buffer);
+    const key = (s) => { if (!(s > 0)) return 0; f[0] = s; return ub[0]; };
+    for (let t = 0; t < T; t++) {
+        const pos = T_past + t, nblk = Math.floor((pos + 1) / ratio), out = t * stride;
+        if (nblk <= k) {
+            for (let j = 0; j <= pos; j++) sel[out + 1 + j] = j;
+            sel[out] = pos + 1;
+            continue;
+        }
+        const ids = Array.from({ length: nblk }, (_, b) => b)
+            .sort((a, b) => (key(scores[t * bCap + b]) - key(scores[t * bCap + a])) || (a - b))
+            .slice(0, k).sort((a, b) => a - b);
+        let at = out + 1;
+        for (const b of ids) for (let j = 0; j < ratio; j++) sel[at++] = b * ratio + j;
+        for (let p = nblk * ratio; p <= pos; p++) sel[at++] = p;
+        sel[out] = at - (out + 1);
+    }
+    return sel;
+}
+
+// Gather-attention references: the dense refs restricted to each row's list.
+function qkScoresSelCPU(Q, K, sel, stride, S, T, N_max, D, nHeads, group) {
+    const out = new Float32Array(nHeads * T * S), scale = 1 / Math.sqrt(D);
+    for (let h = 0; h < nHeads; h++) {
+        const kvh = Math.floor(h / group);
+        for (let i = 0; i < T; i++) {
+            const n = sel[i * stride];
+            for (let j = 0; j < n; j++) {
+                const t = sel[i * stride + 1 + j];
+                let acc = 0;
+                for (let d = 0; d < D; d++)
+                    acc += Q[h * T * D + i * D + d] * K[kvh * N_max * D + t * D + d];
+                out[h * T * S + i * S + j] = acc * scale;
+            }
+        }
+    }
+    return out;
+}
+
+function softmaxSelCPU(scores, sel, stride, S, T, nHeads) {
+    const out = new Float32Array(scores.length);
+    for (let h = 0; h < nHeads; h++)
+        for (let i = 0; i < T; i++) {
+            const base = h * T * S + i * S, n = sel[i * stride];
+            let max = -Infinity;
+            for (let j = 0; j < n; j++) max = Math.max(max, scores[base + j]);
+            let sum = 0;
+            for (let j = 0; j < n; j++) { const e = Math.exp(scores[base + j] - max); out[base + j] = e; sum += e; }
+            for (let j = 0; j < n; j++) out[base + j] /= sum;
+        }
+    return out;
+}
+
+function attnAVSelCPU(scores, V, sel, stride, S, T, N_max, D, nHeads, group) {
+    const out = new Float32Array(nHeads * T * D);
+    for (let h = 0; h < nHeads; h++) {
+        const kvh = Math.floor(h / group);
+        for (let i = 0; i < T; i++)
+            for (let d = 0; d < D; d++) {
+                let acc = 0;
+                const n = sel[i * stride];
+                for (let j = 0; j < n; j++) {
+                    const t = sel[i * stride + 1 + j];
+                    acc += scores[h * T * S + i * S + j] * V[kvh * N_max * D + t * D + d];
+                }
+                out[h * T * D + i * D + d] = acc;
+            }
+    }
+    return out;
+}
+
+// Decode an f16-pair u32 buffer readback into f32 values.
+const unpackF16Words = (f32buf, n) =>
+    fromF16(new Uint16Array(f32buf.buffer, f32buf.byteOffset, n));
+
+async function testQsa(device, r) {
+    // Every dim distinct, nothing a multiple of a workgroup size; ratio 3 and
+    // k 2 so the prompt crosses the budget early (sparse rows t >= 3).
+    const ixD = 12, nh = 3, rot = 4, eps = 1e-6, theta = DIMS.rope_theta;
+    const ratio = 3, k = 2, stride = k * ratio + ratio, S = stride - 1;
+    const Nmax = 16, Bcap = Math.ceil(Nmax / ratio);
+    const TA = 5, TB = 7, Tall = TA + TB;       // two chunks: 0..4, then 5..11
+    const rng = makeRng(31);
+
+    const proj = randF32(Tall * (nh + 1) * ixD, rng);
+    const qnorm = randF32(ixD, rng), knorm = randF32(ixD, rng);
+    const qn = uploadF32(device, qnorm), kn = uploadF32(device, knorm);
+    const rawK = makeStorage(device, Nmax * (ixD / 2) * 4);
+    const pooled = makeStorage(device, Bcap * (ixD / 2) * 4);
+    const scores = makeStorage(device, TB * Bcap * F32);
+    const selB = makeStorage(device, TB * stride * 4);
+    const blocksIn = (past, T) => [Math.floor(past / ratio), Math.floor((past + T) / ratio)];
+
+    // Chunked prefill: pass A fills positions 0..4 (completing block 0), pass
+    // B 5..11 (blocks 1..3) then scores and selects for its own rows.
+    const qQa = makeStorage(device, TA * nh * ixD * F32);
+    const qQb = makeStorage(device, TB * nh * ixD * F32);
+    const pa = uploadF32(device, proj.subarray(0, TA * (nh + 1) * ixD));
+    const pb = uploadF32(device, proj.subarray(TA * (nh + 1) * ixD));
+    submit(device, 'qsa pass A', (pass) => {
+        qsaPrep(device, pass, pa, qn, qQa, rawK, TA, 0, nh, ixD, rot, eps, theta);
+        const [b0, b1] = blocksIn(0, TA);
+        qsaPool(device, pass, rawK, kn, pooled, b0, b1 - b0, ixD, ratio, rot, eps, theta);
+    });
+    submit(device, 'qsa pass B', (pass) => {
+        qsaPrep(device, pass, pb, qn, qQb, rawK, TB, TA, nh, ixD, rot, eps, theta);
+        const [b0, b1] = blocksIn(TA, TB);
+        qsaPool(device, pass, rawK, kn, pooled, b0, b1 - b0, ixD, ratio, rot, eps, theta);
+        qsaScore(device, pass, qQb, pooled, scores, TB, TA, nh, ixD, ratio,
+                 Math.floor((TA + TB) / ratio), Bcap);
+        qsaSelect(device, pass, scores, selB, TB, TA, ratio, k, Bcap, stride);
+    });
+
+    const ref = cpuQsaPrep(proj, qnorm, Tall, 0, nh, ixD, rot, eps, theta);
+    const gotQ = await readF32(device, qQb, TB * nh * ixD * F32);
+    r.close('qsa_prep  queries (chunk B)', gotQ, ref.qQ.subarray(TA * nh * ixD), 1e-5);
+    const gotRaw = unpackF16Words(await readF32(device, rawK, Nmax * (ixD / 2) * 4), Tall * ixD);
+    r.close('qsa_prep  raw keys across chunks', gotRaw, ref.raw, 0);
+
+    const nBlocks = Math.floor(Tall / ratio);
+    const refPooled = cpuQsaPool(ref.raw, knorm, 0, nBlocks, ixD, ratio, rot, eps, theta);
+    const gotPooled = unpackF16Words(await readF32(device, pooled, Bcap * (ixD / 2) * 4), nBlocks * ixD);
+    // f16-rounded on both sides; the one reduction-order difference (the rms
+    // tree) can move a value by at most a half-step.
+    r.close('qsa_pool  pooled keys across chunks', gotPooled, refPooled, 1e-3);
+
+    // The score reference reads the GPU's own qQ and pooled values, so it
+    // checks the arithmetic, not the upstream rounding.
+    const gotScores = await readF32(device, scores, TB * Bcap * F32);
+    const refScores = cpuQsaScore(gotQ, gotPooled, TB, TA, nh, ixD, ratio, Bcap);
+    {   // only visible cells are defined
+        const mask = Float32Array.from(gotScores);
+        for (let t = 0; t < TB; t++) {
+            const nblk = Math.floor((TA + t + 1) / ratio);
+            for (let b = nblk; b < Bcap; b++) mask[t * Bcap + b] = refScores[t * Bcap + b];
+        }
+        r.close('qsa_score', mask, refScores, 1e-5);
+    }
+
+    // Selection compared exactly, list by list.
+    const gotSel = new Uint32Array((await readF32(device, selB, TB * stride * 4)).buffer);
+    const refSel = cpuQsaSelect(gotScores, TB, TA, ratio, k, Bcap, stride);
+    {
+        let bad = -1;
+        for (let t = 0; t < TB && bad < 0; t++) {
+            const n = refSel[t * stride];
+            if (gotSel[t * stride] !== n) { bad = t; break; }
+            for (let j = 1; j <= n; j++)
+                if (gotSel[t * stride + j] !== refSel[t * stride + j]) { bad = t; break; }
+        }
+        r.assert('qsa_select matches the order-total rule', bad < 0,
+            bad >= 0 ? `row ${bad}: got [${gotSel.slice(bad * stride, bad * stride + 1 + gotSel[bad * stride])}], `
+                + `want [${refSel.slice(bad * stride, bad * stride + 1 + refSel[bad * stride])}]` : '');
+    }
+    r.assert('qsa_select dense rows select everything',
+        gotSel[0] === TA + 1 && gotSel[1 + TA] === TA, `n=${gotSel[0]}`);
+
+    // Tie vectors: equal scores break to the lower block id; -0 and NaN are
+    // zeros and zeros tie by id too.
+    {
+        const T = 1, past = 17;                       // nblk = 6 > k
+        const hand = new Float32Array(Bcap);
+        hand.set([0.5, NaN, 0.5, -0.0, 0, 0.25]);
+        const hb = uploadF32(device, hand);
+        const sb = makeStorage(device, stride * 4);
+        submit(device, 'qsa_select ties', (pass) =>
+            qsaSelect(device, pass, hb, sb, T, past, ratio, k, Bcap, stride));
+        const got = new Uint32Array((await readF32(device, sb, stride * 4)).buffer);
+        const want = cpuQsaSelect(hand, T, past, ratio, k, Bcap, stride);
+        r.assert('qsa_select ties: equal scores to the lower id, -0/NaN as 0',
+            got[0] === want[0] && got.slice(1, 1 + got[0]).join() === want.slice(1, 1 + want[0]).join(),
+            `got [${got.slice(0, 1 + got[0])}], want [${want.slice(0, 1 + want[0])}]`);
+    }
+
+    // --- gather attention over the lists ---
+    const D = 16, nHeads = 4, group = 2, nKV = nHeads / group, N_max = 14;
+    const kvRows = randF32(N_max * nKV * D, rng);
+    const { buf: Kc, f32: Kf } = await int8Cache(device, kvRows, N_max, nKV, D);
+    const { buf: Vc, f32: Vf } = await int8Cache(device, randF32(N_max * nKV * D, rng), N_max, nKV, D);
+    const Q = randF32(nHeads * TB * D, rng);
+    const Qb = uploadF32(device, Q);
+    const sc2 = makeStorage(device, nHeads * TB * S * F32);
+    const ob = makeStorage(device, nHeads * TB * D * F32);
+    submit(device, 'qsa gather attention', (pass) => {
+        qkScoresGQA(device, pass, Qb, Kc, sc2, TB, S, N_max, D, nHeads, group, null, 0, TB, selB, stride);
+        causalSoftmax(device, pass, sc2, TB, S, 0, nHeads, selB, stride);
+        attnAVGQA(device, pass, sc2, Vc, ob, TB, S, N_max, D, nHeads, group, null, 0, TB, selB, stride);
+    });
+    const gotAttn = await readF32(device, ob, nHeads * TB * D * F32);
+    const refQk = qkScoresSelCPU(Q, Kf, gotSel, stride, S, TB, N_max, D, nHeads, group);
+    const refSm = softmaxSelCPU(refQk, gotSel, stride, S, TB, nHeads);
+    const refAv = attnAVSelCPU(refSm, Vf, gotSel, stride, S, TB, N_max, D, nHeads, group);
+    r.close('qsa gather qk→softmax→av vs composed refs', gotAttn, refAv, 1e-4);
+
+    // A gather over a full ascending list equals the dense kernels, bitwise.
+    {
+        const T = 4, past = 7, act = past + T, fullStride = act + 1;
+        const full = new Uint32Array(T * fullStride);
+        for (let t = 0; t < T; t++) {
+            full[t * fullStride] = past + t + 1;
+            for (let j = 0; j <= past + t; j++) full[t * fullStride + 1 + j] = j;
+        }
+        const fb = uploadU32(device, full);
+        const Q2 = uploadF32(device, randF32(nHeads * T * D, rng));
+        const dn = makeStorage(device, nHeads * T * act * F32);
+        const gt = makeStorage(device, nHeads * T * act * F32);
+        const dOut = makeStorage(device, nHeads * T * D * F32);
+        const gOut = makeStorage(device, nHeads * T * D * F32);
+        submit(device, 'qsa full-list == dense', (pass) => {
+            qkScoresGQA(device, pass, Q2, Kc, dn, T, act, N_max, D, nHeads, group);
+            causalSoftmax(device, pass, dn, T, act, past, nHeads);
+            attnAVGQA(device, pass, dn, Vc, dOut, T, act, N_max, D, nHeads, group);
+            qkScoresGQA(device, pass, Q2, Kc, gt, T, act, N_max, D, nHeads, group, null, 0, T, fb, fullStride);
+            causalSoftmax(device, pass, gt, T, act, 0, nHeads, fb, fullStride);
+            attnAVGQA(device, pass, gt, Vc, gOut, T, act, N_max, D, nHeads, group, null, 0, T, fb, fullStride);
+        });
+        const a = new Uint32Array((await readF32(device, dOut, nHeads * T * D * F32)).buffer);
+        const b = new Uint32Array((await readF32(device, gOut, nHeads * T * D * F32)).buffer);
+        let diff = 0;
+        for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) diff++;
+        r.assert('qsa gather over a full list == dense, bitwise', diff === 0, `${diff} words differ`);
+    }
+}
+
+// The indexer chain is a pure per-row function: a T-token pass and T
+// single-token passes produce identical raw keys, pooled keys, scores,
+// selections and gathered rows, to the bit. Chunked prefill, decode and the
+// mesh's batching freedom all rest on this.
+async function testQsaRowsBitwise(device, r) {
+    const ixD = 8, nh = 2, rot = 4, eps = 1e-6, theta = DIMS.rope_theta;
+    const ratio = 3, k = 1, stride = k * ratio + ratio;
+    const Nmax = 13, Bcap = Math.ceil(Nmax / ratio), T = 11;
+    const rng = makeRng(87);
+    const proj = randF32(T * (nh + 1) * ixD, rng);
+    const qnorm = randF32(ixD, rng), knorm = randF32(ixD, rng);
+    const qn = uploadF32(device, qnorm), kn = uploadF32(device, knorm);
+
+    const run = async (chunks) => {
+        const rawK = makeStorage(device, Nmax * (ixD / 2) * 4);
+        const pooled = makeStorage(device, Bcap * (ixD / 2) * 4);
+        const sel = makeStorage(device, T * stride * 4);
+        let past = 0;
+        for (const n of chunks) {
+            const t0 = past;
+            const pc = uploadF32(device, proj.subarray(t0 * (nh + 1) * ixD, (t0 + n) * (nh + 1) * ixD));
+            const qQ = makeStorage(device, n * nh * ixD * F32);
+            const scores = makeStorage(device, n * Bcap * F32);
+            const selPart = makeStorage(device, n * stride * 4);
+            submit(device, `qsa chunk @${t0}`, (pass) => {
+                qsaPrep(device, pass, pc, qn, qQ, rawK, n, t0, nh, ixD, rot, eps, theta);
+                const b0 = Math.floor(t0 / ratio), b1 = Math.floor((t0 + n) / ratio);
+                qsaPool(device, pass, rawK, kn, pooled, b0, b1 - b0, ixD, ratio, rot, eps, theta);
+                qsaScore(device, pass, qQ, pooled, scores, n, t0, nh, ixD, ratio,
+                         Math.floor((t0 + n) / ratio), Bcap);
+                qsaSelect(device, pass, scores, selPart, n, t0, ratio, k, Bcap, stride);
+            });
+            // Collect each chunk's rows into one list buffer for comparison.
+            const part = new Uint32Array((await readF32(device, selPart, n * stride * 4)).buffer);
+            device.queue.writeBuffer(sel, t0 * stride * 4, part);
+            past += n;
+        }
+        return {
+            raw: new Uint32Array((await readF32(device, rawK, Nmax * (ixD / 2) * 4)).buffer),
+            pooled: new Uint32Array((await readF32(device, pooled, Bcap * (ixD / 2) * 4)).buffer),
+            sel: new Uint32Array((await readF32(device, sel, T * stride * 4)).buffer),
+        };
+    };
+
+    const whole = await run([T]);
+    const steps = await run(Array.from({ length: T }, () => 1));
+    const ragged = await run([4, 1, 6]);
+
+    const cmp = (name, a, b, rows, strideU) => {
+        let diff = 0;
+        for (let t = 0; t < rows; t++) {
+            const n = a[t * strideU];
+            if (n !== b[t * strideU]) { diff++; continue; }
+            for (let j = 1; j <= n; j++) if (a[t * strideU + j] !== b[t * strideU + j]) diff++;
+        }
+        r.assert(name, diff === 0, `${diff} entries differ`);
+    };
+    const eq = (name, a, b) => {
+        let diff = 0;
+        for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) diff++;
+        r.assert(name, diff === 0, `${diff}/${a.length} words differ`);
+    };
+    eq('qsa raw keys: 1-row == batch, bitwise', whole.raw.subarray(0, T * ixD / 2), steps.raw.subarray(0, T * ixD / 2));
+    eq('qsa pooled: 1-row == batch, bitwise',
+        whole.pooled.subarray(0, Math.floor(T / ratio) * ixD / 2),
+        steps.pooled.subarray(0, Math.floor(T / ratio) * ixD / 2));
+    cmp('qsa select: 1-row == batch', whole.sel, steps.sel, T, stride);
+    cmp('qsa select: ragged chunks == batch', whole.sel, ragged.sel, T, stride);
+}
+
 export async function runAllTests(device) {
     const r = makeReporter();
 
@@ -1687,6 +2083,8 @@ export async function runAllTests(device) {
     await testRope(device, r);
     await testAttention(device, r);
     await testAttentionRowsBitwise(device, r);
+    await testQsa(device, r);
+    await testQsaRowsBitwise(device, r);
     await testTopkRows(device, r);
     await testGpuSampling(device, r);
     await testSigmoidMul(device, r);

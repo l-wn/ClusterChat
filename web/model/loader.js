@@ -223,6 +223,25 @@ export function dimsFromManifest(manifest) {
             valueDim: manifest.linear_num_value_heads * manifest.linear_value_head_dim,
             group:    manifest.linear_num_value_heads / manifest.linear_num_key_heads,
         } : undefined,
+        // The QSA indexer (qwen4's indexed_attention layers): a tiny MQA
+        // scorer that selects which KV rows attention reads. `blockTopk` is
+        // the budget spent in whole blocks of `ratio` positions.
+        indexer: manifest.indexer ? {
+            nHeads:    manifest.indexer.n_heads,
+            headDim:   manifest.indexer.head_dim,
+            budget:    manifest.indexer.budget,
+            ratio:     manifest.indexer.ratio,
+            blockTopk: manifest.indexer.budget / manifest.indexer.ratio,
+        } : undefined,
+        // Hyper-connections: the residual stream is `count` parallel streams
+        // (rowWidth in split.js = hidden * count); each block site norms,
+        // mixes and writes back through a lowrank gate. Absent means today's
+        // single stream — a count of 1 still runs the hc kernels, since the
+        // mix/inject weights exist and the per-block norms do not.
+        hc: manifest.hc ? {
+            count:   manifest.hc.count,
+            lowrank: manifest.hc.lowrank,
+        } : undefined,
     };
 }
 
@@ -279,6 +298,22 @@ export function checkManifest(manifest, d = dimsFromManifest(manifest)) {
         if (missing.length)
             problems.push(`rope_scaling is missing ${missing.join(', ')}`);
     }
+    const indexed = (d.layer_types ?? []).includes('indexed_attention');
+    if (indexed && !d.indexer)
+        problems.push(`layer_types has indexed_attention but the manifest has no indexer section`);
+    if (d.indexer) {
+        if (!indexed)
+            problems.push(`an indexer section but no indexed_attention layer uses it`);
+        if (d.indexer.budget % d.indexer.ratio)
+            problems.push(`indexer budget (${d.indexer.budget}) not divisible by its `
+                + `compress ratio (${d.indexer.ratio}): the budget is spent in whole blocks`);
+        if (d.rot_dim > d.indexer.headDim)
+            problems.push(`rot_dim (${d.rot_dim}) exceeds indexer head_dim `
+                + `(${d.indexer.headDim}); the indexer ropes the same rotary width`);
+    }
+    if (d.hc && !(d.hc.count >= 1 && d.hc.lowrank >= 1))
+        problems.push(`hc needs count >= 1 and lowrank >= 1, got `
+            + `${d.hc.count}/${d.hc.lowrank}`);
 
     return problems;
 }
@@ -673,10 +708,32 @@ function linearAttnBlockShapes(d) {
 // dense SwiGLU or the routed mixture: a MoE block drops gate/up/down for the
 // router (and the shared expert's three projections, when it has one). The
 // routed expert tables live in their own file (loadExperts), not here.
+// `indexed_attention` (qwen4's QSA) is a full_attention block plus the
+// indexer's three tensors; an hc checkpoint swaps the two per-block norms for
+// the two hyper-connection sites' tensors (tools/convert_hf.py's
+// hc_site_tensors / indexer_tensors).
 function blockShapes(d, kind = 'full_attention', index = null) {
     const shapes = kind === 'linear_attention' ? linearAttnBlockShapes(d) : fullAttnBlockShapes(d);
+    const H = d.hidden;
+    if (kind === 'indexed_attention') {
+        const ix = d.indexer;
+        shapes.indexer_qk_proj = [(ix.nHeads + 1) * ix.headDim, H];
+        shapes.indexer_q_norm  = [ix.headDim];
+        shapes.indexer_k_norm  = [ix.headDim];
+    }
+    if (d.hc) {
+        delete shapes.input_layernorm;
+        delete shapes.post_attention_layernorm;
+        const W = H * d.hc.count, R = d.hc.lowrank;
+        for (const site of ['attn', 'mlp']) {
+            shapes[`hc_${site}_norm`]   = [W];
+            shapes[`hc_${site}_down`]   = [R, W];
+            shapes[`hc_${site}_up`]     = [W, R];
+            shapes[`hc_${site}_inject`] = [d.hc.count, W];
+        }
+    }
     if (index == null || !d.moe?.layers.has(index)) return shapes;
-    const H = d.hidden, m = d.moe;
+    const m = d.moe;
     delete shapes.gate_proj;
     delete shapes.up_proj;
     delete shapes.down_proj;
@@ -687,6 +744,15 @@ function blockShapes(d, kind = 'full_attention', index = null) {
         shapes.shared_down_proj = [H, m.sharedInter];
     }
     return shapes;
+}
+
+// The pre-head collapse: a single final RMSNorm, or on an hc checkpoint the
+// top-level hyper-connection mixer (grouped norm + lowrank mix, no inject),
+// which replaces it (there is no model.norm in such checkpoints).
+export function endNormShapes(d) {
+    if (!d.hc) return { norm: [d.hidden] };
+    const W = d.hidden * d.hc.count;
+    return { mixer_norm: [W], mixer_down: [d.hc.lowrank, W], mixer_up: [W, d.hc.lowrank] };
 }
 
 // The manifest's record descriptor for one MoE block's experts file, or
@@ -846,7 +912,7 @@ export async function loadClient(device, { baseUrl, manifest, d,
     const blob = await loadFile(baseUrl, 'client.bin', onBytes,
         { bytes: fileBytes(manifest, 'client.bin') });
     const out = await uploadTensors(device, blob, manifest.files['client.bin'], 'client.bin',
-        { wte: [d.vocab, d.hidden], norm: [d.hidden] }, dtype);   // read as [N, K]
+        { wte: [d.vocab, d.hidden], ...endNormShapes(d) }, dtype);   // read as [N, K]
 
     if (!d.tied_lm_head) {
         // Uses the same onBytes as client.bin: loadWeights() counts both
@@ -870,17 +936,23 @@ export async function loadClient(device, { baseUrl, manifest, d,
 export async function loadEmbed(device, { baseUrl, manifest, d, onBytes, have } = {}) {
     baseUrl ??= await activeWeights();
     const dtype = dtypeOf(device, manifest, baseUrl);
+    const endShapes = endNormShapes(d);
+    const endHave = Object.fromEntries(Object.keys(endShapes)
+        .filter((n) => have?.[n]).map((n) => [n, have[n]]));
     // Tied, and the head is already loaded: its table is the embedding.
     if (d.tied_lm_head && have?.lm_head) {
-        return Object.defineProperty({ wte: have.lm_head, norm: have.norm }, 'bytes',
+        return Object.defineProperty({ wte: have.lm_head, ...endHave }, 'bytes',
             { value: 0, writable: true });
     }
+    // Only what `have` lacks is uploaded (and returned): a norm the caller
+    // already holds stays the caller's.
+    const missing = Object.fromEntries(Object.entries(endShapes)
+        .filter(([n]) => !have?.[n]));
     const blob = await loadFile(baseUrl, 'client.bin', onBytes,
         { bytes: fileBytes(manifest, 'client.bin') });
-    const out = await uploadTensors(device, blob, manifest.files['client.bin'], 'client.bin',
-        { wte: [d.vocab, d.hidden], ...(have?.norm ? {} : { norm: [d.hidden] }) }, dtype,
+    return uploadTensors(device, blob, manifest.files['client.bin'], 'client.bin',
+        { wte: [d.vocab, d.hidden], ...missing }, dtype,
         { strict: false });
-    return out;
 }
 
 // What the last position needs: the final norm and the LM head. On a tied
@@ -892,20 +964,24 @@ export async function loadHead(device, { baseUrl, manifest, d, onBytes, have } =
     baseUrl ??= await activeWeights();
     const dtype = dtypeOf(device, manifest, baseUrl);
     const none = () => Object.defineProperty({}, 'bytes', { value: 0, writable: true });
+    const endNames = Object.keys(endNormShapes(d));
+    const haveEnd = endNames.every((n) => have?.[n]);
+    const endHave = Object.fromEntries(endNames.filter((n) => have?.[n])
+        .map((n) => [n, have[n]]));
 
     if (d.tied_lm_head) {
-        if (have?.wte && have?.norm) return Object.assign(none(), { norm: have.norm, wte: have.wte });
+        if (have?.wte && haveEnd) return Object.assign(none(), endHave, { wte: have.wte });
         const out = await loadEmbed(device, { baseUrl, manifest, d, onBytes, have });
-        out.norm ??= have?.norm;
+        for (const n of endNames) out[n] ??= have?.[n];
         return out;
     }
 
     const out = none();
-    if (have?.norm) {
-        out.norm = have.norm;
+    if (haveEnd) {
+        Object.assign(out, endHave);
     } else {
         const norm = await loadNorm(device, { baseUrl, manifest, d, dtype });
-        out.norm = norm.norm;
+        for (const n of endNames) out[n] = norm[n];
         out.bytes += norm.bytes;
     }
     const blob = await loadFile(baseUrl, 'lm_head.bin', onBytes,
@@ -917,27 +993,36 @@ export async function loadHead(device, { baseUrl, manifest, d, onBytes, have } =
     return out;
 }
 
-// client.bin's `norm` only, with one ranged request for its bytes. A server
+// client.bin's pre-head collapse tensors only (endNormShapes: `norm`, or an
+// hc checkpoint's mixer trio), with one ranged request for their bytes — they
+// are written consecutively after `wte`, so one span covers them. A server
 // that ignores Range answers with the whole file, which is used. On any other
 // failure the whole file is fetched with loadFile().
 async function loadNorm(device, { baseUrl, manifest, d, dtype }) {
     const entries = manifest.files['client.bin'];
-    const e = entries.find((x) => x.name === 'norm');
-    const expected = { norm: [d.hidden] };
-    if (!e) throw new Error('client.bin: no tensor named norm');
+    const expected = endNormShapes(d);
+    const wanted = entries.filter((x) => x.name in expected);
+    if (wanted.length !== Object.keys(expected).length)
+        throw new Error(`client.bin: expected tensors ${Object.keys(expected).join(', ')}`);
+    const end = (e) => (e.scales_offset != null ? e.scales_offset + e.scales_size
+                                                : e.offset + e.size);
+    const lo = Math.min(...wanted.map((e) => e.offset));
+    const hi = Math.max(...wanted.map(end));
+    // Entries rebased to the span, scales included, so the views line up.
+    const rebased = wanted.map((e) => ({ ...e, offset: e.offset - lo,
+        ...(e.scales_offset != null && { scales_offset: e.scales_offset - lo }) }));
     try {
-        const { status, buf } = await fetchRange(`${baseUrl}/client.bin`, e.offset,
-            e.offset + e.size - 1);
-        if (status === 206 && buf.byteLength === e.size) {
-            return await uploadTensors(device, buf, [{ ...e, offset: 0 }], 'client.bin', expected, dtype);
+        const { status, buf } = await fetchRange(`${baseUrl}/client.bin`, lo, hi - 1);
+        if (status === 206 && buf.byteLength === hi - lo) {
+            return await uploadTensors(device, buf, rebased, 'client.bin', expected, dtype);
         }
-        if (status === 200 && buf.byteLength >= e.offset + e.size) {
+        if (status === 200 && buf.byteLength >= hi) {
             return await uploadTensors(device, buf, entries, 'client.bin', expected, dtype,
                 { strict: false });
         }
     } catch (err) {
-        console.warn(`client.bin: could not fetch norm as a range (${err.message}); `
-            + `fetching the whole file`);
+        console.warn(`client.bin: could not fetch the final norm as a range `
+            + `(${err.message}); fetching the whole file`);
     }
     const blob = await loadFile(baseUrl, 'client.bin', undefined,
         { bytes: fileBytes(manifest, 'client.bin') });

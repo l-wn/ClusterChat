@@ -125,7 +125,99 @@ LINEAR_ATTN_BLOCK_TENSORS = [
 
 # conv1d is small (width 4) and precision-sensitive, so a q8 build keeps it
 # f32. It is 2-D ([conv_dim, 4]), so the ndim<2 rule does not cover it.
-FORCE_F32_NAMES = {"conv1d_q", "conv1d_k", "conv1d_v"}
+# The QSA indexer projection and the hyper-connection inject rows join it:
+# the indexer feeds a discrete top-k selection (like the router), and the
+# inject rows gate what each block writes back into every residual stream.
+# ple_conv is the PLE layer's dilated depthwise conv, conv1d's twin.
+FORCE_F32_NAMES = {"conv1d_q", "conv1d_k", "conv1d_v",
+                   "indexer_qk_proj", "hc_attn_inject", "hc_mlp_inject",
+                   "ple_conv"}
+
+# --- Qwen 4 (model_type "qwen4_exp", first shipped as Qwen3.8-Flash-Next) ---
+# Three features on top of the hybrid family, each keyed off config fields,
+# never the model name. Hyper-connections (`hc_count` residual streams) move
+# every per-block RMSNorm into the two per-block hyper-connection sites, so an
+# hc checkpoint has no input_layernorm / post_attention_layernorm and no
+# model.norm; the top-level hyper_connection_mixer collapses the streams
+# before the head. Full-attention layers carry a QSA indexer whose selection
+# mask needs three small tensors (the config class spells these layers
+# "indexed_attention" in layer_types). The PLE layer's n-gram table is packed
+# separately (its projections and conv ride in the block file).
+
+INDEXER_SUFFIXES = {
+    "self_attn.indexer.index_qk_proj.weight",
+    "self_attn.indexer.q_layernorm.weight",
+    "self_attn.indexer.k_layernorm.weight",
+}
+
+HC_SITE_SUFFIXES = {
+    f"{site}_hyper_connection.{name}.weight"
+    for site in ("attn", "mlp")
+    for name in ("hc_norm", "input_mix_weight_down", "input_mix_weight_up",
+                 "block_inject_weight")
+}
+
+# The hyper-connection norms replace these on an hc checkpoint.
+BLOCK_NORM_SUFFIXES = {"input_layernorm.weight", "post_attention_layernorm.weight"}
+
+PLE_PROJ_SUFFIXES = {
+    f"ple.{name}.weight" for name in ("key_proj", "value_proj", "conv1d",
+                                      "norm_key", "norm_query", "norm_conv")
+}
+
+# The hash parameters ship as buffers; they are read into the manifest and
+# cross-checked against the seeded recomputation, never recomputed as the
+# source of truth.
+PLE_HASH_SUFFIXES = {
+    "ple.ple_embedding.layer_multipliers",
+    "ple.ple_embedding.ngram_heads_offsets",
+    "ple.ple_embedding.ngram_heads_vocab_sizes",
+}
+
+
+def hc_dims(cfg):
+    """Hyper-connection widths, or None. hc_count 1 is still the hc path: the
+    mix/inject weights exist and the per-block norms do not."""
+    count = getattr(cfg, "hc_count", None)
+    if not count:
+        return None
+    return dict(count=int(count), lowrank=int(cfg.hc_lowrank))
+
+
+def indexer_dims(cfg):
+    """The QSA indexer's shape, or None for checkpoints without one."""
+    budget = getattr(cfg, "indexer_budget", None)
+    if not budget:
+        return None
+    return dict(n_heads=int(cfg.indexer_n_heads),
+                kv_heads=int(cfg.indexer_kv_heads),
+                head_dim=int(cfg.indexer_head_dim),
+                budget=int(budget),
+                ratio=int(cfg.indexer_compress_ratio))
+
+
+def ple_dims(cfg):
+    """The PLE (n-gram lookup embedding) config, or None. ple_layer_ids is
+    1-based in config.json (Qwen4ExpTextConfig checks layer_types[id - 1])."""
+    layers = list(getattr(cfg, "ple_layer_ids", None) or [])
+    if not layers:
+        return None
+    return dict(layers=[i - 1 for i in layers],
+                ngram=int(cfg.ngram_size),
+                per_ngram=int(cfg.heads_per_ngram),
+                conv=int(cfg.ple_conv_kernel_size),
+                dim=int(cfg.ple_embed_dim))
+
+
+def ple_suffixes(sd, i):
+    """One PLE layer's state-dict suffixes: the projections/norms/conv, the
+    hash parameter buffers, and the table itself — a single ngram_embedding
+    tensor on a small save_pretrained checkpoint, or shard_NN pieces
+    (split_ngram_parts) on the published one."""
+    names = PLE_PROJ_SUFFIXES | PLE_HASH_SUFFIXES
+    prefix = f"model.layers.{i}.ple.ple_embedding.ngram_embedding."
+    shards = {k[len(f"model.layers.{i}."):] for k in sd if k.startswith(prefix)}
+    return names | (shards or {"ple.ple_embedding.ngram_embedding.weight"})
 
 # Top-level state-dict prefixes AutoModelForCausalLM does not load: the vision
 # tower, which text-only chat does not use, and the multi-token-prediction
@@ -133,7 +225,7 @@ FORCE_F32_NAMES = {"conv1d_q", "conv1d_k", "conv1d_v"}
 # AutoModelForCausalLM instantiates only the text backbone, so these never
 # appear in model.state_dict(). They appear in from_pretrained's
 # unexpected_keys report, which main() checks against this list.
-KNOWN_DROP_PREFIXES = ("visual.", "vision_tower.", "mtp.")
+KNOWN_DROP_PREFIXES = ("visual.", "vision_tower.", "model.visual.", "mtp.")
 
 
 def linear_attn_dims(cfg):
@@ -266,6 +358,52 @@ def qwen3_attn_layer_tensors(sd, i, cfg, plus_one=False):
     ]
 
 
+def hc_site_tensors(sd, i, prefix=None):
+    """One layer's two hyper-connection sites (attn and mlp). hc_norm is a
+    grouped RMSNorm with (1+w) weights like every other hybrid-family norm.
+    The inject rows stay f32 in a q8 build (FORCE_F32_NAMES): they gate what
+    the block writes back into every residual stream."""
+    p = prefix or f"model.layers.{i}"
+    out = []
+    for site in ("attn", "mlp"):
+        q = f"{p}.{site}_hyper_connection"
+        out += [
+            (f"hc_{site}_norm", f32(sd[f"{q}.hc_norm.weight"]) + 1.0),
+            (f"hc_{site}_down", f32(sd[f"{q}.input_mix_weight_down.weight"])),
+            (f"hc_{site}_up", f32(sd[f"{q}.input_mix_weight_up.weight"])),
+            (f"hc_{site}_inject", f32(sd[f"{q}.block_inject_weight.weight"])),
+        ]
+    return out
+
+
+def indexer_tensors(sd, i, prefix=None):
+    """One indexed_attention layer's QSA indexer: the fused query+key
+    projection (the loader splits it by rows like any fused Linear) and the
+    two head-dim RMSNorms, (1+w) like the family's other norms."""
+    p = prefix or f"model.layers.{i}"
+    q = f"{p}.self_attn.indexer"
+    return [
+        ("indexer_qk_proj", f32(sd[f"{q}.index_qk_proj.weight"])),
+        ("indexer_q_norm", f32(sd[f"{q}.q_layernorm.weight"]) + 1.0),
+        ("indexer_k_norm", f32(sd[f"{q}.k_layernorm.weight"]) + 1.0),
+    ]
+
+
+def ple_layer_tensors(sd, i):
+    """The PLE layer's resident tensors (the n-gram table itself goes to
+    ple.bin, not the block file). The conv is depthwise [4H, 1, K] like
+    linear_attn's; squeezed to [4H, K] for the same kernel family."""
+    p = f"model.layers.{i}.ple"
+    return [
+        ("ple_key", f32(sd[f"{p}.key_proj.weight"])),
+        ("ple_value", f32(sd[f"{p}.value_proj.weight"])),
+        ("ple_norm_key", f32(sd[f"{p}.norm_key.weight"]) + 1.0),
+        ("ple_norm_query", f32(sd[f"{p}.norm_query.weight"]) + 1.0),
+        ("ple_norm_conv", f32(sd[f"{p}.norm_conv.weight"]) + 1.0),
+        ("ple_conv", f32(sd[f"{p}.conv1d.weight"]).squeeze(1)),
+    ]
+
+
 # One expert record is 4 KiB-aligned so a disk tier reads it in one aligned
 # contiguous read (web/model/expert-disk.js); the resident loader re-stacks
 # records into the kernels' tables either way.
@@ -333,17 +471,19 @@ def split_q_gate(arr, n_heads, head_dim):
     return q, gate
 
 
-def full_attn_layer_tensors(sd, i, cfg, prefix=None, ffn=True):
+def full_attn_layer_tensors(sd, i, cfg, prefix=None, ffn=True, norms=True):
     """One full_attention layer's (name, array) pairs. The double-width q_proj
     is split into the query and the attention-output gate. The RMSNorm weights
     get +1 added (see linear_attn_layer_tensors). `prefix` names a layer
-    outside the stack (the MTP head's)."""
+    outside the stack (the MTP head's). `norms=False` is the hc path: the
+    per-block norms don't exist, hc_site_tensors carries their replacement."""
     p = prefix or f"model.layers.{i}"
     n_head = cfg.num_attention_heads
     head_dim = getattr(cfg, "head_dim", None) or cfg.hidden_size // n_head
     q, gate = split_q_gate(f32(sd[f"{p}.self_attn.q_proj.weight"]), n_head, head_dim)
-    return [
+    return ([
         ("input_layernorm", f32(sd[f"{p}.input_layernorm.weight"]) + 1.0),
+    ] if norms else []) + [
         ("q_proj", q),
         ("attn_gate", gate),
         ("k_proj", f32(sd[f"{p}.self_attn.k_proj.weight"])),
@@ -351,8 +491,9 @@ def full_attn_layer_tensors(sd, i, cfg, prefix=None, ffn=True):
         ("q_norm", f32(sd[f"{p}.self_attn.q_norm.weight"]) + 1.0),
         ("k_norm", f32(sd[f"{p}.self_attn.k_norm.weight"]) + 1.0),
         ("o_proj", f32(sd[f"{p}.self_attn.o_proj.weight"])),
-        ("post_attention_layernorm", f32(sd[f"{p}.post_attention_layernorm.weight"]) + 1.0),
     ] + ([
+        ("post_attention_layernorm", f32(sd[f"{p}.post_attention_layernorm.weight"]) + 1.0),
+    ] if norms else []) + ([
         ("gate_proj", f32(sd[f"{p}.mlp.gate_proj.weight"])),
         ("up_proj", f32(sd[f"{p}.mlp.up_proj.weight"])),
         ("down_proj", f32(sd[f"{p}.mlp.down_proj.weight"])),
@@ -426,7 +567,7 @@ def linear_attn_fused_layer_tensors(sd, i, dims):
     ]
 
 
-def linear_attn_layer_tensors(sd, i, dims, ffn=True):
+def linear_attn_layer_tensors(sd, i, dims, ffn=True, norms=True):
     """One linear_attention (Gated DeltaNet) layer's (name, array) pairs, split
     and packed for the Gated DeltaNet kernels in web/model/kernels.js:
     in_proj_qkv becomes three projections, and conv1d is split into the same
@@ -443,9 +584,10 @@ def linear_attn_layer_tensors(sd, i, dims, ffn=True):
     gate_params = np.concatenate([f32(sd[f"{p}.linear_attn.A_log"]),
                                    f32(sd[f"{p}.linear_attn.dt_bias"])])
 
-    return [
+    return ([
         ("input_layernorm", f32(sd[f"{p}.input_layernorm.weight"]) + 1.0),
         ("post_attention_layernorm", f32(sd[f"{p}.post_attention_layernorm.weight"]) + 1.0),
+    ] if norms else []) + [
         ("in_proj_q", qkv["q"]), ("in_proj_k", qkv["k"]), ("in_proj_v", qkv["v"]),
         ("in_proj_z", f32(sd[f"{p}.linear_attn.in_proj_z.weight"])),
         ("in_proj_b", f32(sd[f"{p}.linear_attn.in_proj_b.weight"])),
@@ -522,6 +664,17 @@ class Shards:
                      f"  huggingface-cli download {model}")
         with open(os.path.join(path, "model.safetensors.index.json")) as f:
             self.where = json.load(f)["weight_map"]
+        # A composite VLM checkpoint nests the text stack under
+        # model.language_model. (qwen4_exp). The converter addresses tensors
+        # by the text backbone's names — the same names AutoModelForCausalLM
+        # loads them under — so the index is normalized here, keeping each
+        # original spelling for the shard reads.
+        self.orig = {}
+        for k in list(self.where):
+            n = k.replace("model.language_model.", "model.", 1)
+            if n != k:
+                self.where[n] = self.where.pop(k)
+                self.orig[n] = k
         self.path, self.open, self.handles = path, safe_open, {}
         self.delete = delete
         self.left = Counter(self.where.values())
@@ -534,14 +687,14 @@ class Shards:
         return iter(self.where)
 
     def __getitem__(self, key):
-        t = self._handle(key).get_tensor(key)
+        t = self._handle(key).get_tensor(self.orig.get(key, key))
         self.consume(key)
         return t
 
     def slice(self, key, e):
         """Row `e` of a stacked tensor, reading only its bytes. No deletion
         bookkeeping: the caller consume()s the key after the last row."""
-        return self._handle(key).get_slice(key)[e]
+        return self._handle(key).get_slice(self.orig.get(key, key))[e]
 
     def _handle(self, key):
         shard = self.where[key]
@@ -577,6 +730,11 @@ def export_mtp(model, out_dir, dtype, draft_vocab, embed=None, lm_head=None):
         print("  no MTP head in this checkpoint")
         return None
     sd = Shards(model)
+    if "mtp.fc.weight" not in sd and "mtp.fc_embedding.weight" in sd:
+        # qwen4_exp's MTP is a full mini-stack (indexer + hyper-connections +
+        # its own MoE), not the single fused-fc layer below.
+        print("  qwen4-style MTP head: converted by the qwen4 path (D6), skipped here")
+        return None
     if embed is None:
         key = next(k for k in ("model.language_model.embed_tokens.weight",
                                "model.embed_tokens.weight") if k in sd)
@@ -667,11 +825,38 @@ def check_supported(cfg, sd, n_layer, head_dim, layer_types=None):
     errs = []
     model_type = getattr(cfg, "model_type", "?")
     hybrid = bool(layer_types) and len(set(layer_types)) > 1
+    hc = hc_dims(cfg)
+    indexer = indexer_dims(cfg)
+    ple = ple_dims(cfg)
 
     # --- architecture family ---
     if model_type.startswith("gemma"):
         errs.append(f"model_type {model_type}: Gemma normalises with (1 + weight) and "
                     f"scales embeddings by sqrt(hidden); the rmsnorm kernel does neither")
+
+    # --- Qwen 4 features: each is hybrid-family only, like the kernels ---
+    if (hc or indexer or ple) and not hybrid:
+        errs.append("hc_count/indexer_budget/ple_layer_ids without hybrid layer_types: "
+                    "the qwen4 kernels sit on the hybrid path")
+    if indexer:
+        if indexer["kv_heads"] != 1:
+            errs.append(f"indexer_kv_heads {indexer['kv_heads']}: the QSA kernels pool "
+                        f"one shared key per position")
+        if indexer["budget"] % indexer["ratio"]:
+            errs.append(f"indexer_budget {indexer['budget']} not divisible by "
+                        f"indexer_compress_ratio {indexer['ratio']}: the budget is "
+                        f"spent in whole blocks")
+        if indexer["head_dim"] % 2:
+            errs.append(f"indexer_head_dim {indexer['head_dim']} is odd; RoPE pairs "
+                        f"channel i with i+dim/2")
+    if ple:
+        for li in ple["layers"]:
+            if not (0 <= li < n_layer) or layer_types[li] != "linear_attention":
+                errs.append(f"ple_layer_ids names layer {li + 1}, which is not a "
+                            f"linear_attention layer (the config class enforces this too)")
+        if ple["dim"] % (ple["per_ngram"] * (ple["ngram"] - 1)):
+            errs.append(f"ple_embed_dim {ple['dim']} does not divide into "
+                        f"{(ple['ngram'] - 1) * ple['per_ngram']} n-gram heads")
 
     moe = moe_dims(cfg)
     if getattr(cfg, "num_local_experts", None) and not moe:
@@ -728,6 +913,16 @@ def check_supported(cfg, sd, n_layer, head_dim, layer_types=None):
                     f"only the plain form and Llama 3's NTK-aware ('llama3') scaling")
     if getattr(cfg, "rope_interleaved", False):
         errs.append("rope_interleaved: the kernel pairs (i, i+D/2), not (2i, 2i+1)")
+    # Text-only mrope (qwen4_exp): every position-id grid holds the same text
+    # position, so the per-section recomposition writes identical values and
+    # mrope degenerates to plain 1-D RoPE on the rotary quarter (the HF
+    # modeling's recomposition_frequencies, with equal positions). That only
+    # holds when the sections cover exactly the rotary half.
+    if "mrope_section" in rope:
+        rot = int(head_dim * rope.get("partial_rotary_factor", 1.0))
+        if sum(rope["mrope_section"]) * 2 != rot:
+            errs.append(f"mrope_section {rope['mrope_section']} does not cover the "
+                        f"rotary dim {rot}; text-only degeneration to 1-D RoPE fails")
 
     # --- activation / norm ---
     act = getattr(cfg, "hidden_act", None) or getattr(cfg, "hidden_activation", None)
@@ -751,12 +946,20 @@ def check_supported(cfg, sd, n_layer, head_dim, layer_types=None):
             prefix = f"model.layers.{i}."
             present = {k[len(prefix):] for k in sd if k.startswith(prefix)}
             fused = f"{prefix}linear_attn.in_proj_qkvz.weight" in sd
-            if kind != "full_attention" and fused:
+            if kind == "linear_attention" and fused:
                 expected = LINEAR_ATTN_FUSED_SUFFIXES | DENSE_FFN_SUFFIXES
+            elif kind == "linear_attention":
+                expected = {suffix for _, suffix in LINEAR_ATTN_BLOCK_TENSORS}
             else:
-                table = (FULL_ATTN_BLOCK_TENSORS if kind == "full_attention"
-                         else LINEAR_ATTN_BLOCK_TENSORS)
-                expected = {suffix for _, suffix in table}
+                # full_attention, and qwen4's indexed_attention: the same gated
+                # GQA block, plus the indexer's three tensors.
+                expected = {suffix for _, suffix in FULL_ATTN_BLOCK_TENSORS}
+                if kind == "indexed_attention":
+                    expected |= INDEXER_SUFFIXES
+            if hc:
+                expected = (expected - BLOCK_NORM_SUFFIXES) | HC_SITE_SUFFIXES
+            if ple and i in ple["layers"]:
+                expected |= ple_suffixes(sd, i)
             if i in moe_layers:
                 stacked = f"{prefix}mlp.experts.gate_up_proj" in sd
                 expected = (expected - DENSE_FFN_SUFFIXES) | moe_ffn_suffixes(cfg, moe, stacked)
@@ -793,7 +996,15 @@ def check_supported(cfg, sd, n_layer, head_dim, layer_types=None):
                             + ". Exporting would silently drop them")
 
     # --- what the loader needs ---
-    for key in ("model.embed_tokens.weight", "model.norm.weight"):
+    # An hc checkpoint has no model.norm: the top-level hyper_connection_mixer
+    # (norm + lowrank mix, no inject) is the final collapse before the head.
+    needed = ["model.embed_tokens.weight"]
+    if hc:
+        needed += [f"model.hyper_connection_mixer.{n}.weight"
+                   for n in ("hc_norm", "input_mix_weight_down", "input_mix_weight_up")]
+    else:
+        needed.append("model.norm.weight")
+    for key in needed:
         if key not in sd:
             errs.append(f"state dict has no {key}")
 
@@ -1026,10 +1237,13 @@ def main():
     # the non-hybrid path below.
     layer_types = list(getattr(cfg, "layer_types", None) or [])
     hybrid = len(set(layer_types)) > 1
-    n_full = layer_types.count("full_attention") if hybrid else 0
-    n_lin = n_layer - n_full if hybrid else 0
+    n_lin = layer_types.count("linear_attention") if hybrid else 0
+    n_full = n_layer - n_lin if hybrid else 0
     moe = moe_dims(cfg)
     moe_set = set(moe_layer_set(cfg, n_layer)) if moe else set()
+    hc = hc_dims(cfg)
+    indexer = indexer_dims(cfg)
+    ple = ple_dims(cfg)
     if moe and args.dtype == "f16":
         sys.exit("MoE expert kernels read f32 or q8 weights; use --dtype q8 (or f32)")
 
@@ -1047,6 +1261,10 @@ def main():
             + hidden * hidden + 3 * ffn * hidden)
     rope_desc = f"rope_theta {theta:g}" + (f" ({rope_type} scaling)" if rope_type != "default" else "")
     hybrid_desc = f", {n_full} full-attn / {n_lin} linear-attn (Gated DeltaNet) layers" if hybrid else ""
+    if indexer:
+        hybrid_desc += f", QSA indexer (budget {indexer['budget']})"
+    if hc:
+        hybrid_desc += f", {hc['count']}-stream hyper-connections"
     print(f"  {getattr(cfg, 'model_type', '?')}: {n_layer} layers, hidden {hidden}, "
           f"{n_head} Q / {n_kv_head} KV heads, head_dim {head_dim}, ffn {ffn}, "
           f"vocab {vocab}, {rope_desc}, {'tied' if tied else 'untied'} head{hybrid_desc}")
@@ -1086,6 +1304,17 @@ def main():
                   f"(text-only chat): {known_dropped[0]}{extra}")
 
     errs = check_supported(cfg, sd, n_layer, head_dim, layer_types)
+    if args.stream:
+        # The per-layer diff sees only model.layers.*. On this path there is
+        # no from_pretrained unexpected-keys report, so any other top-level
+        # tensor the loader doesn't read would be dropped silently; make it a
+        # hard error instead, like the non-stream cross-check below.
+        known = ("model.layers.", "model.embed_tokens.", "model.norm.",
+                 "model.hyper_connection_mixer.", "lm_head.") + KNOWN_DROP_PREFIXES
+        orphans = [k for k in sd if not k.startswith(known)]
+        if orphans:
+            errs.append(f"checkpoint carries tensors this converter doesn't recognize: "
+                        f"{orphans[:10]}" + (" ..." if len(orphans) > 10 else ""))
     if hybrid and loading_info is not None:
         if unknown:
             errs.append(f"checkpoint carries tensors this converter doesn't recognize and "
@@ -1153,8 +1382,21 @@ def main():
         # generation would not stop at a turn boundary.
         manifest["eos_token_id"] = AutoTokenizer.from_pretrained(args.model).eos_token_id
 
+    # rot_dim: the client's partial rotary takes a dimension, not a fraction.
+    # The fraction is in rope_parameters/rope_scaling (rope_settings()'s
+    # `rope` dict), not a top-level config attribute. Emitted for any
+    # checkpoint with partial rotary, hybrid (Qwen3.8-27B) or not; absent
+    # means the full head_dim (the loader's default).
+    rot_factor = rope.get("partial_rotary_factor", 1.0)
+    if hybrid or rot_factor != 1.0:
+        manifest["rot_dim"] = int(head_dim * rot_factor)
+
     if qk_norm:
         manifest["qk_norm"] = True
+    if hc:
+        manifest["hc"] = hc            # {count, lowrank}
+    if indexer:
+        manifest["indexer"] = indexer  # {n_heads, kv_heads, head_dim, budget, ratio}
     if moe:
         manifest["moe_num_experts"] = moe["n_exp"]
         manifest["moe_top_k"] = moe["top_k"]
@@ -1167,17 +1409,12 @@ def main():
         manifest["experts"] = {}
 
     if hybrid:
-        # rot_dim: the client's partial rotary takes a dimension, not a
-        # fraction. The fraction is in rope_parameters/rope_scaling
-        # (rope_settings()'s `rope` dict), not a top-level config attribute.
-        rot_factor = rope.get("partial_rotary_factor", 1.0)
         manifest["layer_types"] = layer_types
         manifest["linear_key_head_dim"] = dims["Dk"]
         manifest["linear_value_head_dim"] = dims["Dv"]
         manifest["linear_num_key_heads"] = dims["nK"]
         manifest["linear_num_value_heads"] = dims["nV"]
         manifest["linear_conv_kernel_dim"] = dims["K4"]
-        manifest["rot_dim"] = int(head_dim * rot_factor)
 
     # --- Client weights: embeddings + final norm (+ lm_head if untied) ---
     # Qwen3.5's RMSNorm computes norm(x)*(1+weight) (modeling_qwen3_5.py), and
@@ -1203,13 +1440,24 @@ def main():
     # The two sampled experts of the first MoE block, captured as they are
     # packed: with --delete-shards the source may be gone by verify time.
     packed_experts = {}
-    norm_arr = f32(sd["model.norm.weight"])
-    if hybrid:
-        norm_arr = norm_arr + 1.0
-    client = [
-        ("wte",  f32(sd["model.embed_tokens.weight"])),
-        ("norm", norm_arr),
-    ]
+    if hc:
+        # No model.norm: the stream collapse before the head is the top-level
+        # hyper_connection_mixer (grouped norm + lowrank mix, no inject row).
+        q = "model.hyper_connection_mixer"
+        client = [
+            ("wte",  f32(sd["model.embed_tokens.weight"])),
+            ("mixer_norm", f32(sd[f"{q}.hc_norm.weight"]) + 1.0),
+            ("mixer_down", f32(sd[f"{q}.input_mix_weight_down.weight"])),
+            ("mixer_up",   f32(sd[f"{q}.input_mix_weight_up.weight"])),
+        ]
+    else:
+        norm_arr = f32(sd["model.norm.weight"])
+        if hybrid:
+            norm_arr = norm_arr + 1.0
+        client = [
+            ("wte",  f32(sd["model.embed_tokens.weight"])),
+            ("norm", norm_arr),
+        ]
     if not args.no_verify:
         packed["client.bin"] = dict(client)
     manifest["files"]["client.bin"] = pack_file(out_dir, "client.bin", client, args.dtype)
@@ -1235,8 +1483,12 @@ def main():
         is_moe = i in moe_set
         if hybrid:
             kind = layer_types[i]
-            if kind == "full_attention":
-                tensors = full_attn_layer_tensors(sd, i, cfg, ffn=not is_moe)
+            if kind != "linear_attention":
+                # full_attention, and qwen4's indexed_attention (the same
+                # gated GQA block plus the QSA indexer's tensors).
+                tensors = full_attn_layer_tensors(sd, i, cfg, ffn=not is_moe, norms=not hc)
+                if kind == "indexed_attention":
+                    tensors += indexer_tensors(sd, i)
             elif f"model.layers.{i}.linear_attn.in_proj_qkvz.weight" in sd:
                 tensors = linear_attn_fused_layer_tensors(sd, i, dims)
                 # The fused builder carries no FFN; a dense layer's rides along.
@@ -1244,7 +1496,11 @@ def main():
                     p = f"model.layers.{i}"
                     tensors += [(n, f32(sd[f"{p}.mlp.{n}.weight"])) for n in MOE_DENSE]
             else:
-                tensors = linear_attn_layer_tensors(sd, i, dims, ffn=not is_moe)
+                tensors = linear_attn_layer_tensors(sd, i, dims, ffn=not is_moe, norms=not hc)
+            if hc:
+                tensors += hc_site_tensors(sd, i)
+            if ple and i in ple["layers"]:
+                tensors += ple_layer_tensors(sd, i)
             if is_moe:
                 tensors += moe_ffn_tensors(sd, i, cfg, moe, plus_one=True)
             print(f"Packing {filename} ({kind}{', moe' if is_moe else ''})...")
@@ -1350,7 +1606,9 @@ def main():
             return (qq.astype(np.float32).reshape(n, ngroup, group)
                     * scale[:, :, None]).reshape(n, ngroup * group)[:, :k]
 
-        checks = [("client.bin", "wte"), ("client.bin", "norm")]
+        checks = [("client.bin", "wte")]
+        checks += ([("client.bin", "mixer_norm"), ("client.bin", "mixer_up")]
+                   if hc else [("client.bin", "norm")])
         if not tied:
             checks.append(("lm_head.bin", "lm_head"))
 
@@ -1358,10 +1616,14 @@ def main():
 
         def add_block_checks(i):
             if hybrid:
-                names = (["input_layernorm", "q_proj", "attn_gate", "k_proj", "down_proj"]
-                          if layer_types[i] == "full_attention" else
-                          ["input_layernorm", "in_proj_q", "in_proj_k", "conv1d_v",
-                           "gate_params", "down_proj"])
+                if layer_types[i] != "linear_attention":
+                    names = ["q_proj", "attn_gate", "k_proj", "down_proj"]
+                    if layer_types[i] == "indexed_attention":
+                        names.append("indexer_qk_proj")
+                else:
+                    names = ["in_proj_q", "in_proj_k", "conv1d_v",
+                             "gate_params", "down_proj"]
+                names += ["hc_attn_norm", "hc_mlp_up"] if hc else ["input_layernorm"]
             elif qk_norm:
                 names = ["input_layernorm", "q_proj", "q_norm", "k_proj", "down_proj"]
             else:
