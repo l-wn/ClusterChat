@@ -56,13 +56,24 @@ const N_POS    = num('n-pos', 4096);
 // fourth, as Qwen3.5-4B and Qwen3.8-27B are published. Without this the repo
 // has no real-GPU coverage of the linear_attention kernels at all, and none of
 // the recurrent-state buffer copies a shared prefix snapshot makes.
-const HYBRID = has('hybrid');
+// --qsa turns the hybrid mix's full_attention layers into qwen4's
+// indexed_attention: the same gated GQA block plus a QSA indexer whose
+// selection masks what attention reads. The tiny budget (two blocks of four)
+// puts the sparse path in reach of every mesh prompt; below it the layers run
+// dense, which the kernels' full-list equivalence makes bit-identical.
+const QSA = has('qsa');
+const HYBRID = has('hybrid') || QSA;
 // Gated DeltaNet's widths. `valueDim` is `hidden` so out_proj is square, and
 // nV/nK is the value-head repeat factor the kernels expect.
 const LIN_DV = num('linear-head-dim', 16);
 const LIN_NV = num('linear-value-heads', HIDDEN / LIN_DV);
 const LIN_NK = num('linear-key-heads', Math.max(1, LIN_NV / 2));
 const LIN_K4 = num('linear-conv', 4);
+// The indexer's shape: a tiny MQA scorer (one shared key).
+const IX_NH     = num('indexer-heads', 2);
+const IX_D      = num('indexer-dim', 16);
+const IX_BUDGET = num('indexer-budget', 8);
+const IX_RATIO  = num('indexer-ratio', 4);
 
 // A mixture-of-experts FFN on every block (composes with --hybrid): a router
 // picks MOE_TOPK of MOE_EXP experts per row, each a small SwiGLU, and
@@ -322,7 +333,8 @@ bytes += write('lm_head.bin', [
 // Qwen3.8-27B are published (`...F...F...`). Most ranges a peer can claim are
 // therefore mixed, which is the case worth testing.
 const LAYER_TYPES = HYBRID
-    ? Array.from({ length: N_LAYER }, (_, i) => (i % 4 === 3 ? 'full_attention' : 'linear_attention'))
+    ? Array.from({ length: N_LAYER }, (_, i) =>
+        (i % 4 === 3 ? (QSA ? 'indexed_attention' : 'full_attention') : 'linear_attention'))
     : null;
 
 // A depthwise causal conv that mostly passes the current row through: the last
@@ -411,6 +423,16 @@ const moeFfnTensors = () => [
     ] : []),
 ];
 
+// The QSA indexer's tensors, on every indexed_attention block. The fused
+// projection is peaked like q/k so the block scores spread apart and the
+// selection depends on the context, which the harness's PROBE needs.
+const indexerTensors = () => [
+    { name: 'indexer_qk_proj', shape: [(IX_NH + 1) * IX_D, H],
+      data: proj((IX_NH + 1) * IX_D, H, QK_SCALE) },
+    { name: 'indexer_q_norm', shape: [IX_D], data: ones(IX_D) },
+    { name: 'indexer_k_norm', shape: [IX_D], data: ones(IX_D) },
+];
+
 for (let i = 0; i < N_LAYER; i++) {
     const fn = `block_${String(i).padStart(2, '0')}.bin`;
     if (LAYER_TYPES?.[i] === 'linear_attention') {
@@ -463,6 +485,7 @@ for (let i = 0; i < N_LAYER; i++) {
             { name: 'q_norm',    shape: [HEAD_DIM],    data: ones(HEAD_DIM) },
             { name: 'k_norm',    shape: [HEAD_DIM],    data: ones(HEAD_DIM) },
         ] : []),
+        ...(LAYER_TYPES?.[i] === 'indexed_attention' ? indexerTensors() : []),
     ]);
     if (MOE) bytes += writeExperts(`block_${String(i).padStart(2, '0')}`);
 }
@@ -510,8 +533,13 @@ const manifest = {
         linear_value_head_dim: LIN_DV,
         linear_conv_kernel_dim: LIN_K4,
     }),
+    ...(QSA && {
+        indexer: { n_heads: IX_NH, kv_heads: 1, head_dim: IX_D,
+                   budget: IX_BUDGET, ratio: IX_RATIO },
+    }),
     // Not read by any code. Records how this checkpoint was generated.
     generated_by: `tools/tinymodel.mjs --seed ${SEED}${HYBRID ? ' --hybrid' : ''}`
+        + `${QSA ? ' --qsa' : ''}`
         + `${MOE ? ` --moe --moe-experts ${MOE_EXP} --moe-topk ${MOE_TOPK}` : ''}`
         + `${MOE_SHARED ? ' --moe-shared' : ''}`,
     files,
@@ -522,7 +550,7 @@ writeFileSync(`${OUT}/tokenizer/tokenizer.json`, `${JSON.stringify(tk.json)}\n`)
 
 const kinds = LAYER_TYPES
     ? ` (${LAYER_TYPES.filter((k) => k === 'linear_attention').length} linear, `
-        + `${LAYER_TYPES.filter((k) => k === 'full_attention').length} full)` : '';
+        + `${LAYER_TYPES.filter((k) => k !== 'linear_attention').length} ${QSA ? 'indexed' : 'full'})` : '';
 const moeDesc = MOE ? `, ${MOE_EXP} experts top-${MOE_TOPK}${MOE_SHARED ? '+shared' : ''}` : '';
 console.log(`${OUT}: ${manifest.model}, ${N_LAYER} blocks${kinds}${moeDesc} over ${N_LAYER + 2} positions, ` +
     `vocab ${VOCAB}, ${(bytes / 1024).toFixed(0)} KiB of weights (seed ${SEED})`);

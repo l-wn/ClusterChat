@@ -18,6 +18,7 @@ import { F32, makeStorage, makeReadback, readF32, gatherEmbedNoPos, rmsnorm, mat
          withPass, counters, copyF32, topkRows, topkPairs, roundF16, GEMV_ROWS_MAX } from './kernels.js';
 import { blockSegs, blockAttnSegs, blockRound, moeFfnRoute, moeFfnExperts,
          makeSegScratch, makeCache, makeScratch, makeRecurrentState, recurrentStateBytes,
+         makeQsaState, qsaStateBytes,
          makePagePool, makeSessionFrame, ensurePages, freePages, pageAt,
          dropIndex, putIndex, adoptPages, refPages, unrefPages, takePage, makeReplayLayer,
          replayLayerBytes, mtpBlock, mtpChain, makeMtpScratch } from './model.js';
@@ -108,6 +109,17 @@ const SLOT_BUFS = ['S', 'histQ', 'histK', 'histV', 'linQ', 'linK', 'linV', 'linA
 // One linear_attention block's recurrent state (model.js makeRecurrentState),
 // which is what a shared prefix snapshot holds and what it is copied into.
 const RECUR_BUFS = ['S', 'histQ', 'histK', 'histV'];
+
+// One indexed_attention block's QSA indexer state (model.js makeQsaState).
+// Position-addressed and rewindable, unlike the recurrent state — it needs no
+// clearing on reuse and no replay slots — but per-session all the same, so it
+// rides the same snapshot/adopt/reuse copies.
+const QSA_BUFS = ['rawK', 'pooled'];
+
+// The buffer names of one per-session state entry, whichever kind it is. The
+// copy/clear/destroy loops below take the list from the entry itself, so a
+// new state kind extends QSA_BUFS' pattern instead of forking the loops.
+const stateBufs = (st) => (st.rawK ? QSA_BUFS : RECUR_BUFS);
 
 
 // Thrown by #cacheFor for a job that must wait for a frame. The queue catches
@@ -1147,7 +1159,7 @@ export class Runner {
         // the recurrent half of what a page gives the full_attention blocks.
         const stale = cache.recurrent.some(Boolean) && cache.used;
         if (adopt?.snap) {
-            this.#copyRecurrent(adopt.snap.layers, cache.recurrent, 'adopt recurrent state');
+            this.#copyRecurrent(adopt.snap.layers, this.#stateLayers(cache), 'adopt recurrent state');
             this.counts.snapAdopted++;
         } else if (stale) {
             const enc = this.device.createCommandEncoder({ label: 'clear recurrent state' });
@@ -1442,14 +1454,17 @@ export class Runner {
         // hand over. Mirrors #indexPages, so the index stays self-consistently
         // adoptable.
         if (first >= last) return 0;
-        // Whether this hop crosses a linear_attention block, whose recurrent
-        // state has no position axis and so cannot be paged. Those blocks need
-        // a snapshot of the whole state at the answer's position, or the
-        // adopting session would run with its full_attention layers warm and
-        // its recurrent ones empty — wrong tokens and no error.
+        // Whether this hop crosses a block with per-session state: a
+        // linear_attention block's recurrent state has no position axis and
+        // cannot be paged, and an indexed_attention block's QSA indexer state
+        // is per-session beside its paged KV. Either needs a snapshot of the
+        // whole state at the answer's position, or the adopting session would
+        // run with its full_attention layers warm and the rest empty — wrong
+        // tokens and no error.
         let recur = false;
         for (let p = first; p < last && !recur; p++) {
-            if (!this.pool.K[p - 1 - this.blockLo]) recur = true;
+            const kind = this.d.layer_types?.[p - 1] ?? 'full_attention';
+            if (kind !== 'full_attention') recur = true;
         }
         const P = this.pool.pageTokens, T = this.tMax;
         if (P % T && T % P) return 0;         // no page boundary is a chunk boundary
@@ -1569,34 +1584,51 @@ export class Runner {
         device.pushErrorScope?.('out-of-memory');
         const layers = [];
         let bytes = 0;
+        // Sized like a session frame's, so #copyRecurrent's whole-buffer
+        // copies line up.
+        const frameMax = this.maxPages * this.pageTokens;
         for (let i = 0; i < this.blocks; i++) {
             const kind = this.d.layer_types?.[this.blockLo + i] ?? 'full_attention';
-            if (kind !== 'linear_attention') { layers.push(null); continue; }
-            layers.push(makeRecurrentState(device, this.d));
-            bytes += recurrentStateBytes(this.d);
+            if (kind === 'linear_attention') {
+                layers.push(makeRecurrentState(device, this.d));
+                bytes += recurrentStateBytes(this.d);
+            } else if (kind === 'indexed_attention') {
+                layers.push(makeQsaState(device, this.d, frameMax));
+                bytes += qsaStateBytes(this.d, frameMax);
+            } else {
+                layers.push(null);
+            }
         }
         const oom = await device.popErrorScope?.();
         if (oom) {
-            for (const rc of layers) if (rc) for (const b of RECUR_BUFS) rc[b].destroy();
+            for (const rc of layers) if (rc) for (const b of stateBufs(rc)) rc[b].destroy();
             return null;
         }
         return { layers, bytes, hits: 0, at: 0, leased: 0, keyframe: false,
                  rows: null, ready: false };
     }
 
-    // Copy a session's recurrent state into a snapshot, or a snapshot back
-    // into a session's. Whole buffers, whose sizes are read off the buffers
-    // themselves, so there is no geometry to get wrong — the same shape as
-    // model.js's snapSpec/restoreSpec, outside a pass because nothing else of
-    // this session runs until its next job.
+    // Copy a session's per-session state (recurrent and QSA indexer entries
+    // alike) into a snapshot, or a snapshot back into a session's. Whole
+    // buffers, whose sizes are read off the buffers themselves, so there is
+    // no geometry to get wrong — the same shape as model.js's
+    // snapSpec/restoreSpec, outside a pass because nothing else of this
+    // session runs until its next job.
     #copyRecurrent(from, to, label) {
         const enc = this.device.createCommandEncoder({ label });
         for (let i = 0; i < to.length; i++) {
             const src = from[i], dst = to[i];
             if (!src || !dst) continue;
-            for (const b of RECUR_BUFS) enc.copyBufferToBuffer(src[b], 0, dst[b], 0, dst[b].size);
+            for (const b of stateBufs(dst)) enc.copyBufferToBuffer(src[b], 0, dst[b], 0, dst[b].size);
         }
         this.device.queue.submit([enc.finish()]);
+    }
+
+    // A frame's per-session state entries by local block: the recurrent state
+    // of a linear_attention block, or the QSA indexer state of an
+    // indexed_attention one. What snapshots copy and adoption restores.
+    #stateLayers(cache) {
+        return cache.recurrent.map((rc, i) => rc ?? cache.qsa?.[i] ?? null);
     }
 
     // Keep what this pass produced, under the key its pages were keyed by, so a
@@ -1618,8 +1650,9 @@ export class Runner {
         if (!slot) return undefined;
         slot.keyframe = end % (this.snapEvery * this.tMax) === 0;
         slot.at = performance.now();
-        if (cache.recurrent.some(Boolean)) {
-            this.#copyRecurrent(cache.recurrent, slot.layers, `prefix state ${key}`);
+        const state = this.#stateLayers(cache);
+        if (state.some(Boolean)) {
+            this.#copyRecurrent(state, slot.layers, `prefix state ${key}`);
             this.counts.snapped++;
         }
         this.snaps.set(key, slot);
@@ -1631,7 +1664,7 @@ export class Runner {
     // any more.
     #snapClear() {
         for (const snap of this.snaps.values()) {
-            for (const rc of snap.layers) if (rc) for (const b of RECUR_BUFS) rc[b].destroy();
+            for (const rc of snap.layers) if (rc) for (const b of stateBufs(rc)) rc[b].destroy();
         }
         this.snaps.clear();
     }
@@ -1996,7 +2029,7 @@ export class Runner {
             for (let p = first; p < last; p++) cache.fed.set(p - 1, h.past + T);
             cache.hi = h.past + T;
             if (reuse.entry.layers.some(Boolean)) {
-                this.#copyRecurrent(reuse.entry.layers, cache.recurrent, `reused state ${h.s}`);
+                this.#copyRecurrent(reuse.entry.layers, this.#stateLayers(cache), `reused state ${h.s}`);
             }
             reuse.entry.hits++;
             reuse.entry.at = performance.now();

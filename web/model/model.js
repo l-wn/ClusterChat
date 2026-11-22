@@ -13,8 +13,10 @@ import {
     sigmoidMul, causalConv1d, updateConvHistory, l2NormalizeHeads, gatedDeltaNetStep,
     copyF32, argmaxRows, roundF16,
     moeRoute, moeGus, moeDnc, sigmoidScaleAdd,
+    qsaPrep, qsaPool, qsaScore, qsaSelect, QSA_BLOCKS_MAX,
 } from './kernels.js';
-import { recurrentStateBytes, replayLayerBytes, kvRowBytes, kvQB, SPEC_COLS } from '../split.js';
+import { recurrentStateBytes, replayLayerBytes, qsaStateBytes, kvRowBytes, kvQB,
+         SPEC_COLS } from '../split.js';
 
 // --- Shapes ---
 
@@ -46,6 +48,15 @@ export function checkDims(d) {
         if (!(d.moe.K >= 1) || d.moe.K > d.moe.nExp)
             problems.push(`moe top-k (${d.moe.K}) must be in [1, ${d.moe.nExp}]`);
     }
+    if (d.indexer) {
+        const ix = d.indexer;
+        if (ix.headDim % 2 !== 0)
+            problems.push(`indexer head_dim (${ix.headDim}) must be even: raw keys are f16 pairs`);
+        if (ix.budget % ix.ratio !== 0)
+            problems.push(`indexer budget (${ix.budget}) must divide into blocks of ${ix.ratio}`);
+        if ((d.rot_dim ?? d.head_dim) > ix.headDim)
+            problems.push(`rot_dim (${d.rot_dim}) exceeds indexer head_dim (${ix.headDim})`);
+    }
     return problems;
 }
 
@@ -65,7 +76,26 @@ export function makeRecurrentState(device, d) {
 }
 
 // Defined in split.js, because blockBytes() charges for it.
-export { recurrentStateBytes, replayLayerBytes };
+export { recurrentStateBytes, replayLayerBytes, qsaStateBytes };
+
+// The QSA indexer's per-session state for one indexed_attention layer: the
+// raw per-position indexer keys and the per-block pooled keys, f16 pairs in
+// u32 words (kernels.js, QSA). Position-addressed like KV — a rewind just
+// overwrites from the rewind point and stale higher rows are never read — so
+// unlike the recurrent state it needs no clearing and no replay slots. It is
+// per-session all the same: adoption copies it from a snapshot.
+export function makeQsaState(device, d, N_max) {
+    const ix = d.indexer;
+    const nB = Math.ceil(N_max / ix.ratio);
+    // qsa_select ranks blocks inside one workgroup's fixed-size sort.
+    if (nB > QSA_BLOCKS_MAX)
+        throw new Error(`QSA: ${N_max} positions is ${nB} blocks; the select kernel `
+            + `ranks at most ${QSA_BLOCKS_MAX} (${QSA_BLOCKS_MAX * ix.ratio} positions)`);
+    return {
+        rawK:   makeStorage(device, N_max * (ix.headDim / 2) * 4),
+        pooled: makeStorage(device, nB * (ix.headDim / 2) * 4),
+    };
+}
 
 // One linear_attention layer's replay data for a speculating session. A
 // verify job of n <= cols tokens records:
@@ -104,7 +134,7 @@ export function makeReplayLayer(device, d, cols = SPEC_COLS) {
 // global index, not from the weights' `.kind`.
 export function makeCache(device, d, N_max, n_layer = d.n_layer, layerLo = 0) {
     const bytes = kvRowBytes(d) * N_max;
-    const K = [], V = [], recurrent = [];
+    const K = [], V = [], recurrent = [], qsa = [];
     let total = 0;
     for (let i = 0; i < n_layer; i++) {
         const kind = d.layer_types?.[layerLo + i] ?? 'full_attention';
@@ -112,17 +142,27 @@ export function makeCache(device, d, N_max, n_layer = d.n_layer, layerLo = 0) {
             K.push(null);
             V.push(null);
             recurrent.push(makeRecurrentState(device, d));
+            qsa.push(null);
             total += recurrentStateBytes(d);
         } else {
             K.push(makeStorage(device, bytes));
             V.push(makeStorage(device, bytes));
             recurrent.push(null);
+            // An indexed_attention layer keeps KV like full_attention — the
+            // indexer only masks what attention reads — plus its own
+            // per-session indexer state.
+            if (kind === 'indexed_attention') {
+                qsa.push(makeQsaState(device, d, N_max));
+                total += qsaStateBytes(d, N_max);
+            } else {
+                qsa.push(null);
+            }
             // makeStorage allocates at least 16 bytes, which a one-token
             // cache of small heads can be under.
             total += Math.max(bytes, 16) * 2;
         }
     }
-    return { N_max, K, V, recurrent, bytes: total };
+    return { N_max, K, V, recurrent, qsa, bytes: total };
 }
 
 // --- Paged KV ---
@@ -217,20 +257,33 @@ export function putIndex(pool, key, phys) {
 // allocation.
 export function makeSessionFrame(device, d, pool, maxPages, n_layer = d.n_layer,
                                  layerLo = 0) {
-    const recurrent = [];
+    const recurrent = [], qsa = [];
+    const N_max = maxPages * pool.pageTokens;
     let bytes = 0;
     for (let i = 0; i < n_layer; i++) {
         const kind = d.layer_types?.[layerLo + i] ?? 'full_attention';
-        if (kind !== 'linear_attention') { recurrent.push(null); continue; }
-        recurrent.push(makeRecurrentState(device, d));
-        bytes += recurrentStateBytes(d);
+        if (kind === 'linear_attention') {
+            recurrent.push(makeRecurrentState(device, d));
+            qsa.push(null);
+            bytes += recurrentStateBytes(d);
+        } else if (kind === 'indexed_attention') {
+            // The indexer state has a token axis but is per-session (KV
+            // stays in the shared pool; see makeQsaState).
+            recurrent.push(null);
+            qsa.push(makeQsaState(device, d, N_max));
+            bytes += qsaStateBytes(d, N_max);
+        } else {
+            recurrent.push(null);
+            qsa.push(null);
+        }
     }
     return {
-        N_max: maxPages * pool.pageTokens,
+        N_max,
         pageTokens: pool.pageTokens,
         K: pool.K,
         V: pool.V,
         recurrent,
+        qsa,
         // The table the kernels bind: logical page -> physical page. Sized for
         // the largest context a session can reach. One entry is written each
         // time a page is taken.
@@ -430,6 +483,24 @@ export function makeScratch(device, d, T_max, N_max) {
         });
     }
 
+    // QSA indexer scratch, shared by every indexed_attention layer: the
+    // fused projection's output, the roped queries, the per-(row, block)
+    // scores and the per-row selection lists (kernels.js, QSA).
+    if (d.indexer) {
+        const ix = d.indexer;
+        // The scores row stride. qsaIndex uses this, not a cache's N_max: a
+        // frame's capacity is rounded up to whole pages, and a stride wider
+        // than the allocation would write past it.
+        const bCap = Math.ceil(N_max / ix.ratio);
+        Object.assign(s, {
+            qsaBcap:   bCap,
+            qsaProj:   makeStorage(device, T_max * (ix.nHeads + 1) * ix.headDim * F32),
+            qsaQ:      makeStorage(device, T_max * ix.nHeads * ix.headDim * F32),
+            qsaScores: makeStorage(device, T_max * bCap * F32),
+            qsaSel:    makeStorage(device, T_max * (ix.budget + ix.ratio) * 4),
+        });
+    }
+
     // Gated DeltaNet scratch, shared by every linear_attention layer.
     // Allocated only when `d.linear` is set.
     if (d.linear) {
@@ -524,9 +595,15 @@ export function moeFfnExperts(device, pass, d, L, s, T_new,
 // One session's attention for T_new rows of q/k/v (rows from 0): store K/V
 // in its cache at T_past, then attend over everything up to T_past + T_new.
 // Writes the merged heads to `out`. `s` gives qh, scores, ctx and attnRows.
-function attend(device, pass, d, layer, cache, s, q, k, v, out, T_new, T_past) {
+//
+// `sel` is QSA's per-row selection list (an indexed_attention layer past its
+// budget, from qsaIndex below): the same kernels run their gather variants
+// over each row's list instead of the whole window.
+function attend(device, pass, d, layer, cache, s, q, k, v, out, T_new, T_past,
+                sel = null) {
     const D = d.head_dim, nH = d.n_heads, nKV = d.n_kv_heads;
-    const T_act = T_past + T_new;
+    const stride = sel ? d.indexer.budget + d.indexer.ratio : 0;
+    const T_act = sel ? stride - 1 : T_past + T_new;
     const K = cache.K[layer], V = cache.V[layer];
     // A contiguous cache is the one-page case: `pageTokens` is its whole
     // window and `pages` is null (see scatter_kv in kernels.js).
@@ -546,14 +623,56 @@ function attend(device, pass, d, layer, cache, s, q, k, v, out, T_new, T_past) {
 
     // Attention in chunks of s.attnRows query rows, so the scores buffer is
     // bounded. Each output element is computed the same way in any chunking.
+    // In the gather case the softmax's T_past slot carries r0, the chunk's
+    // first row in the list buffer.
     for (let r0 = 0; r0 < T_new; r0 += s.attnRows) {
         const R = Math.min(s.attnRows, T_new - r0);
-        qkScoresGQA(device, pass, s.qh, K, s.scores, R, T_act, P, D, nH, d.group, pages, r0, T_new);
-        causalSoftmax(device, pass, s.scores, R, T_act, T_past + r0, nH);
-        attnAVGQA(device, pass, s.scores, V, s.ctx, R, T_act, P, D, nH, d.group, pages, r0, T_new);
+        qkScoresGQA(device, pass, s.qh, K, s.scores, R, T_act, P, D, nH, d.group, pages,
+                    r0, T_new, sel, stride);
+        causalSoftmax(device, pass, s.scores, R, T_act, sel ? r0 : T_past + r0, nH,
+                      sel, stride);
+        attnAVGQA(device, pass, s.scores, V, s.ctx, R, T_act, P, D, nH, d.group, pages,
+                  r0, T_new, sel, stride);
     }
 
     mergeHeads(device, pass, s.ctx, out, T_new, nH, D);
+}
+
+// The QSA indexer for one segment of an indexed_attention layer: write the
+// rows' raw keys into the session's state, (re)pool the blocks this segment
+// completes, and — once the window exceeds what the budget would select
+// anyway — score the visible blocks and write the per-row selection lists.
+// Returns the list buffer for attend(), or null for the dense path, which is
+// bit-identical by construction (the lists would name every visible row; the
+// gather-over-full-list == dense test in kernels.test.js pins it).
+//
+// The projection (s.qsaProj) is computed for the whole batch before the
+// segment loop; `rowOff` is this segment's first row in it.
+function qsaIndex(device, pass, d, L, layer, cache, s, T_new, T_past, rowOff) {
+    const ix = d.indexer;
+    const st = cache.qsa[layer];
+    const end = T_past + T_new;
+
+    // Raw keys and roped queries for this segment's rows, then the blocks
+    // whose last member falls inside it — a chunk ending mid-block leaves
+    // that block to the pass that completes it.
+    qsaPrep(device, pass, s.qsaProj, L.indexer_q_norm, s.qsaQ, st.rawK,
+            T_new, T_past, ix.nHeads, ix.headDim, d.rot_dim, d.rms_eps,
+            d.rope_theta, d.rope_scaling, rowOff);
+    const b0 = Math.floor(T_past / ix.ratio);
+    qsaPool(device, pass, st.rawK, L.indexer_k_norm, st.pooled,
+            b0, Math.floor(end / ix.ratio) - b0, ix.headDim, ix.ratio,
+            d.rot_dim, d.rms_eps, d.rope_theta, d.rope_scaling);
+
+    // While every row's visible complete blocks fit the budget, selection
+    // would name everything: stay dense (a qsaSparse gate).
+    if (end <= ix.budget + ix.ratio - 1) return null;
+
+    qsaScore(device, pass, s.qsaQ, st.pooled, s.qsaScores, T_new, T_past,
+             ix.nHeads, ix.headDim, ix.ratio, Math.floor(end / ix.ratio), s.qsaBcap, rowOff);
+    qsaSelect(device, pass, s.qsaScores, s.qsaSel, T_new, T_past, ix.ratio,
+              ix.blockTopk, s.qsaBcap, ix.budget + ix.ratio);
+    return s.qsaSel;
 }
 
 // One pre-norm transformer block: attention with GQA and a KV cache, then
@@ -595,15 +714,28 @@ function fullBlockSegs(device, pass, d, w, layer, segs, s, g) {
     if (L.q_norm) { rmsnorm(device, pass, s.q, L.q_norm, s.qNormed, T_new * nH,  D, d.rms_eps); qBuf = s.qNormed; }
     if (L.k_norm) { rmsnorm(device, pass, s.k, L.k_norm, s.kNormed, T_new * nKV, D, d.rms_eps); kBuf = s.kNormed; }
 
+    // The QSA indexer's projection, for every segment's rows at once; the
+    // per-segment chain runs inside the loop at its own row offset, since
+    // each session has its own rawK/pooled state.
+    const ixD = d.indexer ? (d.indexer.nHeads + 1) * d.indexer.headDim : 0;
+    if (L.indexer_qk_proj)
+        matmulNobias(device, pass, s.h, L.indexer_qk_proj, s.qsaProj, T_new, H, ixD);
+
     if (segs.length === 1) {
+        const sel = L.indexer_qk_proj
+            ? qsaIndex(device, pass, d, L, layer, segs[0].cache, s, T_new, segs[0].T_past, 0)
+            : null;
         attend(device, pass, d, layer, segs[0].cache, s, qBuf, kBuf, s.v, s.merged,
-               T_new, segs[0].T_past);
+               T_new, segs[0].T_past, sel);
     } else {
         for (const { cache, T_past, n, rowOff } of segs) {
             copyF32(device, pass, qBuf, g.q, n * qDim, rowOff * qDim, 0);
             copyF32(device, pass, kBuf, g.k, n * kvDim, rowOff * kvDim, 0);
             copyF32(device, pass, s.v, g.v, n * kvDim, rowOff * kvDim, 0);
-            attend(device, pass, d, layer, cache, g, g.q, g.k, g.v, g.merged, n, T_past);
+            const sel = L.indexer_qk_proj
+                ? qsaIndex(device, pass, d, L, layer, cache, s, n, T_past, rowOff)
+                : null;
+            attend(device, pass, d, layer, cache, g, g.q, g.k, g.v, g.merged, n, T_past, sel);
             copyF32(device, pass, g.merged, s.merged, n * qDim, 0, rowOff * qDim);
         }
     }

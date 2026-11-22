@@ -1426,11 +1426,13 @@ fn rne16(v: f32) -> f32 {
 // weight), then rope on the first ROT dims at the row's absolute position,
 // with the same split-half pairing and table as the attention rope. The raw
 // key head is stored untouched but for the f16 rounding.
-// bindings: proj, qnorm, qQ, rawK, u{T,T_past}, tbl
+// `off` offsets the proj/qQ rows: a batched pass computes the projection for
+// every segment's rows at once, then preps each segment at its own offset.
+// bindings: proj, qnorm, qQ, rawK, u{T,T_past,off}, tbl
 // dispatch: NH+1, T  (one workgroup per head per token)
 export const qsaPrepSrc = (IXD, NH, ROT, eps) => memoSrc(
     `qsa_prep:${IXD}:${NH}:${ROT}:${eps}`, () => /* wgsl */ `
-struct U { T: u32, T_past: u32, _a: u32, _b: u32 }
+struct U { T: u32, T_past: u32, off: u32, _b: u32 }
 @group(0) @binding(0) var<storage, read>       proj : array<f32>;
 @group(0) @binding(1) var<storage, read>       qnorm: array<f32>;
 @group(0) @binding(2) var<storage, read_write> qQ   : array<f32>;
@@ -1444,7 +1446,7 @@ var<workgroup> red: array<f32, 64u>;
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let h = wg.x;
     let t = wg.y;
-    let base = t * ${(NH + 1) * IXD}u + h * ${IXD}u;
+    let base = (u.off + t) * ${(NH + 1) * IXD}u + h * ${IXD}u;
 
     if (h == ${NH}u) {
         // The raw key head: no norm, no rope, f16-rounded pairs.
@@ -1483,7 +1485,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
             let o = proj[base + i + half] * inv * qnorm[i + half];
             if (c < half) { v = a*cs - o*sn; } else { v = o*cs + a*sn; }
         }
-        qQ[t * ${NH * IXD}u + h * ${IXD}u + c] = v;
+        qQ[(u.off + t) * ${NH * IXD}u + h * ${IXD}u + c] = v;
     }
 }
 `);
@@ -1560,11 +1562,13 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 // for every complete block visible to row t (b < (T_past + t + 1) / RATIO).
 // The dot runs in fixed order — pairs ascending, heads ascending — so a
 // row's scores are identical for any batch shape around it.
-// bindings: qQ, pooled, scores, u{T,T_past,Bcap}
+// `off` offsets the qQ rows like qsa_prep's; the scores rows stay
+// segment-local, as qsa_select and the gather kernels read them.
+// bindings: qQ, pooled, scores, u{T,T_past,Bcap,off}
 // dispatch: ceil(T/8), ceil(nB/8)
 export const qsaScoreSrc = (IXD, NH, RATIO) => memoSrc(
     `qsa_score:${IXD}:${NH}:${RATIO}`, () => /* wgsl */ `
-struct U { T: u32, T_past: u32, Bcap: u32, _a: u32 }
+struct U { T: u32, T_past: u32, Bcap: u32, off: u32 }
 @group(0) @binding(0) var<storage, read>       qQ    : array<f32>;
 @group(0) @binding(1) var<storage, read>       pooled: array<u32>;
 @group(0) @binding(2) var<storage, read_write> scores: array<f32>;
@@ -1581,7 +1585,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var s = 0.0;
     for (var h = 0u; h < ${NH}u; h++) {
         var d = 0.0;
-        let qb = t * ${NH * IXD}u + h * ${IXD}u;
+        let qb = (u.off + t) * ${NH * IXD}u + h * ${IXD}u;
         for (var w = 0u; w < ${IXD / 2}u; w++) {
             let p = unpack2x16float(pooled[b * ${IXD / 2}u + w]);
             d = d + qQ[qb + 2u*w] * p.x + qQ[qb + 2u*w + 1u] * p.y;
@@ -2920,9 +2924,9 @@ export function attnAVGQA(device, pass, scores, Vcache, out,
 // proj[T, (nh+1)*ixD] → roped queries qQ[T, nh*ixD] + raw keys into the
 // session's rawK at absolute positions T_past ..
 export function qsaPrep(device, pass, proj, qnorm, qQ, rawK, T, T_past, nh, ixD,
-                        rot, eps, theta, scaling = undefined) {
+                        rot, eps, theta, scaling = undefined, rowOff = 0) {
     const p   = getPipeline(device, qsaPrepSrc(ixD, nh, rot, eps));
-    const u   = uniform(device, u4(T, T_past));
+    const u   = uniform(device, u4(T, T_past, rowOff));
     const tbl = ropeTable(device, rot, theta, T_past + T, scaling);
     const bg  = bind(device, p, [proj, qnorm, qQ, rawK, u, tbl]);
     dispatch(pass, p, bg, nh + 1, T, 1, 'qsa_prep');
@@ -2942,9 +2946,9 @@ export function qsaPool(device, pass, rawK, knorm, pooled, b0, nB, ixD, ratio,
 // scores[t, b] over visible complete blocks; `bMax` bounds the dispatch
 // (blocks visible to the last row), `bCap` is the buffer's row stride.
 export function qsaScore(device, pass, qQ, pooled, scores, T, T_past, nh, ixD,
-                         ratio, bMax, bCap) {
+                         ratio, bMax, bCap, rowOff = 0) {
     const p  = getPipeline(device, qsaScoreSrc(ixD, nh, ratio));
-    const u  = uniform(device, u4(T, T_past, bCap));
+    const u  = uniform(device, u4(T, T_past, bCap, rowOff));
     const bg = bind(device, p, [qQ, pooled, scores, u]);
     dispatch(pass, p, bg, Math.ceil(T / 8), Math.ceil(Math.max(bMax, 1) / 8), 1, 'qsa_score');
 }
