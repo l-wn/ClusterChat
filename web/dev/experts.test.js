@@ -284,6 +284,33 @@ async function runMode(device, q8, rows) {
         store.destroy();
     }
 
+    // Shared world: a budget the plain layout cannot fit (the whole-layer
+    // region alone eats it), so build() auto-selects the shared layout —
+    // pools and region are the same buffers, remaps carry global slot ids,
+    // and every region fill clobbers cached slots that must be re-filled.
+    {
+        const store = makeExpertStore(device, d, {
+            layers: [0, 1], descs, mode: 'ram', rows: CHUNKS * T_CHUNK + T_CHUNK,
+            vramBytes: 9 * per + 256, ramBytes: 2 * NEXP * sets[0].desc.record_bytes,
+        }).build({ K });
+        await store.checkAlloc();
+        assert('shared: the layout auto-selected', store.shared === true,
+            `shared=${store.shared} P=${store.P}`);
+        assert('shared: P * nLayers covers the region', store.P === 4, `P=${store.P}`);
+        for (const l of [0, 1]) store.park(l, sets[l].blob);
+        const r = runnerFor(device, d, w);
+        r.attachExperts(store);
+        const got = await drive(r, 'sh');
+        for (let i = 0; i < want.length; i++) {
+            assert(`shared: job ${i} rows bit-identical`, sameBits(want[i], got[i]));
+        }
+        assert('shared: prefill chunks took the region', store.counts.regionLoads >= CHUNKS,
+            `${store.counts.regionLoads}`);
+        assert('shared: decode missed and refilled the pool', store.counts.poolMisses > 0,
+            `misses=${store.counts.poolMisses}`);
+        store.destroy();
+    }
+
     // Disk world: a real OPFS ingest (from memory, same bytes), read back by
     // the sync-handle workers, with a T1 small enough to evict and a tiny
     // ring, so every source path runs (ring copy, T1 admit/hit, writeBuffer).

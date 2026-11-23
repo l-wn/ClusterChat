@@ -113,6 +113,13 @@ const SCENARIOS = [
       experts: { mode: 'ram', vram: 0.0006, ram: 0.01 } },
     { name: 'offloaddisk', workers: chain(3), askers: 1,
       experts: { mode: 'disk', vram: 0.0006, ram: 0.002 } },
+    // The shared region layout: a vram budget the plain layout cannot fit
+    // (its whole-layer region alone leaves P < K on every worker), so
+    // build() auto-selects 'shared' — pools and region in the same buffers.
+    // On tiny-qwen4 (perExpert 24 KiB, 8 experts, selBytes 2 KiB) 0.00025 GiB
+    // ≈ 268 KiB does it for any worker holding 2-5 MoE layers.
+    { name: 'offloadshared', workers: chain(3), askers: 1,
+      experts: { mode: 'ram', vram: 0.00025, ram: 0.01, shared: true } },
 
     // Eight peers and three askers. Admission control refuses the turns there
     // is no room for and does not evict a live chat, so these are `refusals`
@@ -768,6 +775,11 @@ async function runScenario(browser, base, scenario, reference) {
             ok(`${name}: workers offloaded their experts and cut`,
                 offs.length > 0 && offs.every((e) => e.moeCuts > 0),
                 JSON.stringify(offs.map((e) => ({ cuts: e.moeCuts, P: e.P }))));
+            if (scenario.experts.shared) {
+                ok(`${name}: every store took the shared region layout`,
+                    offs.every((e) => e.shared),
+                    JSON.stringify(offs.map((e) => ({ shared: e.shared, P: e.P }))));
+            }
         }
 
         const row = { name, workers: workers.length, askers, runs, stats, wall, probe,

@@ -24,6 +24,17 @@
 // by every offloaded layer, filled with the pass's distinct experts at their
 // own ids, so the kernels run on it with the original selection, unmapped.
 //
+// When VRAM cannot hold pools and a region apart (Flash-Next: 512 experts put
+// 2.7 GB of region over ~4 GB of resident weights on a 6 GB card), build()
+// takes the 'shared' layout instead: the pools and the region become the SAME
+// buffers — one table set of P * nLayers slots, layer k's pool at slots
+// [k*P, (k+1)*P), the region reading the same set at expert ids 0..nExp-1.
+// Feasible when P * nLayers >= nExp (the slices are already one shape — the
+// constructor enforces it). The aliasing is kept coherent both ways: a region
+// fill clears the overwritten layers' slot maps (_regionWrites), and a pool
+// fill landing below nExp invalidates region.layer. Addresses change;
+// ordering does not — the rules below carry over untouched.
+//
 // The kernels never change: a slot holds one expert's bytes in the engine's
 // layout, and the pass dispatches moe_gus/moe_dnc on the pool buffers with a
 // per-row remap of expert ids to slot ids. Resident serving is the degenerate
@@ -78,17 +89,25 @@ export function recordGeom(desc) {
 // misses, and a victim must be older than the step's start, so a step can
 // never evict an expert it is itself about to read.
 class LayerPool {
-    constructor(device, g, P) {
+    // The shared layout hands every layer the same `tables` (the store owns
+    // and counts them) and a `base`: the pool's slots are [base, base + P) of
+    // the shared set. The plain layout is the degenerate case — own tables,
+    // base 0 — so the LRU and the fill/remap math never fork.
+    constructor(device, g, P, { base = 0, tables = null } = {}) {
         this.P = P;
         this.g = g;
+        this.base = base;
+        this.owns = !tables;
         this.slotOf = new Int32Array(g.nExp).fill(-1); // expert -> slot, or -1
         this.expOf = new Int32Array(P).fill(-1);       // slot -> expert, or -1
         this.used = new Float64Array(P);               // last-touched stamp
-        for (const part of PARTS) this[part] = sliceTable(device, g.slices[part], P);
+        for (const part of PARTS) {
+            this[part] = tables ? tables[part] : sliceTable(device, g.slices[part], P);
+        }
     }
 
     bytes() {
-        return this.g.perExpert * this.P;
+        return this.owns ? this.g.perExpert * this.P : 0;
     }
 
     // The buffers moeGus/moeDnc bind. The kernels derive the expert stride
@@ -153,6 +172,9 @@ class ExpertStore {
         this.parked = new Map();         // layer -> [{ buf, e0, n }]
         this.attached = new Set();       // disk layers whose file is readable
         this.P = 0;
+        this.shared = false;             // build() took the shared layout
+        this.layerOrder = null;          // (shared) sorted layers: slot -> owner
+        this.sharedBytes = 0;            // (shared) the one table set, counted once
         this.parkedBytes = 0;
         this.selSlots = null;            // the remap's GPU buffer (build())
         this.counts = freshCounts();
@@ -234,10 +256,13 @@ class ExpertStore {
 
     // Allocate the pools, the region and the remap buffer. `K` floors P: a
     // single decode row routes K distinct experts, and a decode step must fit
-    // the pool (only wide passes may take the region). Allocation runs in an
-    // out-of-memory error scope — an OOM buffer is invalid, every later use a
-    // no-op, and the peer would compute garbage — checked by checkAlloc().
-    build({ K = this.d.moe?.K ?? 1 } = {}) {
+    // the pool (only wide passes may take the region). `region: 'shared'`
+    // forces the shared layout; the default auto-selects it when a region is
+    // wanted but the plain layout's budget leaves P < K and shared would fit.
+    // Allocation runs in an out-of-memory error scope — an OOM buffer is
+    // invalid, every later use a no-op, and the peer would compute garbage —
+    // checked by checkAlloc().
+    build({ K = this.d.moe?.K ?? 1, region = this.wantRegion } = {}) {
         if (this.mode === 'resident') {
             for (const layer of this.layers) {
                 this.pool.set(layer, residentPool(this._loaded.get(layer), this.nExp));
@@ -247,25 +272,42 @@ class ExpertStore {
         }
         this.device.pushErrorScope?.('out-of-memory');
         const g = this.g, nLayers = this.layers.size;
-        const regionBytes = this.wantRegion ? g.perExpert * this.nExp : 0;
+        const regionBytes = region && region !== 'shared' ? g.perExpert * this.nExp : 0;
         const selBytes = this.rows * (this.d.moe?.K ?? K) * 4;
         // Split what is left across the offloaded layers evenly: measurement found
         // per-layer partitions within 0.6pt of a global LRU on real traces,
         // and equal partitions keep the slot math simple.
         const free = this.vramBytes - regionBytes - selBytes;
-        this.P = Math.min(this.nExp, Math.floor(free / nLayers / g.perExpert));
-        if (this.P < K) {
-            throw new Error(`expert VRAM budget leaves ${this.P} slots per layer `
-                + `(${nLayers} layers, region ${(regionBytes / 2 ** 20) | 0} MiB); `
-                + `a decode row routes K=${K}`);
+        const plainP = Math.min(this.nExp, Math.floor(free / nLayers / g.perExpert));
+        // The shared layout pays no separate region, but a slot id must reach
+        // every layer's range AND the region needs nExp slots somewhere in
+        // the set: P * nLayers >= nExp (geometry equality is construction).
+        const sharedP = Math.min(this.nExp,
+            Math.floor((this.vramBytes - selBytes) / nLayers / g.perExpert));
+        const sharedFits = sharedP >= K && sharedP * nLayers >= this.nExp;
+        if (region === 'shared' && !sharedFits) {
+            throw new Error(`a shared expert region needs max(K, nExp/nLayers) slots per `
+                + `layer; the budget leaves ${sharedP} (${nLayers} layers, `
+                + `${this.nExp} experts, K=${K})`);
         }
-        for (const layer of this.layers) {
-            this.pool.set(layer, new LayerPool(this.device, g, this.P));
-        }
-        if (this.wantRegion) {
-            this.region = { layer: -1, ids: null };
-            for (const part of PARTS) {
-                this.region[part] = sliceTable(this.device, g.slices[part], this.nExp);
+        if (region === 'shared' || (region && plainP < K && sharedFits)) {
+            this._buildShared(sharedP);
+        } else if (plainP < K) {
+            throw new Error(`expert VRAM budget leaves ${plainP} slots per layer `
+                + `(${nLayers} layers, region ${(regionBytes / 2 ** 20) | 0} MiB)`
+                + (region ? ` and the shared layout ${sharedP} of the `
+                    + `${Math.max(K, Math.ceil(this.nExp / nLayers))} it needs` : '')
+                + `; a decode row routes K=${K}`);
+        } else {
+            this.P = plainP;
+            for (const layer of this.layers) {
+                this.pool.set(layer, new LayerPool(this.device, g, this.P));
+            }
+            if (region) {
+                this.region = { layer: -1, ids: null };
+                for (const part of PARTS) {
+                    this.region[part] = sliceTable(this.device, g.slices[part], this.nExp);
+                }
             }
         }
         // STORAGE|COPY_DST|COPY_SRC; the Runner writeBuffers the remap here.
@@ -281,6 +323,27 @@ class ExpertStore {
         }
         this._oom = this.device.popErrorScope?.() ?? null;
         return this;
+    }
+
+    // The shared layout: ONE table set of P * nLayers
+    // slots, layer k's pool at base k*P, the region the same buffers read at
+    // expert ids 0..nExp-1 (slots past nExp are tail that never aliases it).
+    // The per-layer LRU state stays local — only addresses gain the base.
+    _buildShared(P) {
+        const g = this.g;
+        this.layerOrder = [...this.layers].sort((a, b) => a - b);
+        const tables = {};
+        for (const part of PARTS) {
+            tables[part] = sliceTable(this.device, g.slices[part], P * this.layerOrder.length);
+        }
+        this.layerOrder.forEach((layer, k) => {
+            this.pool.set(layer, new LayerPool(this.device, g, P, { base: k * P, tables }));
+        });
+        this.region = { layer: -1, ids: null, shared: true,
+                        gate: tables.gate, up: tables.up, down: tables.down };
+        this.P = P;
+        this.shared = true;
+        this.sharedBytes = g.perExpert * P * this.layerOrder.length;
     }
 
     // Resolves once build()'s allocations are known good; throws on OOM.
@@ -308,9 +371,9 @@ class ExpertStore {
     }
 
     get bytes() {
-        let vram = 0;
+        let vram = this.sharedBytes;    // (shared) pools report 0, counted here once
         for (const p of this.pool.values()) vram += p.bytes?.() ?? 0;
-        if (this.region) vram += this.g.perExpert * this.nExp;
+        if (this.region && !this.region.shared) vram += this.g.perExpert * this.nExp;
         if (this.selSlots) vram += this.selSlots.size ?? 0;
         return { vram, ram: this.parkedBytes + (this.t1?.bytes ?? 0) + (this.ring?.bytes ?? 0) };
     }
@@ -402,9 +465,10 @@ class ExpertStore {
             this.counts.poolMisses++;
         }
         this._staged = null;
-        // The remap: a fresh Uint32Array of slot ids for every (row, slot).
+        // The remap: a fresh Uint32Array of slot ids for every (row, slot) —
+        // global ids under the shared layout (base 0 under the plain one).
         const remap = new Uint32Array(T * K);
-        for (let i = 0; i < T * K; i++) remap[i] = p.slotOf[sel[i]];
+        for (let i = 0; i < T * K; i++) remap[i] = p.base + p.slotOf[sel[i]];
         return { remap };
     }
 
@@ -427,13 +491,20 @@ class ExpertStore {
         const src = this._source(layer, e, true);
         for (const part of PARTS) {
             const sl = this.g.slices[part], dst = p[part];
-            this._landSlice(enc, src, sl, dst, slot * sl.size, slot * sl.scalesSize);
+            this._landSlice(enc, src, sl, dst,
+                (p.base + slot) * sl.size, (p.base + slot) * sl.scalesSize);
         }
         const old = p.expOf[slot];
         if (old >= 0) p.slotOf[old] = -1;
         p.expOf[slot] = e;
         p.slotOf[e] = slot;
         p.used[slot] = this.counts.steps;
+        // (shared) a fill below nExp landed inside the region's address range:
+        // whatever layer it claimed to hold is partly gone.
+        if (this.region?.shared && p.base + slot < this.nExp) {
+            this.region.layer = -1;
+            this.region.ids = null;
+        }
     }
 
     // Where expert `e`'s record bytes are right now. `admit` is true only on
@@ -483,6 +554,7 @@ class ExpertStore {
     // Disk-staged bytes already landed by writeBuffer in prepare(); what is
     // left here is parked copies (mode 'ram') and T1 hits (mode 'disk').
     _toRegion(enc, layer, distinct) {
+        this._regionWrites(distinct);
         const done = this._staged?.layer === layer ? this._staged.region : null;
         for (const e of distinct) {
             if (done?.has(e)) continue;
@@ -499,9 +571,29 @@ class ExpertStore {
         }
     }
 
+    // (shared layout) the region is about to be written at these expert ids —
+    // which ARE global slot ids — so the experts the owning layers' pools
+    // cached there are gone: clear their maps. CPU-side only; the remap is
+    // rebuilt every plan(), so a slot-table re-upload has no
+    // counterpart here. No-op under the plain layout (separate buffers).
+    _regionWrites(ids) {
+        if (!this.region?.shared) return;
+        for (const e of ids) {
+            const p = this.pool.get(this.layerOrder[Math.floor(e / this.P)]);
+            const v = e % this.P, old = p.expOf[v];
+            if (old < 0) continue;
+            p.slotOf[old] = -1;
+            p.expOf[v] = -1;
+            p.used[v] = 0;
+        }
+    }
+
     // The region write path for disk reads: slices of the staged record into
-    // the region tables by queue.writeBuffer (see prepare()).
+    // the region tables by queue.writeBuffer (see prepare()). Runs BEFORE the
+    // cut's plan() — the overwritten slots must be dropped here already, or a
+    // plan() on another layer in the same cut cycle could remap to one.
     _writeRegionExpert(e, bytes) {
+        this._regionWrites([e]);
         for (const part of PARTS) {
             const sl = this.g.slices[part], dst = this.region[part];
             this.device.queue.writeBuffer(dst, e * sl.size,
@@ -521,6 +613,7 @@ class ExpertStore {
 
     destroy() {
         for (const p of this.pool.values()) {
+            if (p.owns === false) continue;   // shared layout: the region block below owns them
             for (const part of PARTS) { q8Of(p[part])?.scales.destroy(); p[part].destroy?.(); }
         }
         for (const segs of this.parked.values()) for (const s of segs) s.buf.destroy();

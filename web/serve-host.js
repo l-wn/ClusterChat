@@ -48,6 +48,7 @@ function runnerSnapshot(engine) {
         // The expert store's tally when this peer offloads (experts.js):
         // cuts, pool/T1 hit counts, disk reads, and the tiers' real sizes.
         ...(r.experts && { experts: { ...r.experts.counts, P: r.experts.P,
+                                      shared: !!r.experts.shared,
                                       vram: r.experts.bytes.vram, ram: r.experts.bytes.ram } }),
     };
 }

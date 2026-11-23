@@ -348,6 +348,132 @@ console.log('\nq8 pools carry scales buffers the fills also write');
         [e.moves[0].srcOff, e.moves[1].srcOff], [2 * REC + 0, 2 * REC + 192]);
 }
 
+// The shared layout: pools and region are the same buffers. Two layers of the
+// f32 fixture; selBytes at rows=256 is 2048, so vram = 2048 + n*PER buys
+// exactly n slots across both layers (sharedP = n/2 each).
+const sharedStore = (device, vram, opts = {}) => makeExpertStore(device, d, {
+    layers: [0, 1], descs: new Map([[0, DESC], [1, DESC]]), mode: 'ram',
+    vramBytes: vram, ramBytes: 2 * 8 * REC, rows: 256, ...opts });
+
+console.log('\nshared region: the feasibility gate');
+{
+    const { device } = world();
+    // 3 slots per layer: 3 * 2 = 6 < nExp 8 — a global slot id cannot cover
+    // the region's address range.
+    let threw = '';
+    try { sharedStore(device, 2048 + 6 * PER, { region: 'shared' }).build({ K: 2 }); }
+    catch (err) { threw = err.message; }
+    ok('P * nLayers < nExp refuses the shared layout',
+        /shared expert region/.test(threw), threw);
+    // Neither layout fits: the plain throw names the shared shortfall too.
+    threw = '';
+    try { sharedStore(device, 2048 + 2 * PER).build({ K: 2 }); }
+    catch (err) { threw = err.message; }
+    ok('a budget fitting neither layout names both', /shared layout/.test(threw), threw);
+}
+
+console.log('\nshared region: auto-selected when the plain layout leaves P < K');
+{
+    const { device } = world();
+    // Plain would pay an 8-expert region first and have 0 slots left; shared
+    // turns the same budget into 4 slots per layer.
+    const store = sharedStore(device, 2048 + 8 * PER).build({ K: 2 });
+    ok('build({ K }) fell back to the shared layout', store.shared === true);
+    eq('4 slots per layer, no separate region', store.P, 4);
+    ok('the region reads the pool buffers', store.regionTables().gate === store.pools(0).gate
+        && store.pools(0).gate === store.pools(1).gate);
+    eq('vram is the one table set plus the remap buffer',
+        store.bytes.vram, 2 * 4 * PER + store.selSlots.size);
+}
+
+console.log('\nshared region: the remap carries global slot ids');
+{
+    const { device } = world();
+    const store = sharedStore(device, 2048 + 8 * PER, { region: 'shared' }).build({ K: 2 });
+    for (const l of [0, 1]) store.park(l, fileBytes());
+    // Layer 0 owns global slots [0, 4), layer 1 owns [4, 8).
+    let e = enc();
+    let r = store.plan(e, 0, new Uint32Array([3, 5, 0, 7]), 2, 2).remap;
+    ok("layer 0's remap stays below its base + P", [...r].every((s) => s < 4));
+    e = enc();
+    r = store.plan(e, 1, new Uint32Array([3, 3, 5, 5]), 2, 2).remap;
+    eq("layer 1's remap is base-offset", [...r], [4, 4, 5, 5]);
+    eq("layer 1's fills land at (base + slot) * sliceBytes",
+        e.moves.slice(0, 3).map((m) => m.dstOff), [4 * 768, 4 * 768, 4 * 768]);
+}
+
+console.log('\nshared region: a region fill clears the overwritten layers\' slots');
+{
+    const { device } = world();
+    const store = sharedStore(device, 2048 + 8 * PER, { region: 'shared' }).build({ K: 2 });
+    for (const l of [0, 1]) store.park(l, fileBytes());
+    store.plan(enc(), 0, new Uint32Array([3, 5, 0, 7]), 2, 2);   // fills slots 0-3
+    store.plan(enc(), 1, new Uint32Array([3, 3, 5, 5]), 2, 2);   // fills slots 4-5
+    // A wide pass on layer 1 writes the region at expert ids 0..4 — global
+    // slots 0..4: all of layer 0's range and layer 1's first slot.
+    const e = enc();
+    const r = store.plan(e, 1, new Uint32Array([0, 1, 2, 3, 4, 4]), 3, 2);
+    ok('the wide pass took the region', r.region === true);
+    ok('region copies land at the expert id',
+        e.moves[0].dstOff === 0 && e.moves[3].dstOff === 768);
+    eq("layer 0's cached experts are gone", [...store.pool.get(0).expOf], [-1, -1, -1, -1]);
+    eq("layer 1 lost global slot 4's expert, kept slot 5's",
+        [store.pool.get(1).slotOf[3], store.pool.get(1).slotOf[5]], [-1, 1]);
+    // A later plan on layer 0 refills instead of trusting the stale maps.
+    const misses = store.counts.poolMisses;
+    const e2 = enc();
+    const r2 = store.plan(e2, 0, new Uint32Array([3, 3, 5, 5]), 2, 2).remap;
+    eq('layer 0 re-filled both experts', store.counts.poolMisses - misses, 2);
+    eq('into fresh slots at its own base', [...r2], [0, 0, 1, 1]);
+    eq('with real copies recorded', e2.moves.length, 2 * 3);
+}
+
+console.log('\nshared region: a pool fill below nExp drops region.layer');
+{
+    const { device } = world();
+    // 5 slots per layer: layer 1 owns global slots 5..9, so 8 and 9 are the
+    // tail past nExp that never aliases the region.
+    const store = sharedStore(device, 2048 + 10 * PER, { region: 'shared' }).build({ K: 2 });
+    for (const l of [0, 1]) store.park(l, fileBytes());
+    store.plan(enc(), 0, new Uint32Array([0, 1, 2, 3, 4, 5]), 3, 2);   // wide: region holds 0
+    eq('the wide pass claimed the region for layer 0', store.region.layer, 0);
+    store.plan(enc(), 1, new Uint32Array([2, 2, 4, 4]), 2, 2);   // fills globals 5, 6
+    eq('a fill inside the region range invalidates it', store.region.layer, -1);
+    store.plan(enc(), 1, new Uint32Array([6, 6, 7, 7]), 2, 2);   // fills globals 7, 8
+    store.region.layer = 0;                                      // pretend it holds layer 0
+    store.plan(enc(), 1, new Uint32Array([1, 1, 1, 1]), 2, 2);   // fills global 9: tail
+    eq('a tail-slot fill does not', store.region.layer, 0);
+}
+
+console.log('\nshared region, disk mode: the staged region write drops slots before plan');
+{
+    const { device } = world();
+    const reader = { read: async (layer, e) => new Uint8Array(REC).fill(e) };
+    const store = sharedStore(device, 2048 + 8 * PER, { region: 'shared', mode: 'disk',
+        disk: { reader, t1Bytes: 2 * REC, ringSlots: 2 } }).build({ K: 2 });
+    store.attach(0); store.attach(1);
+    await store.prepare(0, new Uint32Array([3, 5, 0, 7]), 2, 2);
+    store.plan(enc(), 0, new Uint32Array([3, 5, 0, 7]), 2, 2);   // layer 0 slots 0-3 full
+    // A wide prepare on layer 1 writeBuffers the region at ids 0..4 BEFORE
+    // plan() runs — the overwritten slots must already be dropped, or a
+    // plan() on layer 0 in the same cut cycle could remap to one.
+    await store.prepare(1, new Uint32Array([0, 1, 2, 3, 4, 4]), 3, 2);
+    eq("layer 0's maps were cleared by prepare alone",
+        [...store.pool.get(0).expOf], [-1, -1, -1, -1]);
+    const r = store.plan(enc(), 1, new Uint32Array([0, 1, 2, 3, 4, 4]), 3, 2);
+    ok('the wide pass then planned into the region', r.region === true);
+}
+
+console.log('\nshared region: destroy frees the one table set exactly once');
+{
+    const gpu = makeGpu();
+    const store = sharedStore(gpu.device, 2048 + 8 * PER, { region: 'shared' }).build({ K: 2 });
+    for (const l of [0, 1]) store.park(l, fileBytes());
+    ok('something was allocated', gpu.allocated() > 0);
+    store.destroy();
+    eq('every buffer came back (no leak, no double count)', gpu.allocated(), 0);
+}
+
 function slotOf(store, e) {
     return store.pool.get(0).slotOf[e];
 }
