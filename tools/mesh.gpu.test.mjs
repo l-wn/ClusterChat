@@ -760,7 +760,10 @@ async function runScenario(browser, base, scenario, reference) {
         // Offload rows: every worker that holds MoE blocks must have an
         // expert store that actually cut. Token identity (check() below) is
         // the correctness bar; this catches the knob silently not arriving.
-        if (scenario.experts) {
+        // Only on a MoE checkpoint: on a dense one the knob is ignored and
+        // the scenario reduces to 3x1 (see its definition), with no store to
+        // count cuts on.
+        if (scenario.experts && manifest.moe_num_experts) {
             const offs = stats.map((x) => x.runner?.experts).filter(Boolean);
             ok(`${name}: workers offloaded their experts and cut`,
                 offs.length > 0 && offs.every((e) => e.moeCuts > 0),
