@@ -100,8 +100,10 @@ const EXPERT_ALIGN = 4096;
 // Doubled under --hc: the hyper-connection mix norms the streams and halves
 // them through its sigmoid gates, and writes at the plain scales never
 // override the shifted-head default walk (every reply identical — the
-// reference scenario's quality gates catch it).
-const ATTN_SCALE = num('attn-scale', HC ? 1.2 : 0.6);
+// reference scenario's quality gates catch it). Louder still with --moe on
+// top, whose expert writes otherwise drown the attention signal that carries
+// the prefix (the harness's PROBE gate).
+const ATTN_SCALE = num('attn-scale', HC ? (MOE ? 1.8 : 1.2) : 0.6);
 const MLP_SCALE  = num('mlp-scale', HC ? 0.6 : 0.25);
 // How peaked attention is. Random q/k projections give scores of order 1, so
 // the softmax is nearly flat and the attention output is close to an average
