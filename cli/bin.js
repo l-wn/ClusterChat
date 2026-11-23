@@ -29,6 +29,9 @@ options
   --port <n>       local port (${PORT})
   --host <addr>    local address (${HOST})
   --server <url>   for demo: whose demo (default $CLUSTERCHAT_SERVER, else https://clusterchat.io)
+  --ple <path>     read a PLE model's ple.bin from this local file instead of
+                   HTTP ranges from the weights URL (an optimization: the
+                   default works everywhere)
 `;
 
 // With CLUSTERCHAT_DUMP_PROMPTS set to a directory, write what every request
@@ -60,7 +63,7 @@ function parseArgs(argv) {
         const a = argv[i];
         if (a === '-h' || a === '--help') args.help = true;
         else if (a === '-v' || a === '--version') args.version = true;
-        else if (/^--(port|host|server)$/.test(a)) {
+        else if (/^--(port|host|server|ple)$/.test(a)) {
             if (argv[i + 1] == null) throw new Error(`${a} needs a value`);
             args[a.slice(2)] = argv[++i];
         } else if (a.startsWith('--')) throw new Error(`unknown option ${a}`);
@@ -84,7 +87,7 @@ async function connect(args) {
     const where = new URL(target.server).host;
     let s = ui.step(`joining ${where}`), joined = null;
     const gpuText = () => `${joined.gpus} GPU${joined.gpus === 1 ? '' : 's'} serving`;
-    const { engine, template, info } = await join(target, { client: `clusterchat/${VERSION}`, on: (what, d) => {
+    const { engine, template, info } = await join(target, { client: `clusterchat/${VERSION}`, ple: args.ple ?? null, on: (what, d) => {
         if (what === 'joined') {
             joined = d;
             s.done('joined', `${where} ${c.dim('·')} ${d.room}`);

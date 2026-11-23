@@ -10,6 +10,7 @@ import { REFUSED } from '../web/net.js';
 import { readInvite, inviteModel, openRoom } from '../web/room.js';
 import { templates } from './plugins.js';
 import { cacheTokenizer } from './cache.js';
+import { fsPleReader } from './ple.js';
 
 globalThis.crypto ??= webcrypto;    // Node 18
 cacheTokenizer();
@@ -48,7 +49,11 @@ function origin(s) {
 //
 // `on(step, detail)` follows along: 'joined' with info, then 'no-gpus', or
 // 'linking' and then 'linked' { seconds } or 'unlinked'.
-export async function join(target, { on = () => {}, client = null } = {}) {
+//
+// `ple` is a local ple.bin path: the Engine reads PLE rows from it through
+// fsPleReader instead of HTTP ranges from the weights URL (`--ple`, an
+// optimization for a box that has the converted weights on disk).
+export async function join(target, { on = () => {}, client = null, ple = null } = {}) {
     let Polyfill, WebSocket;
     try {
         ({ RTCPeerConnection: Polyfill } = await import('node-datachannel/polyfill'));
@@ -67,7 +72,7 @@ export async function join(target, { on = () => {}, client = null } = {}) {
         }
     }
     const room = await openRoom(readInvite(target.hash), { model: inviteModel(target.hash) });
-    const engine = new Engine();
+    const engine = new Engine(ple ? { pleReader: (cfg) => fsPleReader(ple, cfg) } : {});
     let manifest, timer;
     try {
         // The mesh retries a server it cannot reach for as long as it runs,
