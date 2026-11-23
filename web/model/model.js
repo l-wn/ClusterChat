@@ -8,7 +8,7 @@
 
 import {
     F32, makeStorage, makeReadback, uploadF32, uploadU32,
-    matmulNobias, gatherEmbedNoPos, rmsnorm, reshapeHeads, storeKV, rope,
+    matmulNobias, gatherEmbedNoPos, rmsnorm, reshapeHeads, storeKV, rope, pleGate,
     qkScoresGQA, causalSoftmax, attnAVGQA, mergeHeads, addInplace, siluMul,
     sigmoidMul, causalConv1d, updateConvHistory, l2NormalizeHeads, gatedDeltaNetStep,
     copyF32, argmaxRows, roundF16,
@@ -16,8 +16,8 @@ import {
     qsaPrep, qsaPool, qsaScore, qsaSelect, QSA_BLOCKS_MAX,
     hcNorm, siluScale, hcMix, hcWrite, hcExpand, zeroF32, GEMV_ROWS_MAX,
 } from './kernels.js';
-import { recurrentStateBytes, replayLayerBytes, qsaStateBytes, kvRowBytes, kvQB,
-         SPEC_COLS, rowWidth } from '../split.js';
+import { recurrentStateBytes, replayLayerBytes, qsaStateBytes, pleRingBytes, kvRowBytes,
+         kvQB, SPEC_COLS, rowWidth } from '../split.js';
 
 // --- Shapes ---
 
@@ -49,6 +49,13 @@ export function checkDims(d) {
         if (!(d.moe.K >= 1) || d.moe.K > d.moe.nExp)
             problems.push(`moe top-k (${d.moe.K}) must be in [1, ${d.moe.nExp}]`);
     }
+    if (d.ple) {
+        const ring = (d.ple.conv_kernel - 1) * d.ple.dilation;
+        if (ring > 63)
+            problems.push(`ple conv ring (${ring} rows) exceeds update_conv_history's 63`);
+        if (d.layer_types?.[d.ple.layer] !== 'linear_attention')
+            problems.push(`ple.layer ${d.ple.layer} is not a linear_attention block`);
+    }
     if (d.indexer) {
         const ix = d.indexer;
         if (ix.headDim % 2 !== 0)
@@ -65,7 +72,7 @@ export function checkDims(d) {
 // the recurrence's state (fixed size, independent of context length), and
 // `hist{Q,K,V}` are causal_conv1d's history rings. WebGPU zero-fills new
 // buffers, so a new state starts at zero. stage.js clears a reused one.
-export function makeRecurrentState(device, d) {
+export function makeRecurrentState(device, d, ple = false) {
     const { nV, Dk, Dv, K4, keyDim, valueDim } = d.linear;
     const Kh = K4 - 1;
     return {
@@ -73,6 +80,11 @@ export function makeRecurrentState(device, d) {
         histQ: makeStorage(device, Kh * keyDim * F32),
         histK: makeStorage(device, Kh * keyDim * F32),
         histV: makeStorage(device, Kh * valueDim * F32),
+        // The PLE layer's dilated-conv ring: the (K-1)*dilation rows of
+        // gated-normed values before this job's row 0. Recurrent like the
+        // conv rings above — cleared on a restart, snapshotted for adoption.
+        ...(ple && { pleRing: makeStorage(device,
+            (d.ple.conv_kernel - 1) * d.ple.dilation * rowWidth(d) * F32) }),
     };
 }
 
@@ -140,11 +152,12 @@ export function makeCache(device, d, N_max, n_layer = d.n_layer, layerLo = 0) {
     for (let i = 0; i < n_layer; i++) {
         const kind = d.layer_types?.[layerLo + i] ?? 'full_attention';
         if (kind === 'linear_attention') {
+            const ple = d.ple?.layer === layerLo + i;
             K.push(null);
             V.push(null);
-            recurrent.push(makeRecurrentState(device, d));
+            recurrent.push(makeRecurrentState(device, d, ple));
             qsa.push(null);
-            total += recurrentStateBytes(d);
+            total += recurrentStateBytes(d) + (ple ? pleRingBytes(d) : 0);
         } else {
             K.push(makeStorage(device, bytes));
             V.push(makeStorage(device, bytes));
@@ -264,9 +277,10 @@ export function makeSessionFrame(device, d, pool, maxPages, n_layer = d.n_layer,
     for (let i = 0; i < n_layer; i++) {
         const kind = d.layer_types?.[layerLo + i] ?? 'full_attention';
         if (kind === 'linear_attention') {
-            recurrent.push(makeRecurrentState(device, d));
+            const ple = d.ple?.layer === layerLo + i;
+            recurrent.push(makeRecurrentState(device, d, ple));
             qsa.push(null);
-            bytes += recurrentStateBytes(d);
+            bytes += recurrentStateBytes(d) + (ple ? pleRingBytes(d) : 0);
         } else if (kind === 'indexed_attention') {
             // The indexer state has a token axis but is per-session (KV
             // stays in the shared pool; see makeQsaState).
@@ -517,6 +531,22 @@ export function makeScratch(device, d, T_max, N_max) {
             qsaQ:      makeStorage(device, T_max * ix.nHeads * ix.headDim * F32),
             qsaScores: makeStorage(device, T_max * bCap * F32),
             qsaSel:    makeStorage(device, T_max * (ix.budget + ix.ratio) * 4),
+        });
+    }
+
+    // PLE scratch: the injected rows (uploaded from the job by stage.js) and
+    // the gate/conv chain's intermediates (pleInject below).
+    if (d.ple) {
+        const pd = d.ple.embed_dim;
+        Object.assign(s, {
+            pleRows: makeStorage(device, T_max * pd * F32),
+            pleK:    makeStorage(device, T_max * RW * F32),
+            pleKn:   makeStorage(device, T_max * RW * F32),
+            pleV:    makeStorage(device, T_max * H * F32),
+            pleQn:   makeStorage(device, T_max * RW * F32),
+            pleG:    makeStorage(device, T_max * RW * F32),
+            pleGn:   makeStorage(device, T_max * RW * F32),
+            pleConv: makeStorage(device, T_max * RW * F32),
         });
     }
 
@@ -1026,9 +1056,49 @@ export function blockSegs(device, pass, d, w, layer, segs, s, g) {
 // moeFfnExperts and blockRound: this module stays the only place that knows a
 // block's dispatch order.
 export function blockAttnSegs(device, pass, d, w, layer, segs, s, g) {
-    const kind = w.layers[layer].kind ?? 'full_attention';
+    const L = w.layers[layer];
+    if (L.ple_key) pleInject(device, pass, d, L, layer, segs, s, g);
+    const kind = L.kind ?? 'full_attention';
     if (kind === 'linear_attention') linearBlockSegs(device, pass, d, w, layer, segs, s, g);
     else fullBlockSegs(device, pass, d, w, layer, segs, s, g);
+}
+
+// The PLE layer's injection, before its attention site: the rows stage.js
+// uploaded to s.pleRows (one n-gram embedding per token, from the job) are
+// projected to a per-stream key and a shared value; each stream's gate is the
+// key–residual dot (ple_gate); and the gated value re-enters the residual
+// stream twice — directly, and through a dilated depthwise causal conv over
+// its grouped-normed values, whose (K-1)*dilation-row ring is per-session
+// recurrent state beside the layer's GDN rings (makeRecurrentState). Both
+// adds are row-pure; only the conv reads a session's own state, so it runs
+// per segment, as the recurrence does.
+function pleInject(device, pass, d, L, layer, segs, s, g) {
+    const H = d.hidden, W = rowWidth(d), C = W / H;
+    const { conv_kernel: K, dilation: dil, embed_dim: pd } = d.ple;
+    const T = rowsOf(segs);
+
+    matmulNobias(device, pass, s.pleRows, L.ple_key, s.pleK, T, pd, W);
+    hcNorm(device, pass, s.pleK, L.ple_norm_key, s.pleKn, T, H, C, d.rms_eps);
+    matmulNobias(device, pass, s.pleRows, L.ple_value, s.pleV, T, pd, H);
+    hcNorm(device, pass, s.x, L.ple_norm_query, s.pleQn, T, H, C, d.rms_eps);
+    pleGate(device, pass, s.pleKn, s.pleQn, s.pleV, s.pleG, T, H, C);
+    hcNorm(device, pass, s.pleG, L.ple_norm_conv, s.pleGn, T, H, C, d.rms_eps);
+
+    if (segs.length === 1) {
+        const rc = segs[0].cache.recurrent[layer];
+        causalConv1d(device, pass, s.pleGn, L.ple_conv, s.pleConv, T, W, K, 0, rc.pleRing, dil);
+        updateConvHistory(device, pass, rc.pleRing, s.pleGn, T, W, K, dil);
+    } else {
+        for (const { cache, n, rowOff } of segs) {
+            const rc = cache.recurrent[layer];
+            copyF32(device, pass, s.pleGn, g.pleGn, n * W, rowOff * W, 0);
+            causalConv1d(device, pass, g.pleGn, L.ple_conv, g.pleConv, n, W, K, 0, rc.pleRing, dil);
+            updateConvHistory(device, pass, rc.pleRing, g.pleGn, n, W, K, dil);
+            copyF32(device, pass, g.pleConv, s.pleConv, n * W, 0, rowOff * W);
+        }
+    }
+    addInplace(device, pass, s.x, s.pleG, T * W);
+    addInplace(device, pass, s.x, s.pleConv, T * W);
 }
 
 // The f16 rounding every block exits through (see block()). Under
@@ -1089,6 +1159,10 @@ export function makeSegScratch(device, d, rows, s) {
             convQ: buf(rows * keyDim), convK: buf(rows * keyDim), convV: buf(rows * valueDim),
             qL2: buf(rows * nV * Dk), kL2: buf(rows * nV * Dk), coreOut: buf(rows * nV * Dv),
         });
+    }
+    if (d.ple) {
+        const W = rowWidth(d);
+        Object.assign(g, { pleGn: buf(rows * W), pleConv: buf(rows * W) });
     }
     g.bytes = bytes;
     return g;

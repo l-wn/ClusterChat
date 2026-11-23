@@ -61,8 +61,14 @@ const N_POS    = num('n-pos', 4096);
 // selection masks what attention reads. The tiny budget (two blocks of four)
 // puts the sparse path in reach of every mesh prompt; below it the layers run
 // dense, which the kernels' full-list equivalence makes bit-identical.
-const QSA = has('qsa');
-const HYBRID = has('hybrid') || QSA;
+// --qwen4 is the full qwen4_exp shape: QSA + hyper-connections + the PLE
+// n-gram table + MoE with a gated shared expert.
+const QWEN4 = has('qwen4');
+const QSA = has('qsa') || QWEN4;
+// --ple puts the n-gram lookup injection on linear block 1 (qwen4's shape)
+// and writes a tiny ple.bin beside the weights.
+const PLE = has('ple') || QWEN4;
+const HYBRID = has('hybrid') || QSA || PLE;
 // Gated DeltaNet's widths. `valueDim` is `hidden` so out_proj is square, and
 // nV/nK is the value-head repeat factor the kernels expect.
 const LIN_DV = num('linear-head-dim', 16);
@@ -79,7 +85,7 @@ const IX_RATIO  = num('indexer-ratio', 4);
 // residual): the two per-block norms disappear into the hyper-connection
 // sites, client.bin carries the top-level mixer instead of `norm`, and every
 // boundary row is hidden * HC_COUNT wide.
-const HC       = has('hc');
+const HC       = has('hc') || QWEN4;
 const HC_COUNT = num('hc-count', 2);
 const HC_RANK  = num('hc-lowrank', 8);
 const HC_W     = HIDDEN * HC_COUNT;
@@ -90,11 +96,11 @@ const HC_W     = HIDDEN * HC_COUNT;
 // (qwen3_moe has none). Expert tables go to block_NN.experts.bin in the
 // per-expert record format tools/convert_hf.py writes, so the loader's and
 // the offload tiers' record paths are both exercised.
-const MOE       = has('moe');
+const MOE       = has('moe') || QWEN4;
 const MOE_EXP   = num('moe-experts', 8);
 const MOE_TOPK  = num('moe-topk', 2);
 const MOE_INTER = num('moe-inter', HIDDEN / 2);
-const MOE_SHARED = has('moe-shared');
+const MOE_SHARED = has('moe-shared') || QWEN4;
 const EXPERT_ALIGN = 4096;
 
 // Doubled under --hc: the hyper-connection mix norms the streams and halves
@@ -444,6 +450,37 @@ const moeFfnTensors = () => [
     ] : []),
 ];
 
+// --- PLE: the n-gram table and the injection tensors on block PLE_LAYER ---
+// The hash geometry is the fixture's to choose (the manifest drives
+// everything): small prime head vocabularies, and one multiplier past 2^53 so
+// the BigInt hash path is load-bearing here too. Rows are f32 records, as
+// convert_hf.py writes for an f32 build.
+const PLE_LAYER = 1;
+const PLE_WIDTH = 16;
+const PLE_HEADS = 4;                               // (ngram 3 - 1) x 2 per order
+const PLE_DIM   = PLE_WIDTH * PLE_HEADS;
+const PLE_VOCABS  = [29, 31, 37, 41];
+const PLE_OFFSETS = PLE_VOCABS.map((_, i) => PLE_VOCABS.slice(0, i).reduce((a, b) => a + b, 0));
+const PLE_ROWS    = PLE_VOCABS.reduce((a, b) => a + b, 0);
+const PLE_MULT    = ['14588517997587087', '8329271297290853', '7461193897124281'];
+
+function writePle() {
+    const table = gaussian(PLE_ROWS * PLE_WIDTH, 0.5);
+    writeFileSync(`${OUT}/ple.bin`, Buffer.from(table.buffer));
+    return table.byteLength;
+}
+
+const pleTensors = () => [
+    { name: 'ple_key',        shape: [HC_W, PLE_DIM], data: proj(HC_W, PLE_DIM) },
+    { name: 'ple_value',      shape: [H, PLE_DIM],    data: mlpOut(H, PLE_DIM) },
+    { name: 'ple_norm_key',   shape: [HC_W],          data: ones(HC_W) },
+    { name: 'ple_norm_query', shape: [HC_W],          data: ones(HC_W) },
+    { name: 'ple_norm_conv',  shape: [HC_W],          data: ones(HC_W) },
+    { name: 'ple_conv',       shape: [HC_W, 4],       data: gaussian(HC_W * 4, 0.3) },
+];
+
+if (PLE) bytes += writePle();
+
 // One block's two hyper-connection sites. The norms are ones ((1+w) with
 // w = 0, as the converter folds); the mix sandwich at scale 1 keeps the
 // sigmoid gates near one half, and the inject rows near today's residual
@@ -478,6 +515,7 @@ for (let i = 0; i < N_LAYER; i++) {
                 { name: 'post_attention_layernorm', shape: [H], data: ones(H) },
             ]),
             ...(HC ? hcSiteTensors() : []),
+            ...(PLE && i === PLE_LAYER ? pleTensors() : []),
             { name: 'in_proj_q',   shape: [linKeyDim, H],   data: proj(linKeyDim, H, QK_SCALE) },
             { name: 'in_proj_k',   shape: [linKeyDim, H],   data: proj(linKeyDim, H, QK_SCALE) },
             { name: 'in_proj_v',   shape: [linValueDim, H], data: proj(linValueDim, H) },
@@ -576,9 +614,17 @@ const manifest = {
     ...(HC && {
         hc: { count: HC_COUNT, lowrank: HC_RANK },
     }),
+    ...(PLE && {
+        ple: { file: 'ple.bin', rows: PLE_ROWS, width: PLE_WIDTH, dtype: 'f32',
+               multipliers: PLE_MULT, head_offsets: PLE_OFFSETS,
+               head_vocab_sizes: PLE_VOCABS, ngram_size: 3, heads_per_ngram: 2,
+               embed_dim: PLE_DIM, conv_kernel: 4, dilation: 3, layer: PLE_LAYER,
+               eos_token_id: tk.eos },
+    }),
     // Not read by any code. Records how this checkpoint was generated.
     generated_by: `tools/tinymodel.mjs --seed ${SEED}${HYBRID ? ' --hybrid' : ''}`
-        + `${QSA ? ' --qsa' : ''}${HC ? ` --hc --hc-count ${HC_COUNT}` : ''}`
+        + `${QWEN4 ? ' --qwen4' : ''}${QSA && !QWEN4 ? ' --qsa' : ''}`
+        + `${HC ? ` --hc --hc-count ${HC_COUNT}` : ''}${PLE && !QWEN4 ? ' --ple' : ''}`
         + `${MOE ? ` --moe --moe-experts ${MOE_EXP} --moe-topk ${MOE_TOPK}` : ''}`
         + `${MOE_SHARED ? ' --moe-shared' : ''}`,
     files,

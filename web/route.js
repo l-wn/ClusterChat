@@ -14,6 +14,8 @@
 import { penaltyState } from './model/sampling.js';
 import { lookup, makeDepth, pickDepth, noteDepth, MIN_DRAFTS } from './draft.js';
 import { SPEC_COLS, DEFAULT_CTX, rowWidth } from './split.js';
+import { pleRowIds, fetchPleRows, plePrevOf } from './ple.js';
+import { fromF16 } from './f16.js';
 
 // Longest run of tokens in one job. Chosen for latency: net.js fragments a
 // message too big for one datachannel send.
@@ -201,6 +203,9 @@ export function makeRouter({
     onProgress = () => {},
     isCancelled = () => false,
     gpu = () => null,              // this tab's adapter name, for a profiled hop
+    // qwen4's PLE: () => { cfg, reader } (web/ple.js) once the engine loaded
+    // a manifest with an n-gram table; () => null otherwise.
+    ple = () => null,
     ctxMax = () => DEFAULT_CTX,    // the mesh's context window, in tokens
     jobTimeout = JOB_TIMEOUT,
     ackTimeout = ACK_TIMEOUT,
@@ -265,6 +270,9 @@ export function makeRouter({
     // The entry's side: the loop the enqueuer opened last, per session. Only
     // that loop may feed the session (runJob()).
     const current = new Map();     // session -> loop id
+    // session -> a promise that settles once that session's latest PLE-row
+    // job has been handed to the runner (see runJob).
+    const pleOrder = new Map();
     // The enqueuer's side: a reply being streamed, per session (decode()).
     const streams = new Map();     // session -> stream state
 
@@ -715,6 +723,10 @@ export function makeRouter({
     function replay(s, key, at, upto, to) {
         const log = runner()?.logs.get(s)?.get(at);
         if (!log || log.len < upto) return false;
+        // A replayed job carries no ids, so a new holder below the PLE block
+        // could not recompute its injection rows. Only a sub-minimum claim
+        // puts a boundary there; the enqueuer rebuilds instead.
+        if (ple() && at <= ple().cfg.layer + 1) return false;
         const H = rowWidth(runner().d);   // the boundary row: every hc stream
         for (let i = 0; i < upto; i += T_MAX) {
             const n = Math.min(T_MAX, upto - i);
@@ -1138,8 +1150,42 @@ export function makeRouter({
             // can tell whether the enqueuer's content hash describes them.
             if (h.pos === 0 && h.hash !== undefined) h = await verifyHash(h);
             const want = plan(h);
+            // The PLE block's injection rows, recomputed here from the job's
+            // ids — never shipped — so indexed pages stay a pure function of
+            // the hash-covered ids (verifyHash rewrites plePrev from its
+            // chain) and the table the checkpoint names (in the salt).
+            //
+            // The fetch is asynchronous and a session's prefill chunks must
+            // reach the runner in arrival order (#checkFed), so the runner
+            // call waits for the chunk before it to have made ITS call —
+            // fetches overlap, submissions do not reorder (the verifyHash
+            // chain's shape). The cursor settles as soon as run() is invoked,
+            // not when it finishes, so the pipeline stays full.
+            const pl = ple();
             const t1 = performance.now();
-            const r = await runner().run(h, hidden, want);
+            let r;
+            if (pl && Array.isArray(h.ids) && !h.replay
+                && h.pos <= pl.cfg.layer + 1 && runner().holds(pl.cfg.layer + 1)) {
+                const rowsP = (async () => {
+                    const [p1, p2] = plePrevOf(pl.cfg, ...(h.plePrev ?? []));
+                    const { rows } = pleRowIds(pl.cfg, h.ids, p1, p2);
+                    return fromF16(await fetchPleRows(pl.cfg, pl.reader, rows));
+                })();
+                const prior = pleOrder.get(h.s);
+                let settle;
+                put(pleOrder, h.s, new Promise((res) => { settle = res; }));
+                let running;
+                try {
+                    const pleRows = await rowsP;
+                    await prior;
+                    running = runner().run(h, hidden, want, pleRows);
+                } finally {
+                    settle();
+                }
+                r = await running;
+            } else {
+                r = await runner().run(h, hidden, want);
+            }
             const t2 = performance.now();
             ran += h.n;            // token positions, so every peer counts the same work
             onChange();            // a DOM refresh on a real tab, timed as `ui`
@@ -1189,7 +1235,12 @@ export function makeRouter({
                 // which fills its KV from them. `replay` is copied by the
                 // spread, so a replay rebuilds caches to the end of the line.
                 // The peer that ran position 0 stamps `entry` for the head.
-                forward({ ...h, pos: r.at, ...(!h.mtp && { ids: undefined }), trace,
+                forward({ ...h, pos: r.at,
+                          // ids are dropped at the first hand-off — except
+                          // for the MTP head, and below the PLE block, whose
+                          // holder recomputes its rows from them.
+                          ...(!h.mtp && !(ple() && r.at <= ple().cfg.layer + 1)
+                              && { ids: undefined }), trace,
                           ...(h.pos === 0 && { entry: net.id }),
                           // Where every cut so far fell and who ran it, for the
                           // page index's key (model/stage.js's #pageKey). Only
@@ -1285,6 +1336,25 @@ export function makeRouter({
 
         const settings = { ...h.opts, ngram: loop.ngram };
         const spec = !!loop.spec;
+        // qwen4 PLE: the entry recomputes each job's n-gram rows from its ids
+        // and the two tokens before them. The head tracks that tail across
+        // feeds — kept rows are the previous sample plus the accepted drafts —
+        // seeded by the loop's opener (loopFor's `ple`). Without a seed the
+        // loop cannot continue (a head change mid-loop); the enqueuer feeds
+        // the token itself.
+        let pleTail = null;
+        if (ple()) {
+            const cfg = ple().cfg;
+            if (state && state.pleTail) {
+                const kept = [state.lastToken, ...tokens.slice(0, -1)];
+                const seq = [state.pleTail[1], state.pleTail[0], ...kept];
+                pleTail = plePrevOf(cfg, seq[seq.length - 1], seq[seq.length - 2]);
+            } else if (!state && h.loop.ple) {
+                pleTail = plePrevOf(cfg, ...h.loop.ple);
+            } else {
+                return end();
+            }
+        }
         // The context through this job's kept rows: carried by the loop's
         // first job, then kept here.
         let ctx = null;
@@ -1330,7 +1400,8 @@ export function makeRouter({
         // A step without drafts is measured as a plain one, whatever depth
         // was picked.
         put(heading, s, { key, id, ctx, halt: false, fedTo: at, ended: false,
-                          depth, k: drafts.length ? chosen : 0, stepAt: now });
+                          depth, k: drafts.length ? chosen : 0, stepAt: now,
+                          ...(pleTail && { pleTail, lastToken: token }) });
 
         const next = {
             k: 'job', s, key, from: h.from, pos: 0, past: at, n: 1 + drafts.length,
@@ -1338,6 +1409,7 @@ export function makeRouter({
             opts,
             ...(drafts.length && { drafts, ...(rowOpts && { rowOpts }) }),
             loop: { id, left: left - 1, ...(loop.ngram && { ngram: loop.ngram }), ...(spec && { spec }) },
+            ...(pleTail && { plePrev: pleTail }),
             auto: true,
             prof: h.prof,
             ...(h.mtp && { mtp: true }),
@@ -1449,8 +1521,15 @@ export function makeRouter({
                     state = null;          // the chain is broken; later chunks fail too
                     return { ...h, hash: undefined };
                 }
-                state = { acc: next, at: h.past + h.ids.length };
-                return h;
+                const prior = state;
+                state = { acc: next, at: h.past + h.ids.length,
+                          p1: h.ids[h.ids.length - 1],
+                          p2: h.ids.length > 1 ? h.ids[h.ids.length - 2] : prior?.p1 };
+                // A verified chunk's PLE predecessors come from the chain the
+                // hash covers, never the header: indexed pages must be a pure
+                // function of verified ids.
+                return ple() ? { ...h, plePrev: h.past === 0 ? undefined
+                                   : [prior?.p1, prior?.p2] } : h;
             } finally {
                 settle(state);
             }
@@ -1553,9 +1632,24 @@ export function makeRouter({
     function loopFor(ids, opts, left, c = conv) {
         const id = ++loops;
         const spec = !!opts.spec;
-        if (!penalized(opts) && !spec) return { id, left };
-        return { id, left, ...(opts.ngram && { ngram: opts.ngram }), ...(spec && { spec }),
+        const base = { id, left,
+                       // Where the head's closed loop starts hashing PLE rows
+                       // from: the two tokens before the position after this
+                       // prompt (feed() carries the tail on from there).
+                       ...(ple() && { ple: pleBefore(c, ids, ids.length) }) };
+        if (!penalized(opts) && !spec) return base;
+        return { ...base, ...(opts.ngram && { ngram: opts.ngram }), ...(spec && { spec }),
                  ctx: [...c.history, ...ids] };
+    }
+
+    // The two tokens before prompt-relative position k of `ids`, reaching
+    // into the history when k is at the prompt's start: what the PLE block's
+    // holder needs to hash a chunk's first rows (`plePrev` on a position-0
+    // job; web/ple.js).
+    function pleBefore(c, ids, k) {
+        const cfg = ple().cfg;
+        const at = (j) => (j >= 0 ? ids[j] : c.history[c.history.length + j]);
+        return plePrevOf(cfg, at(k - 1), at(k - 2));
     }
 
     // One answered job per session is in flight at a time, so the session id
@@ -1570,7 +1664,7 @@ export function makeRouter({
     // its earlier chunks are not yet in the history. `from`: where that
     // prompt starts; an `err` below it is late (see deliver()).
     function submitJob(ids, past, opts, loop = null, prompt = ids, from = past, hash = null,
-                       { adopt = 0 } = {}) {
+                       { adopt = 0, plePrev = null } = {}) {
         const s = conv.session, k = conv.key;
         return new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
@@ -1598,6 +1692,7 @@ export function makeRouter({
                 // own probe left, so one that is too large is refused rather
                 // than answered from pages nobody promised.
                 ...(adopt > 0 && { adopt }),
+                ...(plePrev && { plePrev }),
             });
         });
     }
@@ -1673,7 +1768,7 @@ export function makeRouter({
     //
     // `cancellable`: a rebuild checks isCancelled() before each chunk.
     function sendFills(c, ids, past0, opts, { onChunk = null, cancellable = false,
-                                              hashes = null, adopt = 0 } = {}) {
+                                              hashes = null, adopt = 0, plePrev = null } = {}) {
         const s = c.session, key = c.key;
         const waiting = new Map();     // past -> { n, t0, timer }
         let wake = null, error = null, closed = false;
@@ -1741,6 +1836,9 @@ export function makeRouter({
                     ...(opts.spec && { mtp: true }),
                     // What this chunk's ids are, for the peers' page index.
                     ...(hashes?.[i / T_MAX] && { hash: hashes[i / T_MAX] }),
+                    // The two tokens before this chunk, for its PLE rows.
+                    ...(plePrev && { plePrev: i === 0 ? plePrev
+                        : [ids[i - 1], i >= 2 ? ids[i - 2] : plePrev[0]] }),
                     // Only the first chunk adopts: it is the one that takes the
                     // frame, and every chunk after it continues in it.
                     ...(adopt > 0 && i === 0 && { adopt }),
@@ -1779,20 +1877,23 @@ export function makeRouter({
         // adopting prompt adds nothing to the index — which is only its own
         // divergent tail, since everything it shares it has already adopted.
         const keys = skip ? null : hashes;
-        if (!cut) return submitJob(ids, past, opts, null, ids, past, keys?.[0] ?? null);
+        const pleAt = ple() ? (k) => pleBefore(c, ids, k) : () => null;
+        if (!cut) return submitJob(ids, past, opts, null, ids, past, keys?.[0] ?? null,
+                                   { plePrev: pleAt(0) });
         // The whole offered prefix was held: there are no prefill chunks left
         // to send, and the last chunk both adopts and commits.
         if (skip === cut) {
             return await submitJob(ids.slice(cut), past + cut, opts, null, ids, past,
-                                   null, { adopt });
+                                   null, { adopt, plePrev: pleAt(cut) });
         }
         const pre = sendFills(c, ids.slice(skip, cut), past + skip, opts,
-                              { onChunk, cancellable, hashes: keys, adopt });
+                              { onChunk, cancellable, hashes: keys, adopt,
+                                plePrev: pleAt(skip) });
         try {
             await pre.sent;
             if (pre.error) throw pre.error;
             return await submitJob(ids.slice(cut), past + cut, opts, null, ids, past,
-                                   keys?.[cut / T_MAX] ?? null);
+                                   keys?.[cut / T_MAX] ?? null, { plePrev: pleAt(cut) });
         } finally {
             pre.close();
         }
@@ -2007,6 +2108,7 @@ export function makeRouter({
                 ...(st.opts.spec && { mtp: true }),
                 ...(hash && { hash }),
                 ...(adopt > 0 && { adopt }),
+                ...(ple() && { plePrev: pleBefore(c, ids, cut) }),
             });
         };
         // `hashes` content-addresses the pages each chunk fills, and `adopt`
@@ -2019,7 +2121,8 @@ export function makeRouter({
             c.reused = 0;
             if (skip === cut) return job(null, adopt);
             const pre = sendFills(c, ids.slice(skip, cut), past + skip, opts,
-                                  { onChunk, cancellable, hashes, adopt });
+                                  { onChunk, cancellable, hashes, adopt,
+                                    plePrev: ple() ? pleBefore(c, ids, skip) : null });
             st.fills = pre;
             // Either may come after the stream has failed and moved on.
             const fail = (e) => { if (st.fills === pre && !st.done) failed(st, e); };

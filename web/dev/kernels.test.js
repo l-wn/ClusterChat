@@ -21,7 +21,7 @@ import {
     sigmoidMul, roundF16, causalConv1d, l2NormalizeHeads, gatedDeltaNetStep, updateConvHistory,
     moeRoute, moeGus, moeDnc, sigmoidScaleAdd,
     qsaPrep, qsaPool, qsaScore, qsaSelect,
-    hcNorm, siluScale, hcMix, hcWrite, hcExpand, zeroF32,
+    hcNorm, siluScale, hcMix, hcWrite, hcExpand, zeroF32, pleGate, copyF32,
 } from '../model/kernels.js';
 import { sampleFromLogitsRow, sampleFromCandidates, candidatesFor } from '../model/sampling.js';
 import { toF16, fromF16 } from '../f16.js';
@@ -2189,6 +2189,86 @@ async function testHc(device, r) {
     }
 }
 
+// --- PLE: the per-stream gate and the dilated conv ---
+
+function pleGateCPU(kn, qn, value, T, H, C) {
+    const out = new Float32Array(T * C * H);
+    for (let t = 0; t < T; t++)
+        for (let c = 0; c < C; c++) {
+            let dot = 0;
+            for (let h = 0; h < H; h++) dot += kn[(t * C + c) * H + h] * qn[(t * C + c) * H + h];
+            const sv = dot / Math.sqrt(H);
+            const g = Math.sqrt(Math.max(Math.abs(sv), 1e-6)) * Math.sign(sv);
+            const gate = 1 / (1 + Math.exp(-g));
+            for (let h = 0; h < H; h++) out[(t * C + c) * H + h] = gate * value[t * H + h];
+        }
+    return out;
+}
+
+// The dilated depthwise causal conv with a history ring: tap k reads the row
+// (K-1-k)*dil back, from the ring when it falls before the chunk.
+function dilatedConvCPU(x, hist, w, T, C, K, dil) {
+    const Kh = (K - 1) * dil;
+    const out = new Float32Array(T * C);
+    for (let t = 0; t < T; t++)
+        for (let c = 0; c < C; c++) {
+            let acc = 0;
+            for (let k = 0; k < K; k++) {
+                const tt = t - (K - 1 - k) * dil;
+                const v = tt >= 0 ? x[tt * C + c] : hist[(tt + Kh) * C + c];
+                acc += w[c * K + k] * v;
+            }
+            out[t * C + c] = acc / (1 + Math.exp(-acc));
+        }
+    return out;
+}
+
+async function testPle(device, r) {
+    const rng = makeRng(71);
+    {
+        const T = 5, H = 13, C = 3;
+        const kn = randF32(T * C * H, rng), qn = randF32(T * C * H, rng), v = randF32(T * H, rng);
+        const kb = uploadF32(device, kn), qb = uploadF32(device, qn), vb = uploadF32(device, v);
+        const ob = makeStorage(device, T * C * H * F32);
+        submit(device, 'ple_gate', (pass) => pleGate(device, pass, kb, qb, vb, ob, T, H, C));
+        r.close('ple_gate', await readF32(device, ob, T * C * H * F32),
+            pleGateCPU(kn, qn, v, T, H, C), 1e-5);
+    }
+    {
+        // The dilated conv with its ring, against the reference — and chunked
+        // (ring advanced between chunks) against the whole run, bitwise.
+        const C = 21, K = 4, dil = 3, Kh = (K - 1) * dil, T = 11;
+        const x = randF32(T * C, rng), w = randF32(C * K, rng);
+        const wb = uploadF32(device, w);
+        const run = async (chunks) => {
+            const hist = makeStorage(device, Kh * C * F32);   // zero: context start
+            const out = makeStorage(device, T * C * F32);
+            let past = 0;
+            for (const n of chunks) {
+                const xb = uploadF32(device, x.subarray(past * C, (past + n) * C));
+                const yb = makeStorage(device, n * C * F32);
+                const p0 = past;
+                submit(device, 'ple conv chunk', (pass) => {
+                    causalConv1d(device, pass, xb, wb, yb, n, C, K, 0, hist, dil);
+                    updateConvHistory(device, pass, hist, xb, n, C, K, dil);
+                    copyF32(device, pass, yb, out, n * C, 0, p0 * C);
+                });
+                past += n;
+            }
+            return readF32(device, out, T * C * F32);
+        };
+        const whole = await run([T]);
+        r.close('causal_conv1d  dilated, ring from zero', whole,
+            dilatedConvCPU(x, new Float32Array(Kh * C), w, T, C, K, dil), 1e-5);
+        const steps = await run(Array.from({ length: T }, () => 1));
+        const a = new Uint32Array(whole.buffer), b = new Uint32Array(steps.buffer);
+        let diff = 0;
+        for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) diff++;
+        r.assert('causal_conv1d  dilated: 1-row == batch, bitwise', diff === 0,
+            `${diff} words differ`);
+    }
+}
+
 export async function runAllTests(device) {
     const r = makeReporter();
 
@@ -2213,6 +2293,7 @@ export async function runAllTests(device) {
     await testQsa(device, r);
     await testQsaRowsBitwise(device, r);
     await testHc(device, r);
+    await testPle(device, r);
     await testTopkRows(device, r);
     await testGpuSampling(device, r);
     await testSigmoidMul(device, r);

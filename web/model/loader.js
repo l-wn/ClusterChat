@@ -16,7 +16,7 @@
 // memory is one file plus the embedding table.
 
 import { uploadF32, uploadF16, uploadQ8, isQ8, q8Of, DIMS, MOE_EXPERTS_MAX } from './kernels.js';
-import { DTYPE_BYTES, storedBytes, fileBytes } from '../split.js';
+import { DTYPE_BYTES, storedBytes, fileBytes, rowWidth } from '../split.js';
 
 // Weight formats the kernels can read. f16 and q8 reduce the download and the
 // VRAM a range costs. The shaders convert to f32 on read, so all accumulation
@@ -242,6 +242,11 @@ export function dimsFromManifest(manifest) {
             count:   manifest.hc.count,
             lowrank: manifest.hc.lowrank,
         } : undefined,
+        // The PLE (n-gram lookup) section, raw: web/ple.js's makePle
+        // normalizes it for the enqueuer; the loader needs `layer` (whose
+        // block carries the injection tensors), `embed_dim` and the conv
+        // shape. The table file is the enqueuer's, never fetched here.
+        ple: manifest.ple,
     };
 }
 
@@ -314,6 +319,16 @@ export function checkManifest(manifest, d = dimsFromManifest(manifest)) {
     if (d.hc && !(d.hc.count >= 1 && d.hc.lowrank >= 1))
         problems.push(`hc needs count >= 1 and lowrank >= 1, got `
             + `${d.hc.count}/${d.hc.lowrank}`);
+    if (d.ple) {
+        const heads = (d.ple.ngram_size - 1) * d.ple.heads_per_ngram;
+        if (heads * d.ple.width !== d.ple.embed_dim)
+            problems.push(`ple: ${heads} heads x ${d.ple.width} != embed_dim ${d.ple.embed_dim}`);
+        if (d.layer_types?.[d.ple.layer] !== 'linear_attention')
+            problems.push(`ple.layer ${d.ple.layer} is not a linear_attention block`);
+        if (d.ple.ngram_size !== 3)
+            problems.push(`ple ngram_size ${d.ple.ngram_size}: the hash and its two `
+                + `predecessor slots implement trigrams`);
+    }
 
     return problems;
 }
@@ -731,6 +746,18 @@ function blockShapes(d, kind = 'full_attention', index = null) {
             shapes[`hc_${site}_up`]     = [W, R];
             shapes[`hc_${site}_inject`] = [d.hc.count, W];
         }
+    }
+    // The PLE layer's injection tensors ride in its block file (the n-gram
+    // table itself is the enqueuer's ple.bin). The conv is depthwise over the
+    // whole stream row, like linear_attn's over its channels.
+    if (d.ple && index === d.ple.layer) {
+        const W = rowWidth({ hidden: H, hc: d.hc }), pd = d.ple.embed_dim;
+        shapes.ple_key        = [W, pd];
+        shapes.ple_value      = [H, pd];
+        shapes.ple_norm_key   = [W];
+        shapes.ple_norm_query = [W];
+        shapes.ple_norm_conv  = [W];
+        shapes.ple_conv       = [W, d.ple.conv_kernel];
     }
     if (index == null || !d.moe?.layers.has(index)) return shapes;
     const m = d.moe;

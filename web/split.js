@@ -12,9 +12,10 @@
 
 // The version of the messages peers exchange. The signaling server refuses a
 // page with another, so one mesh never mixes two. 4: hyper-connection
-// checkpoints hand boundary rows rowWidth() wide, and a job's payload can
-// carry a PLE row section behind the boundary rows (route.js), neither of
-// which a version-3 peer could split or forward correctly.
+// checkpoints hand boundary rows rowWidth() wide, position-0 jobs carry
+// `plePrev` and keep their ids through the PLE block's holder (route.js) —
+// rows a version-3 peer would mis-split, and jobs it would strip the ids
+// from before the PLE block could hash them.
 export const PROTOCOL = 4;
 
 // --- The position line ---
@@ -246,6 +247,8 @@ export const costDims = (m) => ({
     } : undefined,
     // Hyper-connections, for rowWidth() and the hc weight term.
     hc: m.hc ? { count: m.hc.count, lowrank: m.hc.lowrank } : undefined,
+    // The PLE section, for pleRingBytes() on its one layer.
+    ple: m.ple,
     // For endBytes(): the embedding and LM head tables.
     vocab:        m.vocab,
     tied_lm_head: m.tied_lm_head,
@@ -390,6 +393,15 @@ export function recurrentStateBytes(d) {
     return (nV * Dk * Dv + Kh * keyDim * 2 + Kh * valueDim) * 4;
 }
 
+// The PLE layer's dilated-conv ring (model.js makeRecurrentState with
+// ple = true): the (conv_kernel - 1) * dilation rows of gated-normed values
+// before a job's row 0, each a full residual row wide. One linear_attention
+// layer per model carries it, on top of its GDN state.
+export function pleRingBytes(d) {
+    if (!d.ple) return 0;
+    return (d.ple.conv_kernel - 1) * d.ple.dilation * rowWidth(d) * 4;
+}
+
 // One session's QSA indexer state on one indexed_attention layer: the raw
 // per-position indexer keys and the per-block pooled keys, both f16 sized to
 // the frame's context. Position-addressed and rewindable, unlike the
@@ -432,19 +444,24 @@ export function blockBytes(d, { nMax = DEFAULT_CTX, slots = SLOTS, sessions = SE
     // slots) per frame, or — indexed_attention — KV plus the indexer state
     // per frame and snapshot. Additive per kind, since indexed layers carry
     // both a position-addressed cache and per-session state.
-    const stateBytes = (k) => {
-        if (k === 'linear_attention')
-            return recurrentStateBytes(d) * (sessions + snaps) + replayLayerBytes(d) * spec;
+    const stateBytes = (k, i = null) => {
+        if (k === 'linear_attention') {
+            // The PLE layer's conv ring rides on its recurrent state.
+            const ring = i != null && d.ple?.layer === i ? pleRingBytes(d) : 0;
+            return (recurrentStateBytes(d) + ring) * (sessions + snaps)
+                + replayLayerBytes(d) * spec;
+        }
         const kv = kvRowBytes(d) * nMax * 2 * slots;
         if (k === 'indexed_attention')
             return kv + qsaStateBytes(d, nMax) * (sessions + snaps);
         return kv;
     };
     const weights = blockWeightBytes(d, { index, kind });
+    if (index != null) return weights + stateBytes(kind, index);
     if (kind) return weights + stateBytes(kind);
     const kinds = d.layer_types;
     if (!kinds?.length) return weights + stateBytes('full_attention');
-    return weights + kinds.reduce((a, k) => a + stateBytes(k), 0) / kinds.length;
+    return weights + kinds.reduce((a, k, i) => a + stateBytes(k, i), 0) / kinds.length;
 }
 
 // The expert-file bytes of one block (`index`), or the mean over the model

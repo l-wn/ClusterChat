@@ -12,7 +12,8 @@
 import { adapterLabel, GEMV_ROWS_MAX } from './model/kernels.js';
 import { checkDims, scratchBytes, segScratchBytes } from './model/model.js';
 import { loadManifest, loadBlock, loadEmbed, loadHead, loadMtp, dimsFromManifest,
-         expertsDesc, loadFileInto } from './model/loader.js';
+         expertsDesc, loadFileInto, activeWeights } from './model/loader.js';
+import { makePle, httpPleReader } from './ple.js';
 import { makeExpertStore } from './model/experts.js';
 import { ingestExperts, OpfsExpertReader, persistStorage, expertFileName,
          EXPERT_DISK_DIR } from './model/expert-disk.js';
@@ -86,6 +87,12 @@ export class Engine {
     #router = null;
     #runner = null;
     #manifest = null;
+    // qwen4's PLE: { cfg, reader } once the manifest names a table
+    // (web/ple.js), read by the router's injection fetches. #pleReader is an
+    // optional factory (cfg, baseUrl) => reader, so a local deployment can
+    // read ple.bin from disk (cli/ple.js) instead of HTTP ranges.
+    #ple = null;
+    #pleReader = null;
     // The context window serve() sized this tab's Runner for. Null for a tab
     // that only chats; ctxMax then reads the mesh's.
     #ctx = null;
@@ -129,12 +136,13 @@ export class Engine {
     // later chat with the same prefix can be handed them (stage.js
     // #indexPages; off with ?share=0).
     constructor({ onEvent = () => {}, mtp = false, warm = true, batch = true,
-                  share = true } = {}) {
+                  share = true, pleReader = null } = {}) {
         this.#onEvent = onEvent;
         this.#mtpWanted = mtp;
         this.#keepWarm = warm;
         this.#batch = batch;
         this.#share = share;
+        this.#pleReader = pleReader;
     }
 
     // Test-only: build an Engine around an existing net/router/runner,
@@ -219,6 +227,7 @@ export class Engine {
         this.#net = net;
         this.#router = makeRouter({
             net,
+            ple: () => this.#ple,
             // The scope chats are stored and checked under. Not the invite.
             mesh: room?.historyTag ?? 'global',
             runner: () => this.#runner,
@@ -251,6 +260,11 @@ export class Engine {
             throw err;
         }
         this.#manifest = manifest;
+        if (manifest.ple) {
+            const cfg = makePle(manifest.ple);
+            const base = this.#baseUrl ?? await activeWeights();
+            this.#ple = { cfg, reader: this.#pleReader?.(cfg, base) ?? httpPleReader(base, cfg) };
+        }
         this.#router.eos = manifest.eos_token_id ?? 0;
         this.#router.hybrid = !!dimsFromManifest(manifest).hybrid;
 

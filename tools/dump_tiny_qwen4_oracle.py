@@ -379,7 +379,10 @@ def main():
         with open(f"{oracle}/ngram_ids.json", "w") as f:
             json.dump({"input_ids": ids[0].tolist(),
                        "eos_token_id": int(emb.eos_token_id),
-                       "multipliers": [int(v) for v in emb.layer_multipliers],
+                       # Strings: the multipliers exceed 2^53 and a JSON
+                       # reader's doubles would round them (web/ple.js reads
+                       # them into BigInt).
+                       "multipliers": [str(int(v)) for v in emb.layer_multipliers],
                        "head_offsets": [int(v) for v in emb.ngram_heads_offsets],
                        "head_vocab_sizes": [int(v) for v in emb.ngram_heads_vocab_sizes],
                        "rows": caps["ngram_ids"][0].tolist()}, f, indent=2)

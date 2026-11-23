@@ -1854,6 +1854,53 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
+// --- ple_gate ---
+// The PLE layer's per-stream gate (docs/model.md): for each (row, stream),
+// the dot of the normed key stream with the normed residual stream over H,
+// scaled by 1/sqrt(H), signed-square-rooted (abs clamped at 1e-6, the HF
+// modeling's clamp), through a sigmoid, and multiplied into the shared value
+// row:
+//
+//   out[t, c*H + i] = sigmoid(signsqrt(kn[t,c*H..] . qn[t,c*H..] / sqrt(H)))
+//                     * value[t, i]
+//
+// One workgroup per (row, stream), reduction as hc_norm's.
+// bindings: kn, qn, value, out, u{T,H,C}   dispatch: T*C
+KERNEL.ple_gate = /* wgsl */ `
+struct U { T: u32, H: u32, C: u32, _p: u32 }
+@group(0) @binding(0) var<storage, read>       kn   : array<f32>;
+@group(0) @binding(1) var<storage, read>       qn   : array<f32>;
+@group(0) @binding(2) var<storage, read>       value: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out  : array<f32>;
+@group(0) @binding(4) var<uniform>             u    : U;
+
+var<workgroup> partial: array<f32, 256u>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let c   = wg.x % u.C;
+    let t   = wg.x / u.C;
+    let row = t * u.H * u.C + c * u.H;
+
+    var dot = 0.0;
+    for (var h = lid.x; h < u.H; h += 256u) {
+        dot += kn[row + h] * qn[row + h];
+    }
+    partial[lid.x] = dot;
+    workgroupBarrier();
+    for (var s = 128u; s > 0u; s >>= 1u) {
+        if (lid.x < s) { partial[lid.x] += partial[lid.x + s]; }
+        workgroupBarrier();
+    }
+    let sv = partial[0] / sqrt(f32(u.H));
+    let g  = sqrt(max(abs(sv), 1e-6)) * sign(sv);
+    let gate = 1.0 / (1.0 + exp(-g));
+    for (var h = lid.x; h < u.H; h += 256u) {
+        out[row + h] = gate * value[t * u.H + h];
+    }
+}
+`;
+
 // --- zero_f32 ---
 // a[i] = 0 for i < N: an accumulator cleared inside an open pass, where
 // clearBuffer is not allowed (the MoE combine under hyper-connections).
@@ -2106,8 +2153,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 // `hist[tt - T_past + (K-1)]`. Without `hist`, T_past = 0 and the whole
 // sequence is in `x`.
 // bindings: x, weight, y, u{T,C,K,T_past}[, hist]   dispatch: ceil(C/64), T, 1
-export const causalConv1dSrc = (hasHist = false) =>
-    memoSrc(`causal_conv1d:${hasHist}`, () => /* wgsl */ `
+export const causalConv1dSrc = (hasHist = false, dil = 1) =>
+    memoSrc(`causal_conv1d:${hasHist}:${dil}`, () => /* wgsl */ `
 struct U { T: u32, C: u32, K: u32, T_past: u32 }
 @group(0) @binding(0) var<storage, read>       x      : array<f32>;
 @group(0) @binding(1) var<storage, read>       weight : array<f32>;
@@ -2123,14 +2170,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var acc = 0.0;
     for (var k = 0u; k < u.K; k = k + 1u) {
-        let tt = i32(u.T_past + t) - i32(u.K - 1u) + i32(k);
+        // Tap k reads ${dil === 1 ? 'the row (K-1-k) back' : `${dil} rows apart (the PLE conv's dilation)`}.
+        let tt = i32(u.T_past + t) - i32((u.K - 1u - k) * ${dil}u);
         if (tt >= 0) {
             acc = acc + weight[c * u.K + k] * x[u32(tt) * u.C + c];
         }
 ${hasHist ? `        else {
-            // tt < 0 and tt >= T_past - (K-1) by the loop's bounds, so this
-            // index is in [0, K-2].
-            let hi = tt - i32(u.T_past) + i32(u.K - 1u);
+            // tt < 0 and tt >= T_past - (K-1)*dil by the loop's bounds, so
+            // this index is in [0, (K-1)*dil - 1] of the ring.
+            let hi = tt - i32(u.T_past) + i32((u.K - 1u) * ${dil}u);
             acc = acc + weight[c * u.K + k] * hist[u32(hi) * u.C + c];
         }` : ''}
     }
@@ -3159,6 +3207,14 @@ export function hcExpand(device, pass, src, x, T, H, C) {
     dispatch(pass, p, bg, Math.ceil((T * H * C) / 256), 1, 1, 'hc_expand');
 }
 
+// out[t, c*H+i] = the PLE gate of (row t, stream c) times value[t, i].
+export function pleGate(device, pass, kn, qn, value, out, T, H, C) {
+    const p  = getPipeline(device, KERNEL.ple_gate);
+    const u  = uniform(device, u4(T, H, C));
+    const bg = bind(device, p, [kn, qn, value, out, u]);
+    dispatch(pass, p, bg, T * C, 1, 1, 'ple_gate');
+}
+
 // a[0, N) = 0, inside a pass.
 export function zeroF32(device, pass, a, N) {
     const p  = getPipeline(device, KERNEL.zero_f32);
@@ -3246,8 +3302,9 @@ export function siluMul(device, pass, gate, up, out, N) {
 // out[t,c] = silu of a depthwise causal conv of x over the last K positions,
 // ending at absolute position T_past+t. `hist`, when given, is a [K-1,C] ring
 // holding the K-1 rows just before x's row 0.
-export function causalConv1d(device, pass, x, weight, y, T, C, K, T_past = 0, hist = null) {
-    const p  = getPipeline(device, causalConv1dSrc(!!hist));
+export function causalConv1d(device, pass, x, weight, y, T, C, K, T_past = 0, hist = null,
+                             dil = 1) {
+    const p  = getPipeline(device, causalConv1dSrc(!!hist, dil));
     const u  = uniform(device, u4(T, C, K, T_past));
     const bg = bind(device, p, hist ? [x, weight, y, u, hist] : [x, weight, y, u]);
     dispatch(pass, p, bg, Math.ceil(C / 64), T, 1, 'causal_conv1d');
@@ -3255,9 +3312,9 @@ export function causalConv1d(device, pass, x, weight, y, T, C, K, T_past = 0, hi
 
 // Advance causal_conv1d's [K-1,C] history ring in place past `newRows` (the
 // buffer just passed to causalConv1d as `x`).
-export function updateConvHistory(device, pass, hist, newRows, T_new, C, K) {
+export function updateConvHistory(device, pass, hist, newRows, T_new, C, K, dil = 1) {
     const p  = getPipeline(device, KERNEL.update_conv_history);
-    const u  = uniform(device, u4(T_new, C, K - 1));
+    const u  = uniform(device, u4(T_new, C, (K - 1) * dil));
     const bg = bind(device, p, [hist, newRows, u]);
     dispatch(pass, p, bg, Math.ceil(C / 64), 1, 1, 'update_conv_history');
 }

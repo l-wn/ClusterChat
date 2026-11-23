@@ -449,8 +449,15 @@ Messages are a JSON header plus an optional f16 payload (`net.js`):
 [0..4)          u32 header length
 [4..4+n)        UTF-8 JSON header
 [.. pad to 4)
-[..]            f16 payload (the residual stream, [n, hidden])
+[..]            f16 payload (the residual stream, [n, rowWidth])
 ```
+
+`rowWidth` is `hidden`, or `hidden × hc.count` on a hyper-connection
+checkpoint (qwen4): a wider row just means more fragments of the same shape.
+On such checkpoints a position-0 job also carries `plePrev`, the two tokens
+before its ids — the peer holding the PLE block recomputes that block's
+n-gram rows from the ids and reads them from `ple.bin` next to the weights,
+so the rows themselves never cross the wire (see model.md, PLE). PROTOCOL 4.
 
 The payload is IEEE half precision (`web/f16.js`: round to nearest even,
 values past ±65504 clamped to it). Those two rules decide a reply, so

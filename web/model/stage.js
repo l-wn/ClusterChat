@@ -27,8 +27,8 @@ import { mapRead, KICK_DEFAULT } from './mapkick.js';
 import { sampleFromLogitsRow } from './generate.js';
 import { sampleFromCandidates, candidatesFor, TOPK_MAX } from './sampling.js';
 import { toF16, fromF16 } from '../f16.js';
-import { positions, blockRange, kvRowBytes, rowWidth, PAGE_TOKENS, IDLE_MS, WAIT_MS,
-         LEASE_MS, SNAP_SLOTS, SNAP_EVERY, SPEC_COLS } from '../split.js';
+import { positions, blockRange, kvRowBytes, rowWidth, pleRingBytes, PAGE_TOKENS, IDLE_MS,
+         WAIT_MS, LEASE_MS, SNAP_SLOTS, SNAP_EVERY, SPEC_COLS } from '../split.js';
 
 // The session id a warm-up pass runs under. Peer-minted ids are
 // `${peerId}-${base36}`, so it cannot collide with a chat.
@@ -106,20 +106,13 @@ function makeWarmKernel(device) {
 // A replay layer's buffers (model.js makeReplayLayer).
 const SLOT_BUFS = ['S', 'histQ', 'histK', 'histV', 'linQ', 'linK', 'linV', 'linA', 'linB'];
 
-// One linear_attention block's recurrent state (model.js makeRecurrentState),
-// which is what a shared prefix snapshot holds and what it is copied into.
-const RECUR_BUFS = ['S', 'histQ', 'histK', 'histV'];
-
-// One indexed_attention block's QSA indexer state (model.js makeQsaState).
-// Position-addressed and rewindable, unlike the recurrent state — it needs no
-// clearing on reuse and no replay slots — but per-session all the same, so it
-// rides the same snapshot/adopt/reuse copies.
-const QSA_BUFS = ['rawK', 'pooled'];
-
-// The buffer names of one per-session state entry, whichever kind it is. The
-// copy/clear/destroy loops below take the list from the entry itself, so a
-// new state kind extends QSA_BUFS' pattern instead of forking the loops.
-const stateBufs = (st) => (st.rawK ? QSA_BUFS : RECUR_BUFS);
+// The buffer names of one per-session state entry — a linear_attention
+// block's recurrent state (model.js makeRecurrentState: S + the conv rings,
+// plus the PLE layer's dilated-conv ring), or an indexed_attention block's
+// QSA state (makeQsaState: rawK + pooled). The copy/clear/destroy loops below
+// take the list from the entry itself, so a new state buffer joins them by
+// existing.
+const stateBufs = (st) => Object.keys(st).filter((k) => typeof st[k]?.destroy === 'function');
 
 
 // Thrown by #cacheFor for a job that must wait for a frame. The queue catches
@@ -272,7 +265,10 @@ export class Runner {
                         // of a pass, and the pages that came with them
                         // (#reused). In lockstep `indexed` is one prompt's
                         // worth and `reused` is every other session's.
-                        reused: 0, reusedPages: 0 };
+                        reused: 0, reusedPages: 0,
+                        // n-gram rows injected at the PLE block (16 per
+                        // token on Flash-Next); milestone E's success bar.
+                        pleRows: 0 };
 
         // Speculative decoding's replay slots (see #specSlot()): at most
         // `specSlots` sessions speculate through this Runner's linear_attention
@@ -712,7 +708,7 @@ export class Runner {
     //
     // Refused with `busy` once MAX_QUEUE sessions have jobs queued, or its
     // session has MAX_SESSION_QUEUE. A job waiting for a frame counts.
-    run(h, hidden, want) {
+    run(h, hidden, want, ple = null) {
         const s = h.s;
         const mine = this.pending.get(s) ?? 0;
         if (mine >= MAX_SESSION_QUEUE || (!mine && this.pending.size >= MAX_QUEUE)) {
@@ -722,7 +718,7 @@ export class Runner {
         this.pending.set(s, (this.pending.get(s) ?? 0) + 1);
         this.#keepWarm();
         return new Promise((resolve, reject) => {
-            this.#submit({ h, hidden, want, queuedAt: performance.now(), resolve, reject });
+            this.#submit({ h, hidden, want, ple, queuedAt: performance.now(), resolve, reject });
         }).finally(() => {
             this.activeAt = performance.now();
             this.backlog--;
@@ -1170,7 +1166,7 @@ export class Runner {
             const enc = this.device.createCommandEncoder({ label: 'clear recurrent state' });
             for (const rc of cache.recurrent) {
                 if (!rc) continue;
-                for (const buf of RECUR_BUFS) enc.clearBuffer(rc[buf]);
+                for (const buf of stateBufs(rc)) enc.clearBuffer(rc[buf]);
             }
             this.device.queue.submit([enc.finish()]);
         }
@@ -1595,8 +1591,9 @@ export class Runner {
         for (let i = 0; i < this.blocks; i++) {
             const kind = this.d.layer_types?.[this.blockLo + i] ?? 'full_attention';
             if (kind === 'linear_attention') {
-                layers.push(makeRecurrentState(device, this.d));
-                bytes += recurrentStateBytes(this.d);
+                const ple = this.d.ple?.layer === this.blockLo + i;
+                layers.push(makeRecurrentState(device, this.d, ple));
+                bytes += recurrentStateBytes(this.d) + (ple ? pleRingBytes(this.d) : 0);
             } else if (kind === 'indexed_attention') {
                 layers.push(makeQsaState(device, this.d, frameMax));
                 bytes += qsaStateBytes(this.d, frameMax);
@@ -1830,7 +1827,7 @@ export class Runner {
             const h = job.h;
             const chainFrom = h.fill && ends.get(h.s) === h.past ? h.past : null;
             let plan;
-            try { plan = await this.#prepare(job.h, job.hidden, job.want, chainFrom); } catch (err) {
+            try { plan = await this.#prepare(job.h, job.hidden, job.want, chainFrom, job.ple); } catch (err) {
                 this.#failed(job, err);
                 ends.delete(h.s);
                 continue;
@@ -1888,7 +1885,7 @@ export class Runner {
     // Check a job and get its session ready to run: the cut, the frame, the
     // rows each block holds, the replay slot, the KV pages. Throws before
     // anything changes if the job cannot run. Returns what #pass needs.
-    async #prepare(h, hidden, want, chainFrom = null) {
+    async #prepare(h, hidden, want, chainFrom = null, ple = null) {
         const { d } = this;
         const T = h.n, H = rowWidth(d);
 
@@ -2058,8 +2055,20 @@ export class Runner {
             const m = candidatesFor(optsOf(i), d.vocab);
             M = m === null ? null : Math.max(M, m);
         }
+        // The PLE block's injection needs one n-gram embedding per row
+        // (model.js pleInject), fetched by route.js from the ids. A warm-up
+        // runs on zeros; a replay cannot reach here (route.js refuses a
+        // replay entering below the PLE block, and the enqueuer rebuilds).
+        const pleAt = d.ple ? d.ple.layer + 1 : -1;
+        const needPle = pleAt >= 0 && at <= pleAt && pleAt < to;
+        if (needPle && h.s !== WARMUP && ple?.length !== T * d.ple.embed_dim) {
+            throw new Error(`the PLE block at ${pleAt} needs ${T} n-gram rows `
+                + `(got ${ple?.length ?? 0} values)`);
+        }
         return { h, hidden, T, at, to, first, last, head, filling, spent, gather, verify, drafts,
-                 cache, reset, spec, mtp, fill, sampled, optsOf, M };
+                 cache, reset, spec, mtp, fill, sampled, optsOf, M,
+                 ple: needPle ? (h.s === WARMUP ? new Float32Array(T * d.ple.embed_dim) : ple)
+                              : null };
     }
 
     // Encode, submit and read back one pass for prepared jobs that enter at
@@ -2099,6 +2108,12 @@ export class Runner {
         // command buffer below runs.
         if (gather) device.queue.writeBuffer(this.ids, 0, Float32Array.from(plans.flatMap((p) => p.h.ids)));
         else for (const p of plans) device.queue.writeBuffer(s.x, p.rowOff * RW * F32, p.hidden);
+        for (const p of plans) {
+            if (!p.ple) continue;
+            device.queue.writeBuffer(s.pleRows, p.rowOff * d.ple.embed_dim * F32, p.ple);
+            if (p.h.s !== WARMUP) this.counts.pleRows += p.T * (d.ple.ngram_size - 1)
+                * d.ple.heads_per_ngram;
+        }
 
         // GPU timing requested by the enqueuer (gpuprof.js). Not for a replay
         // or a warm-up: neither produces a token. A job asking for it runs
@@ -2115,7 +2130,7 @@ export class Runner {
         // `past` 0 (see #checkFed), before the pass that reads it.
         for (const p of plans) {
             for (const rc of p.reset) {
-                for (const buf of [rc.S, rc.histQ, rc.histK, rc.histV]) enc.clearBuffer(buf);
+                for (const buf of stateBufs(rc)) enc.clearBuffer(rc[buf]);
             }
         }
         // One compute pass for the whole hop — except at a layer whose

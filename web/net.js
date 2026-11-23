@@ -167,10 +167,10 @@ export function fragment(buf, limit = WIRE_DEFAULT, id = 0) {
 }
 
 // The largest message reassemble() will build. The largest valid one is a
-// T_MAX prefill chunk of T_MAX * rowWidth * 2 bytes (plus a PLE row section
-// on a qwen4 checkpoint): about 1.3 MB on the 27B model, ~5.5 MB on
-// Flash-Next's four streams. The limit stops a peer claiming a huge fragment
-// count to make this tab buffer everything that follows.
+// T_MAX prefill chunk of T_MAX * rowWidth * 2 bytes: about 1.3 MB on the 27B
+// model, ~5.2 MB on Flash-Next's four streams. The limit stops a peer
+// claiming a huge fragment count to make this tab buffer everything that
+// follows.
 export const MAX_MESSAGE = 32 * 1024 * 1024;
 
 // The receiving half. `state` is one plain object per link, owned by #attach.

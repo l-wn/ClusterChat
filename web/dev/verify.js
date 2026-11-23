@@ -20,6 +20,8 @@ import { F32, readF32, uploadF32, rmsnorm, matmulNobias, gatherEmbedNoPos, withP
          kvRowWords, dequantKV } from '../model/kernels.js';
 import { block, makeCache, makeScratch, embedExpand, endNorm } from '../model/model.js';
 import { rowWidth } from '../split.js';
+import { makePle, pleRowIds, fetchPleRows, plePrevOf, httpPleReader } from '../ple.js';
+import { fromF16 } from '../f16.js';
 import { loadNpy } from './npy.js';
 import { generate } from '../model/generate.js';
 import { decode } from '../model/tokenizer.js';
@@ -150,6 +152,10 @@ const kvTol = (want, tol) => {
 // Runs every stage and returns { rows, ok }. `w` must be the real loaded weights.
 export async function verifyAgainstOracle(device, d, w, oracle,
                                           { maxDecodeSteps = 20, dtype = 'f32' } = {}) {
+    if (d.ple) {
+        throw new Error('a PLE checkpoint verifies with the streaming verifier '
+            + '(?stream=1), which can reach its n-gram table');
+    }
     const r = makeReporter();
     const TOL = dtype === 'q8' ? TOL_Q8 : TOL_F32;
     const H = d.hidden, D = d.head_dim, RW = rowWidth(d);
@@ -372,6 +378,18 @@ export async function verifyAgainstOracleStreaming(device, { baseUrl, manifest, 
         }
     };
 
+    // The PLE block's injection rows, as the mesh's PLE holder computes
+    // them (web/ple.js): hashed from the ids, fetched from ple.bin next to
+    // the weights, dequantized to the f16 bits the engine would inject.
+    const pleCfg = d.ple ? makePle(d.ple) : null;
+    const pleReader = pleCfg ? httpPleReader(baseUrl, pleCfg) : null;
+    const pleUp = async (runIds, p1, p2) => {
+        const { rows } = pleRowIds(pleCfg, runIds, p1, p2);
+        device.queue.writeBuffer(s.pleRows, 0,
+            fromF16(await fetchPleRows(pleCfg, pleReader, rows)));
+    };
+    if (pleCfg) await pleUp(ids);
+
     // --- 1. embedding ---
     progress('embedding…');
     run('embed', (pass) => gatherEmbedNoPos(device, pass, idsBuf, w.wte, d.hc ? s.h : s.x, T, H));
@@ -468,6 +486,11 @@ export async function verifyAgainstOracleStreaming(device, { baseUrl, manifest, 
     let T_past = T;
     for (let step = 1; step < want.length; step++) {
         progress(`decode step ${step}/${want.length - 1}`);
+        if (pleCfg) {
+            const all = [...ids, ...gen];
+            await pleUp([all[all.length - 1]],
+                        ...plePrevOf(pleCfg, all[all.length - 2], all[all.length - 3]));
+        }
         const tokBuf = uploadF32(device, Float32Array.from([gen[gen.length - 1]]));
         run('embed-step', (pass) => (d.hc
             ? embedExpand(device, pass, d, w, s, tokBuf, 1)

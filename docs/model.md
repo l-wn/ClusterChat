@@ -247,6 +247,59 @@ Weight-format detail: a MoE block's routed tables live in their own
 manifest's `experts` section. The resident loader re-stacks records into the
 kernels' tables; the offload tiers read one expert as one contiguous record.
 
+## qwen4_exp (Qwen 4 / Flash-Next): QSA, hyper-connections, PLE
+
+Three features on top of the hybrid MoE layout, each keyed off manifest
+fields, never a model name.
+
+**QSA (`indexed_attention` layers, manifest `indexer`).** The gated
+full-attention block plus a sparse selection: a tiny MQA indexer projects
+each token to `n_heads` query heads and one raw key (`indexer_qk_proj`, one
+matmul). Raw keys are cached per position (`rawK`, f16); each complete block
+of `ratio` positions is pooled — f32 mean, k-norm, roped at the block's first
+position (`qsa_pool`). A row's block score is `sum over heads of
+relu(q · k) / sqrt(D)` (`qsa_score`), and the top `budget/ratio` blocks —
+f32-bit keys, −0/NaN flushed to 0, ties to the lower block id (`qsa_select`)
+— plus the incomplete tail become the row's selection list. Attention then
+runs the same three kernels in their gather variants over the list. While
+`past + T ≤ budget + ratio − 1` the selection would name everything and the
+layer runs dense, which the gather-over-full-list bitwise test makes exact.
+`rawK`/`pooled` are per-session but position-addressed: rewinds overwrite,
+stale rows above the position are never read, speculation needs no replay;
+adoption copies them from the same snapshots the recurrent state uses.
+
+**Hyper-connections (manifest `hc`).** The residual stream is `hc.count`
+parallel streams laid end to end: one row is `rowWidth = hidden × count`
+values, on the wire too. There are no per-block norms; each block site runs
+
+```
+xn    = hc_norm(x)                       # grouped RMSNorm, one scale per stream
+gate  = xn @ down^T → silu(·/C) → @ up^T # the lowrank sandwich
+h     = mean over streams of sigmoid(gate) ⊙ xn      # hc_mix: the block input
+inj   = xn @ inject^T                    # [T, C]
+...the block on h...
+x    += out ⊗ 2·sigmoid(inj/C)           # hc_write, into every stream
+```
+
+The embedding replicates into the streams (`hc_expand`); the collapse before
+the head is the same site without inject (the manifest's mixer trio in
+client.bin, in place of `norm`). `blockRound` rounds the whole wide row, so
+the f16 boundary contract covers every stream.
+
+**PLE (manifest `ple`).** The n-gram lookup embedding: each token's
+`(ngram−1) × heads_per_ngram` table rows depend only on token ids, so the
+peer holding the PLE block recomputes them from the job's ids (web/ple.js —
+a u64 XOR-of-products hash in BigInt, predecessors cut at EOS) and fetches
+them from `ple.bin` by row offset (HTTP ranges, or the CLI's fs reader). The
+rows never cross the wire; indexed pages stay a pure function of the
+hash-verified ids and the table the checkpoint names (both in the page key's
+salt). A `plePrev` header field carries the two tokens before a hashless
+job's ids (decode, adoption); a hash-verified chunk's come from the chain
+itself. The injection, before the layer's attention site: a per-stream key
+and shared value projection, the `ple_gate` dot-sigmoid, and a dilated
+depthwise conv whose `(K−1)·dilation`-row ring is per-session recurrent
+state beside the layer's GDN rings.
+
 ## Gated DeltaNet block (Qwen3.8-27B linear attention)
 
 No KV cache: each session carries a fixed-size recurrent state per layer,
@@ -397,6 +450,11 @@ dispatch shape:
 | `moe_route` | per-row top-K experts + combine weights, order-total (MoE FFN above) |
 | `moe_gus`, `moe_dnc` | the routed experts' SwiGLU, and down + weighted combine + residual add; f32 and q8 builds |
 | `sigmoid_scale_add` | `out[t] += sigmoid(g[t]) * y[t]`: the shared expert's gate |
+| `qsa_prep`, `qsa_pool`, `qsa_score`, `qsa_select` | the QSA indexer: roped queries + f16 raw keys, 4:1 pooled keys, relu-sum block scores, the order-total budgeted selection |
+| `qk_scores_gqa`/`causal_softmax`/`attn_av_gqa` `sel` variants | the same attention over a row's selection list; a full list reproduces the dense bits |
+| `hc_norm`, `silu_scale`, `hc_mix`, `hc_write`, `hc_expand` | hyper-connections: the grouped norm, lowrank gate, stream mix, gated stream write, embedding expand |
+| `ple_gate` | the PLE per-stream gate times the shared value |
+| `zero_f32` | an accumulator cleared inside a pass (the MoE combine under hc) |
 
 ## Verification
 

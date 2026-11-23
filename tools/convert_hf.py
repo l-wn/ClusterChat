@@ -292,12 +292,13 @@ def moe_ffn_suffixes(cfg, m, stacked=False):
 DENSE_FFN_SUFFIXES = {"mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight"}
 
 
-def moe_ffn_tensors(sd, i, cfg, m, plus_one):
+def moe_ffn_tensors(sd, i, cfg, m, plus_one, prefix=None):
     """One MoE layer's resident FFN tensors: the router (with the shared
     expert's gate row appended when gated, so the loader's one matmul scores
     both) and the shared expert's projections. The routed expert tables go to
-    the experts file (expert_tensors), not here."""
-    p = f"model.layers.{i}"
+    the experts file (expert_tensors), not here. `prefix` names a layer
+    outside the stack (the qwen4 MTP head's)."""
+    p = prefix or f"model.layers.{i}"
     router = f32(sd[f"{p}.mlp.gate.weight"])
     out = []
     if m["shared_inter"]:
@@ -317,12 +318,13 @@ def sd_slice(sd, key, e):
     return sd.slice(key, e) if hasattr(sd, "slice") else sd[key][e]
 
 
-def expert_tensors(sd, i, e):
+def expert_tensors(sd, i, e, prefix=None):
     """One routed expert's three tables, in the record's slice order. Handles
     both source layouts: per-expert nn.Linear modules (hub checkpoints), and
     stacked fused tensors (transformers 5 state dicts: gate_up_proj
-    [nExp, 2*inter, H] with the gate rows first, down_proj [nExp, H, inter])."""
-    p = f"model.layers.{i}.mlp.experts"
+    [nExp, 2*inter, H] with the gate rows first, down_proj [nExp, H, inter]).
+    `prefix` names a layer outside the stack (the qwen4 MTP head's)."""
+    p = f"{prefix or f'model.layers.{i}'}.mlp.experts"
     if f"{p}.{e}.gate_proj.weight" in sd:
         pe = f"{p}.{e}"
         return [
@@ -387,6 +389,88 @@ def indexer_tensors(sd, i, prefix=None):
         ("indexer_q_norm", f32(sd[f"{q}.q_layernorm.weight"]) + 1.0),
         ("indexer_k_norm", f32(sd[f"{q}.k_layernorm.weight"]) + 1.0),
     ]
+
+
+# q8 group along a PLE table row. Narrower than Q8_GROUP because a row is 160
+# values and the group must divide it; the table is dequantized on the CPU
+# (web/ple.js), so the GPU kernels' group-64 assumption does not apply.
+PLE_GROUP = 32
+
+
+def _splitmix64(value):
+    """modeling_qwen4_exp.py's seed hash, for the multiplier cross-check."""
+    mask = (1 << 64) - 1
+    value = (value + 0x9E3779B97F4A7C15) & mask
+    value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & mask
+    value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & mask
+    return (value ^ (value >> 31)) & mask
+
+
+def ple_expected_multipliers(cfg, ple_layer_index=0):
+    """The multipliers the config's seed generates. The checkpoint's own
+    buffers are the source of truth (they are what trained); these only catch
+    a buffer misread, since a silent mismatch would hash every token to the
+    wrong rows and no later check would notice."""
+    mask = (1 << 64) - 1
+    half = max(1, ((1 << 63) - 1) // max(cfg.vocab_size, 1) // 2)
+    base = getattr(cfg, "seed", 1234) + 10007 * ple_layer_index
+    return [2 * (_splitmix64((base + 0x9E3779B97F4A7C15 * (i + 1)) & mask) % half) + 1
+            for i in range(cfg.ngram_size)]
+
+
+def pack_ple_file(out_dir, sd, i, ple, dtype):
+    """Write ple.bin — the n-gram lookup table, one fixed-size row record per
+    row — and return the manifest's `ple` section. Never uploaded to a GPU:
+    the enqueuer (web/ple.js, cli/ple.js) reads single rows by offset and
+    dequantizes on the CPU, so the record is just the row in the build's
+    dtype (q8: width int8 then one f32 scale per PLE_GROUP values).
+
+    The hash parameters ship as buffers on the checkpoint and are copied into
+    the manifest — as strings for the multipliers, which exceed 2^53 and
+    would lose bits in any JSON reader's doubles. The table itself may be a
+    single tensor (a small save_pretrained checkpoint) or split_ngram_parts
+    shards, concatenated in index order (transformers' own load rule).
+    """
+    p = f"model.layers.{i}.ple.ple_embedding"
+    mult = [int(v) for v in sd[f"{p}.layer_multipliers"]]
+    offsets = [int(v) for v in sd[f"{p}.ngram_heads_offsets"]]
+    vocab = [int(v) for v in sd[f"{p}.ngram_heads_vocab_sizes"]]
+    shards = sorted((k for k in sd if k.startswith(f"{p}.ngram_embedding.shard_")),
+                    key=lambda k: int(k.rsplit("_", 1)[1].split(".")[0]))
+    keys = shards or [f"{p}.ngram_embedding.weight"]
+
+    rows = 0
+    width = None
+    filename = "ple.bin"
+    with open(f"{out_dir}/{filename}", "wb") as f:
+        for key in keys:
+            arr = f32(sd[key])
+            width = arr.shape[1] if width is None else width
+            if arr.shape[1] != width:
+                raise ValueError(f"{key}: row width {arr.shape[1]}, expected {width}")
+            rows += arr.shape[0]
+            if dtype == "q8":
+                q, scale = quantize_q8(arr, group=PLE_GROUP)
+                # Interleave per row: the readers fetch one record at a time.
+                rec = np.concatenate(
+                    [q.view(np.uint8), scale.astype("<f4").view(np.uint8)], axis=1)
+                f.write(np.ascontiguousarray(rec).tobytes())
+            else:
+                f.write(np.ascontiguousarray(cast(arr, dtype)).tobytes())
+    row_bytes = width + 4 * width // PLE_GROUP if dtype == "q8" \
+        else width * (2 if dtype == "f16" else 4)
+    print(f"  {filename}: {rows} rows of {width}, {rows * row_bytes / 1e6:.2f} MB as {dtype}")
+    return {
+        "file": filename,
+        "rows": rows,
+        "width": width,
+        "dtype": dtype,
+        **({"group": PLE_GROUP} if dtype == "q8" else {}),
+        "multipliers": [str(v) for v in mult],
+        "head_offsets": offsets,
+        "head_vocab_sizes": vocab,
+        "layer": i,
+    }
 
 
 def ple_layer_tensors(sd, i):
@@ -643,6 +727,39 @@ def mtp_tensors(sd, cfg, embed, lm_head, draft_vocab=MTP_DRAFT_VOCAB):
     ]
 
 
+def qwen4_mtp_tensors(sd, cfg, embed, lm_head, draft_vocab=MTP_DRAFT_VOCAB):
+    """The qwen4 MTP head's resident tensors: a full qwen4 block (gated
+    attention + indexer + hyper-connection sites + the MoE's router and
+    shared expert) under the mtp.layers.0 prefix, the fc halves (already
+    split on this family), its own stream mixer in place of mtp.norm, and
+    the truncated draft tables. The routed experts go to mtp.experts.bin
+    (pack_expert_file), like any MoE layer's.
+
+    Converted so the ~335 GB BF16 checkpoint can be deleted after conversion
+    without losing the head; the runtime does not load it yet (speculation is
+    off for hc/ple checkpoints — a GPU draft chain cannot get PLE rows)."""
+    H = cfg.hidden_size
+    p = "mtp.layers.0"
+    m = moe_dims(cfg)
+    v = min(draft_vocab, embed.shape[0])
+    q = "mtp.hyper_connection_mixer"
+    return [
+        ("enorm", f32(sd["mtp.pre_fc_norm_embedding.weight"]) + 1.0),
+        ("hnorm", f32(sd["mtp.pre_fc_norm_hidden.weight"]) + 1.0),
+        ("fc_e", f32(sd["mtp.fc_embedding.weight"])),
+        ("fc_h", f32(sd["mtp.fc_hidden.weight"])),
+        *full_attn_layer_tensors(sd, 0, cfg, prefix=p, ffn=False, norms=False),
+        *indexer_tensors(sd, 0, prefix=p),
+        *hc_site_tensors(sd, 0, prefix=p),
+        *moe_ffn_tensors(sd, 0, cfg, m, plus_one=True, prefix=p),
+        ("mixer_norm", f32(sd[f"{q}.hc_norm.weight"]) + 1.0),
+        ("mixer_down", f32(sd[f"{q}.input_mix_weight_down.weight"])),
+        ("mixer_up",   f32(sd[f"{q}.input_mix_weight_up.weight"])),
+        ("embed_draft", np.ascontiguousarray(embed[:v])),
+        ("head_draft", np.ascontiguousarray(lm_head[:v])),
+    ]
+
+
 class Shards:
     """Tensors read one at a time from a checkpoint's safetensors shards, by
     name. Originally for the MTP head; --stream drives the whole conversion
@@ -730,27 +847,38 @@ def export_mtp(model, out_dir, dtype, draft_vocab, embed=None, lm_head=None):
         print("  no MTP head in this checkpoint")
         return None
     sd = Shards(model)
-    if "mtp.fc.weight" not in sd and "mtp.fc_embedding.weight" in sd:
-        # qwen4_exp's MTP is a full mini-stack (indexer + hyper-connections +
-        # its own MoE), not the single fused-fc layer below.
-        print("  qwen4-style MTP head: converted by the qwen4 path (D6), skipped here")
-        return None
+    qwen4 = "mtp.fc.weight" not in sd and "mtp.fc_embedding.weight" in sd
     if embed is None:
         key = next(k for k in ("model.language_model.embed_tokens.weight",
                                "model.embed_tokens.weight") if k in sd)
         embed = f32(sd[key])
     if lm_head is None:
         lm_head = f32(sd["lm_head.weight"]) if "lm_head.weight" in sd else embed
-    tensors = mtp_tensors(sd, cfg, embed, lm_head, draft_vocab)
+    tensors = (qwen4_mtp_tensors if qwen4 else mtp_tensors)(
+        sd, cfg, embed, lm_head, draft_vocab)
     raw = {n: float(np.abs(a - 1.0).mean()) for n, a in tensors if n in ("enorm", "hnorm", "mtp_norm")}
     print(f"  MTP norms, mean |w| after +1 minus 1: {raw}")
     print("Packing mtp.bin...")
-    entries = pack_file(out_dir, "mtp.bin", tensors, dtype)
+    entries = pack_file(out_dir, "mtp.bin", tensors, dtype,
+                        force_f32=FORCE_F32_NAMES | {"router"})
     path = f"{out_dir}/manifest.json"
     with open(path) as f:
         manifest = json.load(f)
     manifest["files"]["mtp.bin"] = entries
-    manifest["mtp"] = {"file": "mtp.bin", "draft_vocab": int(min(draft_vocab, embed.shape[0]))}
+    manifest["mtp"] = {"file": "mtp.bin", "draft_vocab": int(min(draft_vocab, embed.shape[0])),
+                       **({"qwen4": True} if qwen4 else {})}
+    if qwen4:
+        # The head's routed experts, in the same record file format as a
+        # block's, so a future loader can treat it as one more MoE layer.
+        m = moe_dims(cfg)
+        print("Packing mtp.experts.bin...")
+        manifest.setdefault("experts", {})["mtp"] = pack_expert_file(
+            out_dir, "mtp.experts.bin",
+            (expert_tensors(sd, 0, e, prefix="mtp.layers.0") for e in range(m["n_exp"])),
+            dtype)
+        if isinstance(sd, Shards):
+            sd.consume("mtp.layers.0.mlp.experts.gate_up_proj")
+            sd.consume("mtp.layers.0.mlp.experts.down_proj")
     with open(path, "w") as f:
         json.dump(manifest, f, indent=2)
     print(f"  added mtp to {path}")
@@ -1536,6 +1664,35 @@ def main():
                 sd.consume(f"model.layers.{i}.mlp.experts.down_proj")
         if i in verify_block_idxs:
             packed[filename] = dict(tensors)
+
+    # --- The PLE n-gram table ---
+    # Packed after the blocks (its projections rode in the block file above).
+    # NOT in manifest["files"]: split.js's storedBytes sums those into block
+    # pricing, and the table is never uploaded to a GPU — it stays in weights/
+    # for the enqueuer's row reads.
+    if ple:
+        if len(ple["layers"]) != 1:
+            sys.exit(f"ple_layer_ids names {len(ple['layers'])} layers; one is supported")
+        li = ple["layers"][0]
+        print(f"Packing ple.bin (the n-gram table at block {li})...")
+        section = pack_ple_file(out_dir, sd, li, ple, args.dtype)
+        expect = ple_expected_multipliers(cfg)
+        got = [int(v) for v in section["multipliers"]]
+        if got != expect:
+            sys.exit(f"ple.layer_multipliers {got} differ from the seed's {expect}: "
+                     f"a misread buffer would hash every token to the wrong rows")
+        eos = cfg.eos_token_id
+        manifest["ple"] = {
+            **section,
+            "ngram_size": ple["ngram"],
+            "heads_per_ngram": ple["per_ngram"],
+            "embed_dim": ple["dim"],
+            "conv_kernel": ple["conv"],
+            # The PLE conv is dilated by the n-gram order (HF: conv_dilation
+            # = ngram_size).
+            "dilation": ple["ngram"],
+            "eos_token_id": eos[0] if isinstance(eos, (list, tuple)) else eos,
+        }
 
     with open(f"{out_dir}/manifest.json", "w") as f:
         json.dump(manifest, f, indent=2)
