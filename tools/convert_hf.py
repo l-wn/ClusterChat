@@ -830,8 +830,14 @@ class Shards:
         self.left[shard] -= 1
         if self.left[shard] <= 0:
             self.handles.pop(shard, None)
+            path = os.path.join(self.path, shard)
             try:
-                os.remove(os.path.join(self.path, shard))
+                # The HF hub cache stores shards as symlinks into its blob
+                # dir; removing only the link would free nothing while
+                # claiming to, so the blob goes first.
+                if os.path.islink(path):
+                    os.remove(os.path.realpath(path))
+                os.remove(path)
                 print(f"  freed {shard}")
             except OSError as e:
                 print(f"  could not delete {shard}: {e}")
@@ -1158,6 +1164,7 @@ NUMPY_DTYPE = {"f32": np.float32, "f16": np.float16}
 # quarter of f32 and half of f16. q8 also needs no `shader-f16` feature, so it
 # runs on GPUs that cannot read f16.
 Q8_GROUP = 64
+Q8_PACK_ROWS = 8192  # rows quantized per chunk in pack_file, bounding temporaries
 
 
 def quantize_q8(arr, group=Q8_GROUP):
@@ -1282,21 +1289,31 @@ def pack_file(out_dir, filename, tensors, dtype="f32", force_f32=frozenset()):
             per_tensor = "f32" if (dtype == "q8" and (arr.ndim < 2 or name in force_f32)) else dtype
 
             if per_tensor == "q8":
-                q, scale = quantize_q8(arr)
-                worst = max(worst, q8_error(arr, q, scale))
-                f.write(np.ascontiguousarray(q).tobytes())
+                # In row chunks: groups run along K, so rows quantize
+                # independently and the bytes are identical, but whole-tensor
+                # quantization makes several full-size f32 temporaries, which
+                # on a 250k-vocab wte/lm_head (~2.5 GB each) OOMed a 16 GB box.
+                qsize, scales = 0, []
+                for lo in range(0, arr.shape[0], Q8_PACK_ROWS):
+                    rows = arr[lo:lo + Q8_PACK_ROWS]
+                    q, scale = quantize_q8(rows)
+                    worst = max(worst, q8_error(rows, q, scale))
+                    f.write(q.tobytes())
+                    qsize += q.nbytes
+                    scales.append(scale)
+                scale = np.concatenate(scales)
                 entry = {
                     "name": name,
                     "shape": list(arr.shape),
                     "offset": offset,
-                    "size": q.nbytes,
+                    "size": qsize,
                     "dtype": "q8",
                     "group": Q8_GROUP,
-                    "scales_offset": offset + q.nbytes,
+                    "scales_offset": offset + qsize,
                     "scales_size": scale.nbytes,
                 }
                 f.write(np.ascontiguousarray(scale).tobytes())
-                offset += q.nbytes + scale.nbytes
+                offset += qsize + scale.nbytes
             else:
                 out = cast(arr, per_tensor)
                 out = np.ascontiguousarray(out)
@@ -1356,7 +1373,11 @@ def main():
     n_head = cfg.num_attention_heads
     n_kv_head = getattr(cfg, "num_key_value_heads", None) or n_head
     head_dim = getattr(cfg, "head_dim", None) or hidden // n_head
-    ffn = cfg.intermediate_size
+    # qwen4_exp's text config has no dense intermediate_size: every layer's
+    # FFN is routed. 0 keeps the manifest field numeric, and nothing reads it
+    # when every layer is MoE (model.js sizes FFN scratch off the larger of
+    # ffn and the shared expert).
+    ffn = getattr(cfg, "intermediate_size", None)
     vocab = cfg.vocab_size
     theta, rope_type, rope = rope_settings(cfg)
     tied = bool(getattr(cfg, "tie_word_embeddings", False))
@@ -1369,6 +1390,10 @@ def main():
     n_full = n_layer - n_lin if hybrid else 0
     moe = moe_dims(cfg)
     moe_set = set(moe_layer_set(cfg, n_layer)) if moe else set()
+    if ffn is None:
+        if moe_set != set(range(n_layer)):
+            sys.exit("config has no intermediate_size, but not every layer's FFN is MoE")
+        ffn = 0
     hc = hc_dims(cfg)
     indexer = indexer_dims(cfg)
     ple = ple_dims(cfg)
@@ -1568,6 +1593,14 @@ def main():
     # The two sampled experts of the first MoE block, captured as they are
     # packed: with --delete-shards the source may be gone by verify time.
     packed_experts = {}
+    # Verify compares a row prefix, not whole tensors: q8 scales are per row,
+    # so deeper rows add no failure mode the prefix misses, and the full
+    # wte/lm_head (~2.5 GB f32 each at vocab 248320) would otherwise sit in
+    # RAM until the verify step. Copies, because a numpy slice pins its base.
+    VERIFY_ROWS = 8192
+
+    def keep(tensors):
+        return {n: np.ascontiguousarray(a[:VERIFY_ROWS]) for n, a in tensors}
     if hc:
         # No model.norm: the stream collapse before the head is the top-level
         # hyper_connection_mixer (grouped norm + lowrank mix, no inject row).
@@ -1587,8 +1620,12 @@ def main():
             ("norm", norm_arr),
         ]
     if not args.no_verify:
-        packed["client.bin"] = dict(client)
+        packed["client.bin"] = keep(client)
     manifest["files"]["client.bin"] = pack_file(out_dir, "client.bin", client, args.dtype)
+    # The MTP head below reads only the first draft_vocab embedding rows;
+    # keeping that prefix (a copy) frees the full table with `client`.
+    wte_draft = np.ascontiguousarray(dict(client)["wte"][:args.mtp_vocab]) if hybrid else None
+    del client
 
     # An untied lm_head gets its own file and is not appended to client.bin.
     # On a large-vocab checkpoint wte and lm_head together can exceed the
@@ -1598,8 +1635,13 @@ def main():
         print("Packing lm_head.bin...")
         lm_head = [("lm_head", f32(sd["lm_head.weight"]))]
         if not args.no_verify:
-            packed["lm_head.bin"] = dict(lm_head)
+            packed["lm_head.bin"] = keep(lm_head)
         manifest["files"]["lm_head.bin"] = pack_file(out_dir, "lm_head.bin", lm_head, args.dtype)
+        # Taken now because lm_head.weight's shard may be gone by the MTP
+        # step: --delete-shards frees a shard at its last read, and this
+        # checkpoint stores lm_head.weight alone in one.
+        head_draft = np.ascontiguousarray(dict(lm_head)["lm_head"][:args.mtp_vocab]) if hybrid else None
+        del lm_head
 
     # --- Per-block weights ---
     # The router stays f32 like conv1d: small, and quantization noise near a
@@ -1663,7 +1705,7 @@ def main():
                 sd.consume(f"model.layers.{i}.mlp.experts.gate_up_proj")
                 sd.consume(f"model.layers.{i}.mlp.experts.down_proj")
         if i in verify_block_idxs:
-            packed[filename] = dict(tensors)
+            packed[filename] = keep(tensors)
 
     # --- The PLE n-gram table ---
     # Packed after the blocks (its projections rode in the block file above).
@@ -1700,9 +1742,8 @@ def main():
 
     # --- The MTP draft head, read from the shards (sd has no mtp.* tensors) ---
     if hybrid:
-        wte = dict(client)["wte"]
-        export_mtp(args.model, out_dir, args.dtype, args.mtp_vocab, embed=wte,
-                   lm_head=wte if tied else f32(sd["lm_head.weight"]))
+        export_mtp(args.model, out_dir, args.dtype, args.mtp_vocab, embed=wte_draft,
+                   lm_head=wte_draft if tied else head_draft)
         with open(f"{out_dir}/manifest.json") as f:
             manifest = json.load(f)
 
@@ -1813,7 +1854,7 @@ def main():
         # a loose absolute threshold would not catch it.
         worst = 0.0
         for fname, tname in checks:
-            loaded = reload(fname, tname)
+            loaded = reload(fname, tname)[:VERIFY_ROWS]
             orig = packed[fname][tname]
             entry_dtype = next(e for e in manifest["files"][fname]
                                if e["name"] == tname).get("dtype", args.dtype)
