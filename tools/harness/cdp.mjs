@@ -21,15 +21,34 @@ import { join, delimiter } from 'node:path';
 import WebSocket from 'ws';
 
 // Headless WebGPU on Linux needs Vulkan through ANGLE and the GPU sandbox
-// disabled. `--headless=new` is the headless mode with WebGPU.
+// disabled. `--headless=new` is the headless mode with WebGPU — the default,
+// and what the test suite and a laptop with a working headless adapter use.
+//
+// But some GPU drivers do not expose VK_EXT_headless_surface, the window-
+// surface instance extension Chrome's headless GPU process requires to bring
+// up Vulkan. Without it vkCreateInstance fails with -7
+// (VK_ERROR_EXTENSION_NOT_PRESENT) and Chrome silently falls back to its
+// bundled CPU SwiftShader — reported as the "google/swiftshader" adapter,
+// correct but ~100x too slow, which the live drivers' adapter assertion
+// rejects. nvidia's 590.x driver on a rented box is exactly this case: it
+// offers VK_KHR_xcb_surface but not the headless one. Set CHROME_X11=1 and
+// run under a virtual framebuffer (`xvfb-run -a`): Chrome drops --headless,
+// uses the X11 ozone platform and the xcb surface the driver does provide,
+// and WebGPU gets the real GPU. See docs/runbook-flash-next.md.
+const X11 = !!process.env.CHROME_X11;
 const FLAGS = [
-    '--headless=new',
+    ...(X11 ? ['--ozone-platform=x11'] : ['--headless=new']),
     '--no-sandbox',
     '--disable-gpu-sandbox',
     '--enable-unsafe-webgpu',
     '--enable-features=Vulkan',
     '--use-angle=vulkan',
     '--ignore-gpu-blocklist',
+    // Forbid the CPU SwiftShader fallback so a GPU that fails to initialise is
+    // a loud boot error (with the Vulkan reason on Chrome's stderr) instead of
+    // a run that is silently ~100x too slow. The live drivers assert the
+    // adapter is nvidia for the same reason.
+    '--disable-software-rasterizer',
     // A hundred spectator tabs are a hundred renderers, and Chrome throttles
     // every tab that is not visible: timers are clamped to once a second,
     // which makes a peer waiting on a job look hung. All three flags are
