@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>ClusterChat · coding agents demo</title>
+<!-- The coding-agent version of the landing page's demo, rendered to
+     docs/img/agents.gif by render.mjs. Scripted, never the real model: the
+     tasks are the ones tools/cli.opencode.mjs benchmarks. Open it from disk to
+     watch it play; ?t=12000 shows one still frame. -->
+<link rel="stylesheet" href="../../site/tokens.css" />
+<link rel="stylesheet" href="../../site/site.css" />
+<link rel="stylesheet" href="term.css" />
+<style>
+  body { margin: 0; background: var(--surface); width: 1152px; }
+  .stage { padding: 24px; }
+
+  .demo-top { grid-template-columns: auto minmax(0, 1fr) auto auto; }
+  .dspeed { font: 500 var(--t-xs)/1 var(--mono); text-transform: uppercase; letter-spacing: .06em;
+            color: var(--muted); border: 1px solid var(--rule-strong); border-radius: var(--r); padding: 6px 8px; }
+
+  /* The four GPUs: a compact strip of the landing demo's windows. */
+  .gpus { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; background: var(--rule);
+          border: 1px solid var(--ink); border-bottom: 0; border-top-color: var(--rule); }
+  .gpu { background: var(--bg); transition: none; }
+  .gpu .dframe-bar { padding: 9px 14px 0; border: 0; }
+  .gpu .dframe-hold { border: 0; padding: 8px 14px 11px; }
+  .gpu.waiting { opacity: .25; }
+  .gpu.closed { opacity: .35; filter: grayscale(1); background: var(--surface); }
+
+  /* The four terminals, each a developer's laptop with no GPU to speak of. */
+  .terms { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; background: #26282c;
+           border: 1px solid var(--ink); border-radius: 0 0 var(--r-lg) var(--r-lg); overflow: hidden; }
+  .demo figcaption { margin-top: 18px; }
+  .demo-captions li { transition: none; }
+  * { transition: none !important; animation: none !important; }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <figure class="demo" id="demo">
+      <div class="demo-top">
+        <span class="label">Cluster</span>
+        <div class="dcells" id="demoCells"></div>
+        <span class="dflag" id="demoFlag" data-state="busy">Needs 27 GB</span>
+        <span class="dspeed">Sped up</span>
+      </div>
+      <div class="gpus" id="gpus"></div>
+      <div class="terms" id="terms"></div>
+      <figcaption>
+        <ol class="demo-captions" id="demoCaptions">
+          <li data-n="01">Four computers lend their GPUs. Together they hold a 27B model none of them could run alone.</li>
+          <li data-n="02">Four developers point their coding agents at it with one command: npx clusterchat connect.</li>
+          <li data-n="03">opencode and Claude Code read, edit and run tests at the same time, on the same model.</li>
+          <li data-n="04">Ana closes her laptop. Her pieces were already held elsewhere, so every agent keeps going.</li>
+        </ol>
+      </figcaption>
+    </figure>
+  </div>
+  <script src="term.js"></script>
+  <script src="agents.js"></script>
+</body>
+</html>

@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>ClusterChat · chats and coding agents demo</title>
+<!-- The landing page's demo with two of the four people running coding
+     agents, rendered to docs/img/demo-agents.gif by
+     `render.mjs --page mixed.html`. Scripted, never the real model. Open it
+     from disk to watch it play; ?t=12000 shows one still frame. -->
+<link rel="stylesheet" href="../../site/tokens.css" />
+<link rel="stylesheet" href="../../site/site.css" />
+<link rel="stylesheet" href="term.css" />
+<style>
+  body { margin: 0; background: var(--surface); width: 1152px; }
+  .stage { padding: 24px; }
+  .demo-top { grid-template-columns: auto minmax(0, 1fr) auto; }
+  /* A coding machine's window: its terminal fills the space a chat would. */
+  .dframe.coding .term { height: auto; flex: 1 1 0; min-height: 0; }
+  .demo-captions li { transition: none; }
+  * { transition: none !important; animation: none !important; }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <figure class="demo" id="demo">
+      <div class="demo-top">
+        <span class="label">Cluster</span>
+        <div class="dcells" id="demoCells"></div>
+        <span class="dflag" id="demoFlag" data-state="busy">Needs 27 GB</span>
+      </div>
+      <div class="demo-frames" id="demoFrames"></div>
+      <figcaption>
+        <ol class="demo-captions" id="demoCaptions">
+          <li data-n="01">Four people open the same link and each lend a different amount. Their pieces come together into the whole model.</li>
+          <li data-n="02">Ana and Lab PC 3 chat in the browser. Ben and Mia point opencode and Claude Code at the same model.</li>
+          <li data-n="03">Ana started the cluster. She closes her laptop in the middle of her reply.</li>
+          <li data-n="04">Her pieces were already held by others, so the chat and both agents keep going.</li>
+        </ol>
+      </figcaption>
+    </figure>
+  </div>
+  <script src="term.js"></script>
+  <script src="mixed.js"></script>
+</body>
+</html>

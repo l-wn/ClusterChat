@@ -1,0 +1,28 @@
+/* A coding agent's terminal (term.js), shared by the demos here. */
+.term { background: #0e0f11; color: #d4d7dc; display: flex; flex-direction: column; height: 300px; min-width: 0;
+        font: 400 10.5px/1.5 var(--mono); }
+.term.waiting .tbody, .term.waiting .tstatus { opacity: .3; }
+.ttabs { display: flex; align-items: center; gap: 2px; padding: 7px 10px 0; background: #17181b; border-bottom: 1px solid #26282c; }
+.ttabs .who { color: #8a8f98; margin-right: auto; padding-bottom: 7px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ttab { padding: 3px 8px 6px; color: #6b7079; border-bottom: 2px solid transparent; }
+.ttab.on { color: #e6e8eb; border-bottom-color: var(--signal); }
+.tbody { flex: 1; overflow: hidden; padding: 8px 10px; }
+.tl { white-space: pre-wrap; word-break: break-word; min-height: 1.5em; }
+.tl.dim { color: #7d828b; }
+.tl.ok { color: #57c27a; }
+.tl.bad { color: #f0717c; }
+.tl.user { color: #f2f3f5; border-left: 2px solid var(--signal); padding-left: 8px; margin: 2px 0 6px; }
+.tl.tool b { color: #f2f3f5; font-weight: 500; }
+.tl.tool::before { content: "● "; color: #b684f5; }
+.tl.res::before { content: "  └ "; color: #555a62; }
+.tl.add { color: #57c27a; background: rgba(87, 194, 122, .08); padding-left: 2ch; }
+.tl.del { color: #f0717c; background: rgba(240, 113, 124, .08); padding-left: 2ch; }
+.tl.say { color: #d4d7dc; margin: 2px 0 4px; }
+.tl .p { color: #7d828b; }
+.tcaret { display: inline-block; width: 6px; height: 11px; margin-left: 1px; vertical-align: -1px; background: #b684f5; }
+.tstatus { display: flex; justify-content: space-between; gap: 8px; padding: 6px 10px; border-top: 1px solid #26282c;
+           color: #7d828b; white-space: nowrap; }
+.tstatus .s.busy { color: #b684f5; }
+.tstatus .s.done { color: #57c27a; }
+.tstatus .g.warn { color: #e0a54a; }
+
