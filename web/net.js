@@ -19,6 +19,7 @@
 import { holders, holding, covers, minDepth, served, coverage, PROTOCOL } from './split.js';
 import { toF16 } from './f16.js';
 import { GLOBAL } from './room.js';
+import { isSource } from './model/sources.js';
 
 // Fallback ICE list. The signaling server sends the real list, TURN included,
 // in the welcome. GATHER_MS bounds gathering when a STUN or TURN server never
@@ -931,7 +932,10 @@ export class Mesh {
             // blocks in its VRAM) belong to the first welcome's checkpoint.
             // After a reconnect to a server that runs another one, reclaiming
             // the range would serve another model's layers: stop instead.
-            const url = m.weightsUrl ? new URL(m.weightsUrl, this.server).href : null;
+            // A source reference (sources.js: hf:..., raw:...) is the model
+            // as it stands; only a URL is relative to the server.
+            const url = !m.weightsUrl ? null
+                : isSource(m.weightsUrl) ? m.weightsUrl : new URL(m.weightsUrl, this.server).href;
             if (this.#firstUrl !== undefined && this.#firstUrl !== url) {
                 this.#stopFor("this cluster's model changed. Reload the page.");
                 return;

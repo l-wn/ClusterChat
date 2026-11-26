@@ -46,6 +46,11 @@ const SHOW     = has('show');
 const HEAVY    = has('heavy');
 const KEEP     = has('keep');
 const WEIGHTS  = opt('weights', 'weights/tiny-test');
+// --source <reference>: the mesh loads from a source (web/model/sources.js),
+// e.g. raw:/weights/.hf-tiny-moe:f32, an unconverted checkpoint the peers
+// convert as they load. --weights still names a converted copy of the same
+// checkpoint, which the test reads for the model's shape.
+const SOURCE   = opt('source', null);
 const FUZZ     = Number(opt('fuzz', 0));
 // Prompts long enough to be sent as several pipelined prefill chunks.
 const LONG     = has('long');
@@ -432,7 +437,7 @@ async function signalServer() {
         env: {
             ...process.env,
             PORT: String(port),
-            WEIGHTS_URL: `/${WEIGHTS}`,
+            WEIGHTS_URL: SOURCE ?? `/${WEIGHTS}`,
             // The server derives this from the manifest, but it is set
             // explicitly: a peer refuses to boot on a wrong N_LAYER.
             N_LAYER: String(L),

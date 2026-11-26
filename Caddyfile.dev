@@ -35,6 +35,12 @@
 		reverse_proxy 127.0.0.1:{$SIGNAL_PORT:8081}
 	}
 
+	# Which model sources a visitor may bring by link, for the create page
+	# (signal-server.js, MODEL_SOURCES).
+	handle /sources.json {
+		reverse_proxy 127.0.0.1:{$SIGNAL_PORT:8081}
+	}
+
 	# The chat page runs its serving peer in a worker that reads each link's
 	# bufferedAmount out of a SharedArrayBuffer, which needs the page to be
 	# cross-origin isolated. Production sets these in Caddyfile's

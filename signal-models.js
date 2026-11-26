@@ -1,0 +1,125 @@
+// The models a visitor may bring to this server by reference: a private
+// cluster whose invite link names its model as `hf:<org>/<name>@<commit>:q8`
+// (web/model/sources.js) rather than by an id from checkpoint.json.
+//
+// The link carries the whole identity, so nothing is stored: a join names the
+// reference, this file opens the source (its config and tensor headers, never
+// weights), and the room is placed from the manifest that yields. A restart
+// loses only a cache.
+//
+// Opening a reference makes this server fetch from somewhere a stranger chose,
+// so every one is checked before anything is fetched:
+//
+//   - its scheme is one the operator allows (MODEL_SOURCES, default `hf`);
+//   - it is pinned to exact bytes (a commit, a fingerprint), so every peer of
+//     the room loads the same model;
+//   - a raw: URL is on an origin the operator listed (MODEL_ORIGINS), or is a
+//     path under this server's own weights directory;
+//
+// and after it opens:
+//
+//   - it is the canonical reference (a re-upload's link must name the
+//     original it leads to), so two links cannot mean one model;
+//   - the model passes every check: these kernels can run it.
+//
+// A family whose output has not been compared with its reference
+// implementation is let in, marked `unverified`: it can load and answer
+// wrongly with no error, which is said to whoever creates or joins the
+// cluster (the create page and the chat page show it), not decided for them.
+
+import { join, normalize } from 'node:path';
+import { openSource, isSource, isPinned, schemeOf } from './web/model/sources.js';
+import { isModelRef } from './web/room.js';
+import { parseRawRef, openRaw } from './web/hf/url-repo.js';
+import { dirRepo } from './web/hf/dir-repo.js';
+
+// A WebSocket close reason is at most 123 bytes.
+const brief = (why) => (why.length > 110 ? `${why.slice(0, 107)}...` : why);
+
+// A raw: reference to a rooted path is a directory beside this server.
+function localDir(ref, root) {
+    const { url } = parseRawRef(ref);
+    if (!url.startsWith('/')) return null;
+    const path = normalize(url);
+    if (!path.startsWith('/weights/') || path.includes('..')) return false;
+    return join(root, `.${path}`);
+}
+
+// Opens a reference with no policy applied: for the operator's own catalog,
+// and for the store below once a visitor's reference has passed.
+export async function openModelRef(ref, { root, timeoutMs = 30000 } = {}) {
+    const dir = schemeOf(ref) === 'raw' ? localDir(ref, root) : null;
+    if (dir === false) throw Object.assign(new Error('not a path under /weights/'), { permanent: true });
+    const opening = dir ? openRaw(ref, dirRepo(dir, parseRawRef(ref).url)) : openSource(ref);
+    let timer;
+    const late = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('the model source did not answer in time')), timeoutMs);
+    });
+    try {
+        return await Promise.race([opening, late]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+// `geometry(manifest)` is signal-server.js's: what placement needs.
+export function makeModelStore({ sources = ['hf'], origins = [], root = '.', geometry,
+                                 open = openModelRef, max = 64, failMs = 60000, now = Date.now } = {}) {
+    const allowed = new Set(sources.map((s) => s.toLowerCase()));
+    const hosts = new Set(origins.map((o) => o.replace(/\/$/, '')));
+    const held = new Map();       // ref → { at, result: Promise<{ model } | { refuse }> }
+
+    // What can be said before fetching anything, or null to go ahead.
+    function barred(ref) {
+        if (!isModelRef(ref) || !isSource(ref)) return 'unknown model';
+        const scheme = schemeOf(ref);
+        if (!allowed.has(scheme)) return allowed.size ? `this server does not load ${scheme}: models` : 'this server runs only its own models';
+        if (!isPinned(ref)) return 'the link does not pin its model to a commit; make it again';
+        if (scheme === 'raw') {
+            const { url } = parseRawRef(ref);
+            if (url.startsWith('/')) return localDir(ref, root) === false ? 'not a model this server holds' : null;
+            if (!hosts.has(new URL(url).origin)) return 'this server does not load models from that address';
+        }
+        return null;
+    }
+
+    async function load(ref) {
+        let source;
+        try {
+            source = await open(ref, { root });
+        } catch (e) {
+            // A reason the source gave (the model cannot run) is an answer.
+            // Anything else may be the network and is not remembered for long.
+            return { refuse: brief(e.reasons?.[0] ?? e.message), transient: !e.permanent };
+        }
+        if (source.ref !== ref) return { refuse: brief(`this link names a copy; the model is ${source.ref}`) };
+        const manifest = await source.manifest();
+        return { model: Object.freeze({ id: ref, name: manifest.model ?? ref, url: source.ref,
+                                        unverified: Boolean(source.warnings?.length), ...geometry(manifest) }) };
+    }
+
+    return {
+        allowed: [...allowed],
+        barred,
+        size: () => held.size,
+        // { model } or { refuse: <why> }. Concurrent joins share one fetch; a
+        // refusal that may have been the network is retried after failMs.
+        async get(ref) {
+            const no = barred(ref);
+            if (no) return { refuse: no };
+            const hit = held.get(ref);
+            if (hit) {
+                const r = await hit.result;
+                if (!(r.transient && now() - hit.at > failMs)) {
+                    held.delete(ref); held.set(ref, hit);          // most recently used last
+                    return r;
+                }
+                held.delete(ref);
+            }
+            const entry = { at: now(), result: load(ref) };
+            held.set(ref, entry);
+            while (held.size > max) held.delete(held.keys().next().value);
+            return entry.result;
+        },
+    };
+}

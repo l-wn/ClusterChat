@@ -1,0 +1,111 @@
+// Tests signal-models.js: which models a visitor may bring to a server by
+// reference, checked before and after the server reads the source.
+//
+//   node tools/models.test.mjs
+//
+// The source is stubbed, so this needs no network: what is under test is the
+// policy and the cache, not the providers (tools/hf.test.mjs has those).
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { webcrypto } from 'node:crypto';
+import { makeModelStore, openModelRef } from '../signal-models.js';
+import { buildFixtures } from './hf-fixture.mjs';
+
+globalThis.crypto ??= webcrypto;    // Node 18
+
+let pass = 0, fail = 0;
+const ok = (name, cond, detail = '') => {
+    if (cond) { pass++; console.log(`  ok    ${name}`); }
+    else { fail++; console.log(`  FAIL  ${name} ${detail}`); }
+};
+
+const SHA = 'c1899de2'.repeat(5);
+const REF = `hf:Qwen/Qwen3-0.6B@${SHA}:q8`;
+const geometry = (m) => ({ blocks: m.n_layer, positions: m.n_layer + 2 });
+const source = (ref, over = {}) => ({ ref, notice: null, warnings: [],
+    manifest: async () => ({ model: 'Qwen/Qwen3-0.6B', n_layer: 28 }), ...over });
+
+console.log('before anything is fetched');
+{
+    let opens = 0;
+    const store = makeModelStore({ geometry, origins: ['https://models.example'],
+        sources: ['hf', 'raw'], open: async (ref) => { opens++; return source(ref); } });
+    const why = async (ref) => (await store.get(ref)).refuse;
+    ok('a catalog-style id is not a reference', await why('qwen3.5-4b') === 'unknown model');
+    ok('nor is a scheme nothing provides', await why(`s3:bucket/model@${SHA}`) === 'unknown model');
+    ok('an unpinned reference is refused', /does not pin/.test(await why('hf:Qwen/Qwen3-0.6B:q8'))
+        && /does not pin/.test(await why('hf:Qwen/Qwen3-0.6B@main:q8')));
+    ok('a raw: URL on an origin not listed is refused', /from that address/.test(await why('raw:https://evil.example/m@0123456789abcdef:q8')));
+    ok('a raw: path outside the weights directory is refused',
+        /not a model this server holds/.test(await why('raw:/etc/passwd@0123456789abcdef:q8'))
+        && /not a model this server holds/.test(await why('raw:/weights/../secret@0123456789abcdef:q8')));
+    ok('none of those reached the source', opens === 0, `${opens} opens`);
+    ok('a listed origin and a pinned hf: reference go ahead',
+        (await store.get('raw:https://models.example/m@0123456789abcdef:q8')).model && (await store.get(REF)).model && opens === 2);
+
+    const off = makeModelStore({ geometry, sources: [], open: async (ref) => source(ref) });
+    ok('with no schemes allowed the feature is off', /only its own models/.test((await off.get(REF)).refuse));
+    const hfOnly = makeModelStore({ geometry, open: async (ref) => source(ref) });
+    ok('the default allows hf: and not raw:', (await hfOnly.get(REF)).model
+        && /does not load raw: models/.test((await hfOnly.get('raw:https://models.example/m@0123456789abcdef:q8')).refuse));
+}
+
+console.log('after the source is read');
+{
+    const store = (open) => makeModelStore({ geometry, open });
+    const got = await store(async (ref) => source(ref)).get(REF);
+    ok('a model: the reference is its id and what peers are handed, with its geometry',
+        got.model.id === REF && got.model.url === REF && got.model.name === 'Qwen/Qwen3-0.6B'
+        && got.model.blocks === 28 && Object.isFrozen(got.model));
+    const copy = await store(async () => source(`hf:Qwen/Qwen3-0.6B@${'a'.repeat(40)}:q8`)).get(REF);
+    ok('a link that leads somewhere else (a copy, another commit) is refused, naming the model',
+        /names a copy; the model is hf:Qwen/.test(copy.refuse));
+    const odd = await store(async (ref) => source(ref, { warnings: ['family not checked'] })).get(REF);
+    ok('an unverified family is let in, and marked', odd.model?.unverified === true && got.model.unverified === false, odd.refuse);
+    const bad = await store(async () => { throw Object.assign(new Error('x cannot run: ' + 'y'.repeat(300)),
+        { permanent: true, reasons: ['layer 0 carries tensors the forward pass ignores: ' + 'z'.repeat(300)] }); }).get(REF);
+    ok('a model that cannot run is refused with its first reason, cut to fit a close frame',
+        /^layer 0 carries tensors/.test(bad.refuse) && Buffer.byteLength(bad.refuse) <= 123);
+}
+
+console.log('the cache');
+{
+    let opens = 0, clock = 0, failing = true;
+    const store = makeModelStore({ geometry, max: 2, failMs: 1000, now: () => clock,
+        open: async (ref) => { opens++; await new Promise((r) => setTimeout(r, 5));
+            if (failing && ref.includes('flaky')) throw new Error('socket hang up');
+            return source(ref); } });
+    const [a, b] = await Promise.all([store.get(REF), store.get(REF)]);
+    ok('joins arriving together share one read of the source', opens === 1 && a.model === b.model);
+    await store.get(REF);
+    ok('and later ones read nothing', opens === 1);
+    const flaky = `hf:test/flaky@${SHA}:q8`;
+    ok('a failure that may be the network is an answer for now', /socket hang up/.test((await store.get(flaky)).refuse) && opens === 2);
+    await store.get(flaky);
+    ok('not retried at once', opens === 2);
+    clock = 5000; failing = false;
+    ok('but retried later, and then it loads', Boolean((await store.get(flaky)).model) && opens === 3);
+    await store.get(`hf:test/third@${SHA}:q8`);
+    ok('the cache is bounded', store.size() === 2);
+}
+
+console.log('a checkpoint beside the server');
+{
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-models-'));
+    const dirs = buildFixtures(path.join(tmp, 'weights'));
+    fs.writeFileSync(path.join(dirs.llama, 'tokenizer.json'), JSON.stringify({
+        model: { type: 'BPE', vocab: { a: 0 }, merges: [] }, pre_tokenizer: { type: 'ByteLevel' } }));
+    const src = await openModelRef('raw:/weights/llama:q8', { root: tmp });
+    ok('raw:/weights/<dir> is read from disk and pins itself', /^raw:\/weights\/llama@[0-9a-f]{16}:q8$/.test(src.ref)
+        && (await src.manifest()).n_layer === 2);
+    const store = makeModelStore({ geometry, sources: ['raw'], root: tmp });
+    const got = await store.get(src.ref);
+    ok('and a visitor may name it, pinned', got.model?.url === src.ref && got.model.blocks === 2, got.refuse);
+    ok('a stale fingerprint is refused', /has changed since/.test((await store.get('raw:/weights/llama@0123456789abcdef:q8')).refuse));
+    fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

@@ -1,0 +1,241 @@
+// A HuggingFace repository opened as a ClusterChat checkpoint: the manifest
+// the converter would have written, and each of its files produced on demand
+// from byte ranges of the repo's safetensors shards.
+//
+// Opening costs the config, the tokenizer files and one small read per shard.
+// No weights move until a file is asked for, and then only the tensors that
+// file is made of.
+
+import { Shards } from './safetensors.js';
+import { describe, textConfig, PLE_HASH } from './ingest.js';
+import { fileBytes } from './convert.js';
+import { tokenizerFacts, parseModelRef, httpRepo, reupload, modelRef } from './repo.js';
+
+// Bumped whenever a converted file's bytes would change for the same
+// checkpoint and dtype, so cached copies from an older converter are ignored.
+export const CONVERT_VERSION = 1;
+
+// Bytes handed on per read from a cached file.
+const CACHE_CHUNK = 16 * 1024 * 1024;
+
+// The cache openModel uses when none is passed: the CLI sets a directory, a
+// page may set OPFS. None by default.
+let defaultCache = null;
+export function setCache(cache) { defaultCache = cache; }
+
+// `repo` is a transport (repo.js httpRepo, or a directory reader). Returns
+// { errors } when the model cannot run, else the opened model.
+//
+// `tokenizer: false` accepts a repo whose tokenizer the client cannot run (or
+// that has none): the weights still convert, which is all a test fixture or
+// an offline conversion needs.
+//
+// `cache` keeps converted files: { open(key, name, size) → { read(from, to) }
+// or null, create(key, name) → { write(chunk), close(), abort() } }. A file
+// is cached only complete, under a key naming the repo, commit, dtype and
+// converter version, so a copy can never be stale.
+export async function openModel(repo, { dtype = 'q8', model = repo.id, tokenizer = true,
+                                        cache = defaultCache, shards = null } = {}) {
+    const cacheKey = `${repo.id}@${repo.revision}:${dtype}:c${CONVERT_VERSION}`;
+    let config;
+    try {
+        config = await repo.json('config.json');
+    } catch (e) {
+        if (e.status !== 401 && e.status !== 403) throw e;
+        return { errors: ['the repository is gated or private; reading it needs a HuggingFace access token'] };
+    }
+    if (!config) return { errors: ['no config.json: not a transformers model repository'] };
+    try {
+        shards ??= await Shards.open(repo);
+    } catch (e) {
+        if (e.status !== 404) throw e;
+        return { errors: ['no safetensors weights (model.safetensors or model.safetensors.index.json): ' +
+            'only safetensors checkpoints can be read by range'] };
+    }
+    const tok = await tokenizerFacts(repo);
+    // A qwen4_exp checkpoint's PLE hash parameters are integer buffers that
+    // go into the manifest: a few hundred bytes, read here. The multipliers
+    // pass 2^53, so they travel as decimal strings.
+    let buffers = null;
+    const pleLayer = textConfig(config).ple_layer_ids?.[0];
+    if (pleLayer) {
+        const p = `model.layers.${pleLayer - 1}.ple.ple_embedding`;
+        if (PLE_HASH.every((n) => shards.has(`${p}.${n}`))) {
+            const [mult, offsets, sizes] = await Promise.all(PLE_HASH.map((n) => shards.ints(`${p}.${n}`)));
+            buffers = { layer_multipliers: mult.map(String), ngram_heads_offsets: offsets.map(Number),
+                        ngram_heads_vocab_sizes: sizes.map(Number) };
+        }
+    }
+    const out = describe(config, shards.table(), { model, dtype, tok, buffers });
+    const errors = [...out.errors, ...(tokenizer ? tok.problems : [])];
+    if (errors.length) return { errors };
+    const { manifest, files, warnings } = out;
+    return {
+        errors: [], warnings, manifest, files, shards, dtype, repo, chatTemplate: tok.templateText ?? null,
+        // A file's bytes as an async iterator of chunks, or in one buffer.
+        // `range` is { from, to } in bytes of the file, to exclusive.
+        stream,
+        async buffer(name, onBytes, range = {}) {
+            const file = need(files, name);
+            const from = range.from ?? 0, to = range.to ?? file.size;
+            const out = new Uint8Array(to - from);
+            let at = 0;
+            for await (const chunk of stream(name, { from, to })) {
+                out.set(chunk, at);
+                at += chunk.byteLength;
+                onBytes?.(at, out.byteLength);
+            }
+            if (at !== out.byteLength) throw new Error(`${name}: converted ${at} bytes, expected ${out.byteLength}`);
+            return out.buffer;
+        },
+    };
+
+    // A file's bytes: from the cache when a converted copy is there, else
+    // converted from the repo, and kept when the whole file was asked for.
+    async function* stream(name, range = {}) {
+        const file = need(files, name);
+        const from = range.from ?? 0, to = range.to ?? file.size;
+        const held = await cache?.open(cacheKey, name, file.size);
+        if (held) {
+            for (let at = from; at < to; at += CACHE_CHUNK) yield await held.read(at, Math.min(to, at + CACHE_CHUNK));
+            await held.close?.();
+            return;
+        }
+        if (!cache || from !== 0 || to !== file.size) {
+            yield* fileBytes(shards, file, dtype, { from, to });
+            return;
+        }
+        const w = await cache.create(cacheKey, name);
+        let done = false;
+        try {
+            for await (const chunk of fileBytes(shards, file, dtype)) {
+                await w.write(chunk);
+                yield chunk;
+            }
+            await w.close();
+            done = true;
+        } finally {
+            // An error, or a consumer that stopped early: no partial copy.
+            if (!done) await w.abort().catch(() => {});
+        }
+    }
+}
+
+function need(files, name) {
+    const file = files[name];
+    if (!file) throw new Error(`${name}: not a file of this checkpoint`);
+    return file;
+}
+
+// Where a reference really leads. A GGUF-only repo, a re-quantized upload or
+// an MLX export is a copy of a model this converter can read somewhere else:
+// its tags (or failing those its name) say where, and that original is what
+// gets loaded. Returns the repo to open, pinned to a commit, and `redirect`
+// ({ from, to, why }) when the reference was a copy.
+//
+// At most three hops, so a chain of copies ends. A copy with no original, or
+// whose original cannot be read, is refused with that reason.
+const HOPS = 3;
+export async function resolveModel(ref, { fetch: fetcher, token } = {}) {
+    const parsed = parseModelRef(ref);
+    const dtype = parsed.dtype ?? 'q8';
+    const open = (id, revision) => httpRepo(id, { revision, fetch: fetcher, token });
+    let id = parsed.id, revision = parsed.revision ?? 'main', redirect = null;
+    for (let hop = 0; ; hop++) {
+        const info = await open(id, revision).info();
+        const repo = httpRepo(id, { revision: info.sha, fetch: fetcher, token, files: info.files });
+        const hasWeights = info.files.some((f) => /^model[\w.-]*\.safetensors$/.test(f));
+        const config = hasWeights && info.files.includes('config.json') ? await repo.json('config.json') : null;
+        const copy = reupload({ id, files: info.files, tags: info.tags, library: info.library, config });
+        if (!copy) return { id, repo, dtype, redirect };
+        const refuse = (why) => {
+            const err = new Error(`${id} cannot be loaded: ${copy.why}, and ${why}`);
+            err.permanent = true;
+            err.reasons = [err.message];
+            return err;
+        };
+        if (hop >= HOPS) throw refuse(`following its originals did not reach a readable model in ${HOPS} steps`);
+        let next = null, closed = null;
+        for (const c of copy.candidates) {
+            try {
+                await open(c.id, 'main').info();
+                next = c;
+                break;
+            } catch (e) {
+                if (!e.permanent) throw e;                // the network, not an answer
+                // A gated original named by a tag exists; a guessed name may not.
+                if ((e.status === 401 || e.status === 403) && c.by !== 'its name') closed ??= { c, e };
+            }
+        }
+        if (!next) {
+            throw refuse(closed ? `its original ${closed.c.id} could not be read (${closed.e.message})`
+                : copy.candidates.length ? `the original it points to (${copy.candidates.map((c) => c.id).join(', ')}) does not exist`
+                : 'it names no original');
+        }
+        redirect = { from: redirect?.from ?? parsed.id, to: next.id,
+                     why: `${id}: ${copy.why}; loading the original named by ${next.by}` };
+        id = next.id;
+        revision = 'main';
+    }
+}
+
+// The opened model behind an hf: weights reference, one per reference for the
+// life of the page. A reference without a revision is pinned to the commit
+// `main` names when it is first opened, so every file read afterwards is from
+// one consistent checkpoint. Rejects with every reason when the model cannot
+// run.
+const opened = new Map();
+
+export function hfModel(ref, opts = {}) {
+    if (!opened.has(ref)) {
+        const p = (async () => {
+            const { id, repo, dtype, redirect } = await resolveModel(ref, opts);
+            const model = await openModel(repo, { dtype, model: id });
+            // The reference every peer of a mesh should be handed: the
+            // original, at the commit that was opened.
+            Object.assign(model, { redirect, ref: modelRef(id, repo.revision, dtype) });
+            if (model.errors.length) {
+                const err = new Error(`${id} cannot run on these kernels: ${model.errors.join('; ')}`);
+                err.reasons = model.errors;
+                err.permanent = true;
+                throw err;
+            }
+            return model;
+        })();
+        // A failure is not remembered: it may have been the network.
+        p.catch(() => { if (opened.get(ref) === p) opened.delete(ref); });
+        opened.set(ref, p);
+    }
+    return opened.get(ref);
+}
+
+// An opened checkpoint as a Source (web/model/sources.js): the one shape the
+// loader, the tokenizer and the signaling server use, whatever transport the
+// checkpoint came over. Throws with `reasons` when the model cannot run.
+export function asSource(model, { ref, name, notice = null }) {
+    if (model.errors.length) {
+        const err = new Error(`${name} cannot run on these kernels: ${model.errors.join('; ')}`);
+        err.reasons = model.errors;
+        err.permanent = true;
+        throw err;
+    }
+    return {
+        ref, notice, warnings: model.warnings,
+        manifest: async () => model.manifest,
+        file: (file, range) => model.stream(file, range),
+        buffer: (file, onBytes, range) => model.buffer(file, onBytes, range),
+        tokenizer: () => model.repo.json('tokenizer.json'),
+        chat: async () => model.chatTemplate,
+        model,
+    };
+}
+
+// The hf: provider. A reference is pinned when it names a commit hash.
+export const hfProvider = {
+    pinned: (ref) => /^[0-9a-f]{40}$/.test(parseModelRef(ref).revision ?? ''),
+    name: (ref) => parseModelRef(ref).id,
+    async open(ref) {
+        const model = await hfModel(ref);
+        return asSource(model, { ref: model.ref, name: model.manifest.model, notice: model.redirect?.why ?? null });
+    },
+};

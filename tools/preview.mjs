@@ -19,7 +19,8 @@ const TYPES = {
     '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.jpg': 'image/jpeg',
 };
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
-    "connect-src 'self' https://weights.clusterchat.io; worker-src 'self'; manifest-src 'self'; " +
+    "connect-src 'self' https://weights.clusterchat.io https://huggingface.co https://*.huggingface.co https://*.hf.co; " +
+    "worker-src 'self'; manifest-src 'self'; " +
     "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 const isFile = async (p) => { try { return (await stat(p)).isFile(); } catch { return false; } };

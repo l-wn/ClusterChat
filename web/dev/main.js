@@ -24,6 +24,10 @@ import { benchKernels, benchForward, formatRows, formatForward, benchRows, forma
 import { smokeForward } from './smoke.js';
 import { checkDims, makeCache, makeScratch, weightBudget } from '../model/model.js';
 import { loadWeights, loadManifest, activeWeights, dimsFromManifest, checkManifest } from '../model/loader.js';
+import { setCache } from '../hf/source.js';
+import { setToken } from '../hf/repo.js';
+import { isSource, openSource } from '../model/sources.js';
+import { opfsCache } from '../hf/opfs-cache.js';
 import { loadOracle, verifyAgainstOracle, verifyAgainstOracleStreaming } from './verify.js';
 import { generate } from '../model/generate.js';
 import * as tokenizer from '../model/tokenizer.js';
@@ -116,6 +120,14 @@ export async function start() {
 // tokens. peer.html has no such option.
 const WEIGHTS_OVERRIDE = new URLSearchParams(location.search).get('weights');
 
+// ?weights=hf:<org>/<name>[@revision][:dtype] loads straight from HuggingFace
+// (web/hf/). ?hfcache=1 keeps the converted files in this origin's private
+// file system, so a reload asks the hub for no weights.
+if (new URLSearchParams(location.search).get('hfcache')) setCache(opfsCache());
+// An access token for gated repos, from localStorage (`hf_token`) and never
+// the URL, which ends up in history and logs.
+try { setToken(localStorage.getItem('hf_token')); } catch { /* storage blocked */ }
+
 // Without an override this is the checkpoint /checkpoint.json names. The
 // signaling server reads the same file and sends the value to peer.html, so a
 // dev run and the mesh test the same checkpoint.
@@ -194,6 +206,10 @@ async function loadRealWeights(device) {
     const WEIGHTS = await weightsUrl();
     const manifest = await loadManifest(WEIGHTS);
     log(`\nloading ${manifest.model} (${manifest.dtype ?? 'f32'}) from ${WEIGHTS}/ …`);
+    if (isSource(WEIGHTS)) {
+        const { notice } = await openSource(WEIGHTS);
+        if (notice) log(`  ${notice}`);
+    }
 
     const t0 = performance.now();
     log('');   // the line logSameLine overwrites

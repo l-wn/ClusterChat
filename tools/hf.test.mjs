@@ -1,0 +1,640 @@
+// Tests loading a model straight from HuggingFace (web/hf/), with no network,
+// no GPU and no Python.
+//
+//   node tools/hf.test.mjs
+//   node tools/hf.test.mjs --golden     rewrite tools/fixtures/hf-golden.json (needs .venv)
+//
+// The claim under test is that a peer converting a checkpoint for itself
+// holds exactly the bytes tools/convert_hf.py would have written. So the
+// fixtures (tools/hf-fixture.mjs: tiny checkpoints of every architecture this
+// path converts) are converted here, and each file's hash is compared with
+// the one recorded from the Python converter. --golden records them again; do
+// that only when the converter's output is meant to change.
+//
+// The rest runs the same code over HTTP against a local stand-in for the hub:
+// redirects to signed URLs that expire, ranges, a gated repo.
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
+import { execFileSync } from 'node:child_process';
+import { parseModelRef, setHub, setToken, httpRepo } from '../web/hf/repo.js';
+import * as tokenizer from '../web/model/tokenizer.js';
+import { openModel, hfModel, CONVERT_VERSION } from '../web/hf/source.js';
+import { diskCache } from '../cli/hf-cache.js';
+import { evictions } from '../web/hf/cache-policy.js';
+import { quantizeQ8 } from '../web/hf/convert.js';
+import { checkConfig, withDefaults } from '../web/hf/config.js';
+import { loadManifest, loadFile, loadFileInto } from '../web/model/loader.js';
+import { dirRepo } from './hf-dir.mjs';
+import { openSource, registerSource, isSource, isPinned, schemeOf, sourceName } from '../web/model/sources.js';
+import { buildFixtures } from './hf-fixture.mjs';
+
+let pass = 0, fail = 0;
+const ok = (name, cond, detail = '') => {
+    if (cond) { pass++; console.log(`  ok    ${name}`); }
+    else { fail++; console.log(`  FAIL  ${name} ${detail}`); }
+};
+const sha = (buf) => createHash('sha256').update(new Uint8Array(buf)).digest('hex');
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+// Compared without `model`, which is whatever name the converter was given.
+const canon = (manifest) => {
+    const sort = (v) => Array.isArray(v) ? v.map(sort)
+        : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sort(v[k])])) : v;
+    const { model, ...rest } = manifest;
+    return sort(rest);
+};
+
+const GOLDEN = new URL('./fixtures/hf-golden.json', import.meta.url).pathname;
+const DTYPES = (name) => /moe|next|qwen4/.test(name) ? ['q8', 'f32'] : ['q8', 'f32', 'f16'];
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-hf-'));
+const fixtures = buildFixtures(path.join(tmp, 'hf'));
+
+if (process.argv.includes('--golden')) {
+    const golden = {};
+    for (const [name, dir] of Object.entries(fixtures)) {
+        golden[name] = {};
+        for (const dtype of DTYPES(name)) {
+            const out = path.join(tmp, 'py', `${name}-${dtype}`);
+            execFileSync('.venv/bin/python', ['tools/convert_hf.py', '--model', dir, '--dtype', dtype,
+                '--stream', '--no-verify', '--skip-tokenizer', '--force', '--out', out],
+                { env: { ...process.env, HF_HUB_OFFLINE: '1' }, stdio: ['ignore', 'ignore', 'inherit'] });
+            const manifest = JSON.parse(fs.readFileSync(path.join(out, 'manifest.json'), 'utf8'));
+            const names = [...Object.keys(manifest.files),
+                           ...Object.values(manifest.experts ?? {}).map((e) => e.file),
+                           ...(manifest.ple ? [manifest.ple.file] : [])];
+            golden[name][dtype] = {
+                manifest: canon(manifest),
+                files: Object.fromEntries(names.map((f) => [f, sha(fs.readFileSync(path.join(out, f)))])),
+            };
+            console.log(`  ${name} ${dtype}: ${names.length} files`);
+        }
+    }
+    fs.writeFileSync(GOLDEN, JSON.stringify(golden, null, 1) + '\n');
+    console.log(`wrote ${GOLDEN}`);
+    fs.rmSync(tmp, { recursive: true, force: true });
+    process.exit(0);
+}
+
+const golden = JSON.parse(fs.readFileSync(GOLDEN, 'utf8'));
+
+console.log('references');
+{
+    const p = (s) => parseModelRef(s);
+    ok('org/name', same(p('Qwen/Qwen3-0.6B'), { id: 'Qwen/Qwen3-0.6B', revision: null, dtype: null }));
+    ok('hf: with revision and dtype', same(p('hf:a/b@abc123:f16'), { id: 'a/b', revision: 'abc123', dtype: 'f16' }));
+    ok('hf: with dtype only', same(p('hf:a/b:q8'), { id: 'a/b', revision: null, dtype: 'q8' }));
+    ok('a model page URL', same(p('https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct'),
+        { id: 'meta-llama/Llama-3.1-8B-Instruct', revision: null, dtype: null }));
+    ok('a URL into a revision', p('https://huggingface.co/a/b/tree/v1.0?x=1').revision === 'v1.0');
+    let threw = 0;
+    for (const bad of ['just-a-name', 'https://huggingface.co/onlyorg', 'a/b/c', 'a/b@rev with space']) {
+        try { p(bad); } catch { threw++; }
+    }
+    ok('rejects what is not a model id', threw === 4, `${threw}/4`);
+}
+
+console.log('q8 rounding');
+{
+    // Scale is max/127; 127 itself makes the scale exactly 1, so the other
+    // values are their own quotients and the halves show the tie rule.
+    const a = new Float32Array(64);
+    a.set([127, 0.5, 1.5, 2.5, -0.5, -1.5, -2.5, 126.5, -126.5, 3.4999, 3.5001]);
+    const { q, scales } = quantizeQ8(a, 1, 64);
+    ok('ties go to even, as numpy rint', same([...q.slice(0, 11)], [127, 0, 2, 2, 0, -2, -2, 126, -126, 3, 4]),
+        `[${[...q.slice(0, 11)]}]`);
+    ok('scale is max / 127 in f32', scales[0] === 1 && scales.length === 1);
+    const z = quantizeQ8(new Float32Array(72), 1, 72);
+    ok('an all-zero group takes scale 1, and K=72 has a short second group',
+        z.scales.length === 2 && z.scales[0] === 1 && z.scales[1] === 1 && z.q.every((v) => v === 0));
+}
+
+console.log('conversion equals tools/convert_hf.py');
+for (const [name, dir] of Object.entries(fixtures)) {
+    for (const dtype of DTYPES(name)) {
+        const want = golden[name]?.[dtype];
+        if (!want) { ok(`${name} ${dtype}`, false, 'no golden entry; run --golden'); continue; }
+        const repo = dirRepo(dir);
+        const m = await openModel(repo, { dtype, tokenizer: false });
+        if (m.errors.length) { ok(`${name} ${dtype}`, false, m.errors.join('; ')); continue; }
+        const bad = [];
+        if (!same(canon(m.manifest), want.manifest)) bad.push('manifest');
+        if (!same(Object.keys(m.files).sort(), Object.keys(want.files).sort())) bad.push('file list');
+        for (const f of Object.keys(want.files)) {
+            if (m.files[f] && sha(await m.buffer(f)) !== want.files[f]) bad.push(f);
+        }
+        ok(`${name} ${dtype}: manifest and ${Object.keys(want.files).length} files`, !bad.length, bad.join(', '));
+        await repo.close();
+    }
+}
+
+console.log('byte ranges of a file');
+{
+    const repo = dirRepo(fixtures['qwen3.5']);
+    const m = await openModel(repo, { dtype: 'q8', tokenizer: false });
+    const whole = new Uint8Array(await m.buffer('client.bin'));
+    const norm = m.manifest.files['client.bin'].find((e) => e.name === 'norm');
+    const before = m.shards.read;
+    const part = new Uint8Array(await m.buffer('client.bin', null, { from: norm.offset, to: norm.offset + norm.size }));
+    ok('the final norm alone equals its bytes in the whole file',
+        Buffer.compare(part, whole.subarray(norm.offset, norm.offset + norm.size)) === 0);
+    ok('and reads only the norm from the checkpoint', m.shards.read - before === 64 * 2,
+        `${m.shards.read - before} source bytes`);
+    // An arbitrary span across tensor boundaries, and across expert records.
+    const lo = norm.offset - 1000, hi = norm.offset + 77;
+    const span = new Uint8Array(await m.buffer('client.bin', null, { from: lo, to: hi }));
+    ok('a span across two tensors', Buffer.compare(span, whole.subarray(lo, hi)) === 0);
+    await repo.close();
+
+    const next = dirRepo(fixtures['qwen3-next']);
+    const n = await openModel(next, { dtype: 'q8', tokenizer: false });
+    const file = n.manifest.experts.block_00.file, rec = n.manifest.experts.block_00.record_bytes;
+    const all = new Uint8Array(await n.buffer(file));
+    const cut = new Uint8Array(await n.buffer(file, null, { from: rec + 100, to: 3 * rec - 5 }));
+    ok('a span across expert records', Buffer.compare(cut, all.subarray(rec + 100, 3 * rec - 5)) === 0);
+    ok('records are 4 KiB aligned', rec % 4096 === 0 && all.byteLength === 4 * rec);
+    await next.close();
+}
+
+console.log('what cannot run says why');
+{
+    const dir = path.join(tmp, 'bad');
+    fs.cpSync(fixtures.llama, dir, { recursive: true });
+    const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
+    const open = async (d, opts) => {
+        const repo = dirRepo(d);
+        try { return await openModel(repo, opts); } finally { await repo.close(); }
+    };
+    const check = async (change, re, label) => {
+        fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ ...cfg, ...change }));
+        const m = await open(dir, { tokenizer: false });
+        ok(label, m.errors.some((e) => re.test(e)), m.errors.join('; '));
+    };
+    await check({ model_type: 'gemma2' }, /Gemma/, 'a Gemma config');
+    await check({ hidden_act: 'gelu' }, /hidden_act/, 'a non-silu activation');
+    await check({ sliding_window: 64 }, /sliding_window/, 'sliding-window attention');
+    await check({ rope_scaling: { rope_type: 'yarn', factor: 2 } }, /rope_type 'yarn'/, 'another RoPE scaling');
+    await check({ num_hidden_layers: 3 }, /holds 2 layers/, 'a layer count the weights do not have');
+    await check({ hc_count: 2 }, /without hybrid layer_types/, 'qwen4 features outside the hybrid family');
+    await check({ no_rope_layers: [1, 0] }, /no_rope_layers/, 'layers without RoPE');
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ ...cfg, model_type: 'somethingelse' }));
+    const other = await open(dir, { tokenizer: false });
+    ok('an unverified family converts, with a warning', !other.errors.length && /not been checked/.test(other.warnings[0] ?? ''));
+    const known = await open(fixtures.llama, { tokenizer: false });
+    ok('a verified family has none', known.warnings.length === 0);
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(cfg));
+    const withTok = await open(dir);
+    ok('no tokenizer.json is a reason', withTok.errors.some((e) => /tokenizer/.test(e)));
+    const empty = await open(path.join(tmp, 'nothing'));
+    ok('no config.json is a reason', empty.errors.some((e) => /config\.json/.test(e)));
+
+    // Two settings describe the tensors and have to agree with them.
+    const withConfig = async (from, change) => {
+        const d = path.join(tmp, `cfg-${Math.random().toString(36).slice(2)}`);
+        fs.cpSync(from, d, { recursive: true });
+        const c = JSON.parse(fs.readFileSync(path.join(d, 'config.json'), 'utf8'));
+        fs.writeFileSync(path.join(d, 'config.json'), JSON.stringify({ ...c, ...change }));
+        return open(d, { tokenizer: false });
+    };
+    const has = (m, re) => m.errors.some((e) => re.test(e));
+    ok('attention_bias: true without bias tensors', has(await withConfig(fixtures.llama, { attention_bias: true }), /attention_bias is true/));
+    ok('attention_bias: false over bias tensors', has(await withConfig(fixtures.qwen2, { attention_bias: false }), /attention_bias is false/));
+    ok('attention_bias agreeing with the tensors passes', (await withConfig(fixtures.qwen2, { attention_bias: true })).errors.length === 0
+        && (await withConfig(fixtures.llama, { attention_bias: false })).errors.length === 0);
+    ok('use_qk_norm must match the tensors', has(await withConfig(fixtures.llama, { use_qk_norm: true }), /use_qk_norm is true/)
+        && has(await withConfig(fixtures['qwen3-moe'], { use_qk_norm: false }), /use_qk_norm is false/)
+        && (await withConfig(fixtures['qwen3-moe'], { use_qk_norm: true })).errors.length === 0);
+    const hm = await open(fixtures['qwen3.5-moe'], { tokenizer: false });
+    ok('the hybrid-MoE family renormalises its top-k weights though its config never says so',
+        hm.errors.length === 0 && hm.manifest.moe_norm_topk === true && hm.warnings.length === 0);
+    // Qwen 4: the pieces the manifest carries beyond its tensors.
+    const q4 = await open(fixtures.qwen4, { tokenizer: false });
+    ok('qwen4: hyper-connections, the indexer, the sigmoid gate and the sparse layer name',
+        q4.errors.length === 0 && q4.manifest.hc.count === 2 && q4.manifest.indexer.budget === 8
+        && q4.manifest.gated_norm_act === 'sigmoid' && same(q4.manifest.layer_types, ['linear_attention', 'indexed_attention'])
+        && q4.warnings.length === 0, q4.errors.join('; '));
+    const ple = q4.manifest.ple;
+    ok('qwen4: the PLE table is described, with its hash parameters, and is not priced as weights',
+        ple.rows === 12 && ple.width === 32 && ple.group === 32 && same(ple.head_offsets, [0, 5])
+        && same(ple.head_vocab_sizes, [5, 7]) && ple.multipliers.every((x) => typeof x === 'string' && /^\d+$/.test(x))
+        && !('ple.bin' in q4.manifest.files));
+    const table = new Uint8Array(await q4.buffer('ple.bin'));
+    const rowBytes = 32 + 4;
+    const one = new Uint8Array(await q4.buffer('ple.bin', null, { from: 6 * rowBytes, to: 7 * rowBytes }));
+    const before = q4.shards.read;
+    await q4.buffer('ple.bin', null, { from: 6 * rowBytes, to: 7 * rowBytes });
+    ok('qwen4: one PLE row is one record, across a shard boundary, read alone',
+        table.byteLength === 12 * rowBytes && Buffer.compare(one, table.subarray(6 * rowBytes, 7 * rowBytes)) === 0
+        && q4.shards.read - before === 32 * 2, `${q4.shards.read - before} source bytes`);
+    ok('qwen4: the draft head and its experts are converted', q4.manifest.mtp.qwen4 === true
+        && q4.manifest.experts.mtp.file === 'mtp.experts.bin' && 'mtp.bin' in q4.manifest.files);
+    const badMult = path.join(tmp, 'q4-bad');
+    fs.cpSync(fixtures.qwen4, badMult, { recursive: true });
+    const c4 = JSON.parse(fs.readFileSync(path.join(badMult, 'config.json'), 'utf8'));
+    c4.text_config.seed = 99;
+    fs.writeFileSync(path.join(badMult, 'config.json'), JSON.stringify(c4));
+    ok('qwen4: multipliers that do not match the seed are refused',
+        (await open(badMult, { tokenizer: false })).errors.some((e) => /differ from the seed/.test(e)));
+    ok('qwen4: an unknown gate activation is refused',
+        (await withConfig(fixtures.qwen4, { text_config: { ...c4.text_config, seed: 1234, output_gate_type: 'tanh' } }))
+            .errors.some((e) => /output_gate_type/.test(e)));
+
+    const q2 = await open(fixtures.qwen2, { tokenizer: false });
+    ok('qwen2: the three biases are stored f32 and flagged, the saved rotary buffer is ignored',
+        q2.errors.length === 0 && q2.manifest.attn_bias === true
+        && ['q_bias', 'k_bias', 'v_bias'].every((n) => q2.manifest.files['block_00.bin'].some((e) => e.name === n && e.dtype === 'f32')));
+    const q2f16 = await open(fixtures.qwen2, { tokenizer: false, dtype: 'f16' });
+    ok('and stay f32 in an f16 build', q2f16.manifest.files['block_00.bin'].find((e) => e.name === 'k_bias').dtype === 'f32'
+        && q2f16.manifest.files['block_00.bin'].find((e) => e.name === 'k_proj').dtype === 'f16');
+
+    // An attention bias: a tensor the forward pass has no kernel for.
+    const biased = path.join(tmp, 'biased');
+    fs.cpSync(fixtures.llama, biased, { recursive: true });
+    const idx = JSON.parse(fs.readFileSync(path.join(biased, 'model.safetensors.index.json'), 'utf8'));
+    const shard = Object.values(idx.weight_map)[0];
+    const raw = fs.readFileSync(path.join(biased, shard));
+    const n = Number(raw.readBigUInt64LE(0));
+    const header = JSON.parse(raw.subarray(8, 8 + n).toString());
+    const end = Math.max(...Object.values(header).filter((t) => t.data_offsets).map((t) => t.data_offsets[1]));
+    header['model.layers.0.self_attn.q_proj.bias'] = { dtype: 'BF16', shape: [72], data_offsets: [end, end + 144] };
+    const json = Buffer.from(JSON.stringify(header));
+    const head = Buffer.alloc(8);
+    head.writeBigUInt64LE(BigInt(json.length));
+    fs.writeFileSync(path.join(biased, shard), Buffer.concat([head, json, raw.subarray(8 + n), Buffer.alloc(144)]));
+    const b = await open(biased, { tokenizer: false });
+    ok('one bias without the other two is refused, and named', b.errors.some((e) => /q_proj\.bias/.test(e)), b.errors.join('; '));
+}
+
+console.log('the config is read strictly');
+{
+    const llama = { model_type: 'llama', hidden_size: 64, num_hidden_layers: 2, num_attention_heads: 4,
+                    vocab_size: 100, intermediate_size: 128 };
+    const reasons = (extra, base = llama) => checkConfig({ ...base, ...extra });
+    const names = (errs, re) => errs.length === 1 && re.test(errs[0]);
+    ok('a plain config has nothing against it', reasons({}).length === 0);
+    ok('a setting nobody knows refuses, and is named',
+        names(reasons({ layer_scale_init: 0.1 }), /config sets layer_scale_init \(0\.1\)/));
+    ok('the same setting unset passes', reasons({ layer_scale_init: null }).length === 0);
+    ok('bookkeeping passes', reasons({ _name_or_path: 'x', unsloth_version: '2024.9', torch_dtype: 'bfloat16',
+        transformers_version: '4.40', attention_dropout: 0.0, resid_pdrop: 0.1, use_cache: true,
+        initializer_range: 0.02, pad_token_id: 0, temperature: 0.7 }).length === 0);
+    for (const [key, bad, good] of [['qkv_bias', true, false], ['use_mrope', true, false], ['mlp_bias', true, false],
+        ['hidden_act', 'gelu', 'silu'], ['rope_interleaved', true, false], ['attn_output_gate', false, true],
+        ['output_gate_type', 'sigmoid', 'swish'], ['mtp_use_dedicated_embeddings', true, false],
+        ['no_rope_layers', [1, 0], [1, 1]], ['is_encoder_decoder', true, false]]) {
+        ok(`${key}: only the implemented value`, reasons({ [key]: bad }).length === 1
+            && reasons({ [key]: good }).length === 0, `${reasons({ [key]: bad })} / ${reasons({ [key]: good })}`);
+    }
+    ok('a context length under another name, and exporter notes, pass', reasons({ max_sequence_length: 4096, seq_length: 8,
+        max_seq_len: 8, name_or_path: 'x/y', modification_notice: 'changed', unsloth_fixed_mtp: true }).length === 0);
+    ok('a window that is switched off passes', reasons({ sliding_window: 4096, use_sliding_window: false, max_window_layers: 28 }).length === 0);
+    ok('a window in use is one reason, not three', names(reasons({ sliding_window: 64, use_sliding_window: true, max_window_layers: 2 }), /sliding_window=64/));
+    ok('an interval without its list is refused', names(reasons({ no_rope_layer_interval: 4 }), /no_rope_layer_interval/));
+    ok('model code inside the repo is refused', names(reasons({ auto_map: { AutoConfig: 'x.Y' } }), /auto_map/));
+    ok('an unknown key inside rope_parameters', names(reasons({ rope_parameters: { rope_theta: 1e4, attn_factor: 0.9 } }),
+        /rope_parameters\.attn_factor/));
+    ok('a RoPE scheme without a kernel', names(reasons({ rope_scaling: { type: 'linear', factor: 4 } }), /rope_type 'linear'/));
+    const composite = { model_type: 'qwen3_5', vision_config: { depth: 2 }, image_token_id: 5,
+                        text_config: { ...llama, model_type: 'qwen3_5_text' } };
+    ok('a composite config may repeat the text settings at the top',
+        checkConfig({ ...composite, eos_token_id: [5, 6], bos_token_id: 1, hidden_size: 64, mtp_num_hidden_layers: 1,
+                      rope_parameters: { rope_theta: 1e4 } }).length === 0);
+    ok('a composite config: the text model is what is read', checkConfig(composite).length === 0
+        && names(checkConfig({ ...composite, projector_type: 'mlp' }), /projector_type/)
+        && names(checkConfig({ ...composite, text_config: { ...composite.text_config, odd: 1 } }), /config sets odd/));
+
+    // What a config leaves out is the model class's default, per family.
+    const filled = withDefaults(llama);
+    ok('a verified family gets its class defaults', filled.errors.length === 0 && filled.cfg.rms_norm_eps === 1e-6
+        && filled.cfg.max_position_embeddings === 2048 && filled.cfg.eos_token_id === 2);
+    ok('a value in the config wins, an explicit null does not',
+        withDefaults({ ...llama, rms_norm_eps: 1e-5 }).cfg.rms_norm_eps === 1e-5
+        && withDefaults({ ...llama, rms_norm_eps: null }).cfg.rms_norm_eps === 1e-6);
+    const other = withDefaults({ ...llama, model_type: 'mistral' });
+    ok('another family must state them', other.errors.length === 4 && /leaves out rms_norm_eps/.test(other.errors[0]),
+        other.errors.join('; '));
+    ok('and passes when it does', withDefaults({ ...llama, model_type: 'mistral', rms_norm_eps: 1e-5,
+        max_position_embeddings: 4096, num_key_value_heads: 4, rope_theta: 1e4 }).errors.length === 0);
+
+    // Real configs from the hub, judged from the config alone.
+    const dir = new URL('./fixtures/hf-configs/', import.meta.url).pathname;
+    const verdict = (file) => {
+        const cfg = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'));
+        return [...checkConfig(cfg), ...withDefaults(cfg.text_config ?? cfg).errors];
+    };
+    for (const file of ['SmolLM2-135M', 'Meta-Llama-3.1-8B-Instruct', 'Llama-3.2-1B-Instruct', 'Qwen3-0.6B', 'Qwen3-30B-A3B',
+                        'Qwen3-Next-80B-A3B-Instruct', 'Qwen3.5-4B', 'Qwen3.8-27B']) {
+        const errs = verdict(`${file}.json`);
+        ok(`${file} passes`, errs.length === 0, errs.join('; '));
+    }
+    for (const [file, re] of [['SmolLM3-3B', /no_rope_layers/], ['gemma-2-2b-it', /attn_logit_softcapping/],
+                              ['Phi-3-mini-4k-instruct', /auto_map/], ['deepseek-coder-1.3b-instruct', /rope_type 'linear'/]]) {
+        const errs = verdict(`${file}.json`);
+        ok(`${file} is refused`, errs.some((e) => re.test(e)), errs.join('; '));
+    }
+    // These two are refused later, by their weights and tokenizer; the config
+    // alone has nothing against them.
+    for (const file of ['Qwen2.5-0.5B-Instruct', 'Mistral-7B-Instruct-v0.3']) {
+        ok(`${file}: nothing in the config`, verdict(`${file}.json`).length === 0, verdict(`${file}.json`).join('; '));
+    }
+}
+
+// --- over HTTP, against a stand-in for the hub ---
+
+// Serves the fixtures the way huggingface.co does: /api/models/<id>/revision/<rev>
+// lists the repo, /<id>/resolve/<rev>/<path> answers small files directly and
+// redirects a safetensors file to a signed URL, which honours Range and stops
+// working when `expire()` is called.
+function hub(repos) {
+    const stats = { resolve: 0, cdn: 0, notFound: 0, cdnBytes: 0, cdnAuth: 0, hubAuth: 0, tokenizerAuth: 0 };
+    const allowed = (repo, req) => !repo.gated || req.headers.authorization === 'Bearer secret';
+    let epoch = 0;
+    const server = createServer((req, res) => {
+        const url = new URL(req.url, 'http://x');
+        const send = (code, body, headers = {}) => { res.writeHead(code, headers); res.end(body); };
+        let m;
+        if ((m = /^\/api\/models\/([^/]+\/[^/]+)\/revision\/(.+)$/.exec(url.pathname))) {
+            const repo = repos[m[1]];
+            if (!repo) return send(404, 'no repo');
+            // The hub describes a gated repo to anyone; its files are what it withholds.
+            return send(200, JSON.stringify({ sha: 'c0ffee', gated: repo.gated ? 'manual' : false,
+                tags: repo.tags ?? [], library_name: repo.library ?? null,
+                siblings: fs.readdirSync(repo.dir).map((f) => ({ rfilename: f })) }));
+        }
+        if ((m = /^\/([^/]+\/[^/]+)\/resolve\/([^/]+)\/(.+)$/.exec(url.pathname))) {
+            const repo = repos[m[1]];
+            if (!repo) return send(404, 'no repo');
+            if (!allowed(repo, req)) return send(401, 'gated');
+            if (req.headers.authorization) { stats.hubAuth++; if (m[3] === 'tokenizer.json') stats.tokenizerAuth++; }
+            if (m[2] !== 'c0ffee') { stats.unpinned = (stats.unpinned ?? 0) + 1; }
+            const file = path.join(repo.dir, m[3]);
+            if (!fs.existsSync(file)) { stats.notFound++; return send(404, 'no file'); }
+            stats.resolve++;
+            if (m[3].endsWith('.safetensors')) {
+                return send(302, '', { location: `/cdn/${m[1]}/${m[3]}?sig=${epoch}`, 'cache-control': 'no-store' });
+            }
+            return send(200, fs.readFileSync(file));
+        }
+        if ((m = /^\/cdn\/([^/]+\/[^/]+)\/(.+)$/.exec(url.pathname))) {
+            if (Number(url.searchParams.get('sig')) !== epoch) return send(403, 'signature expired');
+            stats.cdn++;
+            if (req.headers.authorization) stats.cdnAuth++;
+            const data = fs.readFileSync(path.join(repos[m[1]].dir, m[2]));
+            const r = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '');
+            if (!r) return send(200, data);
+            const from = Number(r[1]), to = Math.min(Number(r[2]), data.length - 1);
+            stats.cdnBytes += to - from + 1;
+            return send(206, data.subarray(from, to + 1),
+                { 'content-range': `bytes ${from}-${to}/${data.length}` });
+        }
+        // The same checkpoints as plain directories, for the raw: provider.
+        if ((m = /^\/raw\/([^/]+\/[^/]+)\/(.+)$/.exec(url.pathname))) {
+            const file = repos[m[1]] && path.join(repos[m[1]].dir, m[2]);
+            if (!file || !fs.existsSync(file)) return send(404, 'no file');
+            stats.raw = (stats.raw ?? 0) + 1;
+            const data = fs.readFileSync(file);
+            const r = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '');
+            if (!r) return send(200, data);
+            const from = Number(r[1]), to = Math.min(Number(r[2]), data.length - 1);
+            return send(206, data.subarray(from, to + 1), { 'content-range': `bytes ${from}-${to}/${data.length}` });
+        }
+        send(404, 'unknown');
+    });
+    return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({
+        url: `http://127.0.0.1:${server.address().port}`, stats,
+        expire: () => { epoch++; },
+        close: () => new Promise((r) => server.close(r)),
+    })));
+}
+
+console.log('over HTTP');
+{
+    // A tokenizer the client accepts, so the model opens without the escape hatch.
+    for (const dir of [fixtures.llama, fixtures['qwen3-moe'], fixtures.qwen2]) {
+        fs.writeFileSync(path.join(dir, 'tokenizer.json'), JSON.stringify({
+            model: { type: 'BPE', vocab: { a: 0, '<|im_end|>': 5 }, merges: [] },
+            pre_tokenizer: { type: 'ByteLevel' },
+            added_tokens: [{ id: 5, content: '<|im_end|>' }] }));
+        fs.writeFileSync(path.join(dir, 'tokenizer_config.json'), JSON.stringify({
+            eos_token: '<|im_end|>',
+            chat_template: '{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}' }));
+    }
+    const copies = { gguf: path.join(tmp, 'gguf'), mlx: path.join(tmp, 'mlx') };
+    fs.mkdirSync(copies.gguf);
+    fs.writeFileSync(path.join(copies.gguf, 'model-Q4_K_M.gguf'), 'GGUF');
+    fs.cpSync(fixtures.llama, copies.mlx, { recursive: true });
+    fs.writeFileSync(path.join(copies.mlx, 'config.json'), JSON.stringify({
+        ...JSON.parse(fs.readFileSync(path.join(fixtures.llama, 'config.json'), 'utf8')), quantization: { bits: 4, group_size: 64 } }));
+    const h = await hub({
+        'test/llama': { dir: fixtures.llama },
+        'test/moe': { dir: fixtures['qwen3-moe'] },
+        'test/gated': { dir: fixtures.llama, gated: true },
+        'test/bad': { dir: path.join(tmp, 'biased') },
+        // Copies: GGUF-only, a re-quantized MLX export, and ones that lead nowhere.
+        'test/llama-GGUF': { dir: copies.gguf, tags: ['gguf', 'base_model:test/llama', 'base_model:quantized:test/llama'] },
+        'test/llama-4bit': { dir: copies.mlx, tags: ['mlx', 'base_model:test/llama'], library: 'mlx' },
+        'test/moe-GGUF': { dir: copies.gguf },
+        'test/tuned-GGUF': { dir: copies.gguf, tags: ['base_model:test/llama', 'base_model:finetune:test/llama'] },
+        'test/orphan': { dir: copies.gguf },
+        'test/gated-GGUF': { dir: copies.gguf, tags: ['base_model:quantized:test/gated'] },
+        'test/a-GGUF': { dir: copies.gguf, tags: ['base_model:quantized:test/b-GGUF'] },
+        'test/b-GGUF': { dir: copies.gguf, tags: ['base_model:quantized:test/c-GGUF'] },
+        'test/c-GGUF': { dir: copies.gguf, tags: ['base_model:quantized:test/d-GGUF'] },
+        'test/d-GGUF': { dir: copies.gguf, tags: ['base_model:quantized:test/llama-GGUF'] },
+    });
+    setHub(h.url);
+    try {
+        const want = golden.llama.q8;
+        const manifest = await loadManifest('hf:test/llama');
+        const expect = { ...want.manifest, chat_format: 'chatml', eos_token_id: 5 };
+        ok('loadManifest writes the manifest from the repo', same(canon(manifest), expect));
+        ok('the chat template and its end token are read from the tokenizer files',
+            manifest.chat_format === 'chatml' && manifest.eos_token_id === 5 && manifest.model === 'test/llama');
+        ok('the revision is pinned to the commit main names', !h.stats.unpinned, `${h.stats.unpinned} unpinned reads`);
+        ok('no request for a file the listing does not have', h.stats.notFound === 0, `${h.stats.notFound} 404s`);
+
+        const resolved = h.stats.resolve;
+        const block = await loadFile('hf:test/llama', 'block_01.bin');
+        ok('loadFile converts a block to the golden bytes', sha(block) === want.files['block_01.bin']);
+        const head = await loadFile('hf:test/llama', 'lm_head.bin');
+        ok('and the untied head', sha(head) === want.files['lm_head.bin']);
+        ok('a shard is resolved once, then read from its signed URL', h.stats.resolve - resolved <= 2,
+            `${h.stats.resolve - resolved} resolves for ${h.stats.cdn} ranges`);
+
+        h.expire();
+        const again = await loadFile('hf:test/llama', 'block_00.bin');
+        ok('an expired signed URL is resolved again', sha(again) === want.files['block_00.bin']);
+
+        const moe = golden['qwen3-moe'].q8;
+        const m = await loadManifest('hf:test/moe:q8');
+        const desc = m.experts.block_00;
+        const chunks = [];
+        let last = -1;
+        await loadFileInto('hf:test/moe:q8', desc.file, (at, bytes) => {
+            if (at !== (last < 0 ? 0 : last)) throw new Error(`sink called at ${at}, expected ${last}`);
+            chunks.push(Buffer.from(bytes));
+            last = at + bytes.byteLength;
+        }, { bytes: desc.size });
+        ok('loadFileInto streams an experts file in order', sha(Buffer.concat(chunks)) === moe.files[desc.file]);
+        const tail = [];
+        await loadFileInto('hf:test/moe:q8', desc.file, (at, bytes) => { tail.push(Buffer.from(bytes)); },
+            { bytes: desc.size, from: 2 * desc.record_bytes });
+        ok('and resumes from an offset', Buffer.compare(Buffer.concat(tail),
+            Buffer.concat(chunks).subarray(2 * desc.record_bytes)) === 0);
+
+        const f16 = await loadManifest('hf:test/llama:f16');
+        ok('the dtype in the reference picks the build', f16.dtype === 'f16'
+            && sha(await loadFile('hf:test/llama:f16', 'client.bin')) === golden.llama.f16.files['client.bin']);
+
+        const refuse = async (ref, re, label) => {
+            try { await loadManifest(ref); ok(label, false, 'opened'); }
+            catch (e) { ok(label, re.test(e.message) && e.permanent === true, e.message); }
+        };
+        await refuse('hf:test/gated', /gated|access token/, 'a gated repo is refused with the reason');
+        await refuse('hf:test/bad', /q_proj\.bias/, 'an unsupported model is refused with the reason');
+        await refuse('hf:test/missing', /404/, 'a repo that does not exist');
+
+        console.log('sources: one interface over every place weights come from');
+        ok('a URL is not a source; hf: and raw: are', !isSource('/weights/x') && !isSource('https://h/x')
+            && schemeOf('hf:a/b') === 'hf' && schemeOf('raw:https://h/x') === 'raw' && !isSource('s3:bucket/x'));
+        ok('pinned means a commit, or a fingerprint', !isPinned('hf:a/b') && !isPinned('hf:a/b@main:q8')
+            && isPinned(`hf:a/b@${'0'.repeat(40)}`) && !isPinned('raw:https://h/x:q8') && isPinned('raw:https://h/x@0123456789abcdef:q8')
+            && isPinned('/weights/x'));
+        const viaHf = await openSource('hf:test/llama');
+        ok('an hf: source: pinned reference, manifest, tokenizer, chat template',
+            viaHf.ref === 'hf:test/llama@c0ffee:q8' && (await viaHf.manifest()).model === 'test/llama'
+            && (await viaHf.tokenizer()).model.type === 'BPE' && /im_start/.test(await viaHf.chat()) && viaHf.notice === null);
+        ok('a re-upload opened as a source carries the notice', /only GGUF/.test((await openSource('hf:test/llama-GGUF')).notice));
+
+        const rawUrl = `${h.url}/raw/test/llama`;
+        const viaRaw = await openSource(`raw:${rawUrl}:q8`);
+        const print = /@([0-9a-f]{16}):q8$/.exec(viaRaw.ref)?.[1];
+        ok('a raw: source pins itself with a fingerprint', Boolean(print) && viaRaw.ref === `raw:${rawUrl}@${print}:q8`
+            && isPinned(viaRaw.ref) && sourceName(viaRaw.ref) === 'llama');
+        ok('and converts to the same bytes as the hub provider', sha(await viaRaw.buffer('block_01.bin')) === want.files['block_01.bin']
+            && same(canon(await viaRaw.manifest()), { ...want.manifest, chat_format: 'chatml', eos_token_id: 5 }));
+        ok('the loader reads either through the same calls',
+            sha(await loadFile(viaRaw.ref, 'lm_head.bin')) === want.files['lm_head.bin']
+            && (await loadManifest(viaRaw.ref)).model === 'llama');
+        ok('a fingerprint that no longer matches is refused',
+            await openSource(`raw:${rawUrl}@0123456789abcdef:q8`).then(() => false, (e) => /has changed since/.test(e.message) && e.permanent));
+        ok('a URL with no checkpoint is refused', await openSource(`raw:${h.url}/raw/test/none`).then(() => false, (e) => /no config\.json/.test(e.message)));
+        registerSource('mem', { pinned: () => true, name: () => 'mem', open: async (ref) => ({ ref, notice: null, warnings: [],
+            manifest: async () => ({ model: 'from-memory' }), buffer: async () => new ArrayBuffer(4) }) });
+        ok('a new provider is one registration', isSource('mem:x') && (await loadManifest('mem:x')).model === 'from-memory'
+            && (await loadFile('mem:x', 'a.bin')).byteLength === 4);
+
+        console.log('re-uploads lead to their original');
+        const viaGguf = await hfModel('hf:test/llama-GGUF');
+        ok('a GGUF-only repo opens the model its tag says it was quantized from',
+            viaGguf.manifest.model === 'test/llama' && viaGguf.redirect.from === 'test/llama-GGUF'
+            && viaGguf.redirect.to === 'test/llama' && /only GGUF/.test(viaGguf.redirect.why)
+            && sha(await viaGguf.buffer('block_00.bin')) === want.files['block_00.bin']);
+        ok('the reference handed on is the original, pinned', viaGguf.ref === 'hf:test/llama@c0ffee:q8');
+        const viaMlx = await hfModel('hf:test/llama-4bit:f32');
+        ok('a quantized safetensors copy does too, by its untyped tag',
+            viaMlx.manifest.model === 'test/llama' && /already quantized/.test(viaMlx.redirect.why) && viaMlx.manifest.dtype === 'f32');
+        const byName = await hfModel('hf:test/moe-GGUF');
+        ok('with no tag, the name without its suffix is tried', byName.manifest.model === 'test/moe' && /its name/.test(byName.redirect.why));
+        ok('an ordinary repo is not redirected', (await hfModel('hf:test/llama')).redirect === null);
+        await refuse('hf:test/tuned-GGUF', /only GGUF.*does not exist|names no original/, 'a fine-tune is not followed to the model it was tuned from');
+        await refuse('hf:test/orphan', /only GGUF.*names no original/, 'a copy with no original is refused');
+        await refuse('hf:test/a-GGUF', /did not reach a readable model in 3 steps/, 'a chain of copies ends');
+        await refuse('hf:test/gated-GGUF', /access token/, 'a copy of a gated model says the original needs a token');
+
+        console.log('access tokens');
+        try { await loadManifest('hf:test/gated'); } catch (e) {
+            ok('without one, a gated repo says it needs a token', /needs a HuggingFace access token/.test(e.message), e.message);
+        }
+        setToken('wrong');
+        try { await loadManifest('hf:test/gated'); ok('a refused token', false); } catch (e) {
+            ok('a refused token says so, and why it might be', /token was refused.*licence/.test(e.message), e.message);
+        }
+        setToken('secret');
+        const hubBefore = h.stats.hubAuth;
+        const gm = await loadManifest('hf:test/gated');
+        ok('with setToken, a gated repo opens through the loader', gm.model === 'test/gated'
+            && sha(await loadFile('hf:test/gated', 'block_00.bin')) === want.files['block_00.bin']);
+        ok('the token went to the hub', h.stats.hubAuth > hubBefore);
+        ok('and never to the signed CDN URL', h.stats.cdn > 0 && h.stats.cdnAuth === 0, `${h.stats.cdnAuth} of ${h.stats.cdn}`);
+        // The tokenizer is read through the opened model: authorised, and from the original.
+        await tokenizer.load('hf:test/gated').catch(() => {});
+        ok('the tokenizer request is authorised too', h.stats.tokenizerAuth > 0);
+        const viaGated = await hfModel('hf:test/gated-GGUF');
+        ok('a copy of a gated model opens once there is a token', viaGated.manifest.model === 'test/gated');
+        setToken(null);
+        const info = await httpRepo('test/gated', { token: 'secret' }).info();
+        const gated = await openModel(httpRepo('test/gated', { revision: info.sha, token: 'secret', files: info.files }),
+            { dtype: 'q8' });
+        ok('a token passed to one repo opens it without the global one', gated.errors.length === 0
+            && sha(await gated.buffer('block_00.bin')) === want.files['block_00.bin']);
+
+        // One block costs that block's tensors, not the checkpoint.
+        const fresh = await openModel(httpRepo('test/llama', { revision: 'c0ffee' }), { dtype: 'q8' });
+        const before = h.stats.cdnBytes;
+        await fresh.buffer('block_00.bin');
+        // bf16 bytes of one block: two norms, q and o, k and v (GQA), the FFN.
+        const block0 = 2 * (2 * 72 + 2 * 72 * 72 + 2 * 36 * 72 + 3 * 72 * 136);
+        ok("loading one block reads only that block's tensors", h.stats.cdnBytes - before === block0,
+            `${h.stats.cdnBytes - before} bytes, block is ${block0}`);
+        ok('Shards.read counts the same', fresh.shards.read === block0);
+
+        console.log('the converted-file cache');
+        const cache = diskCache(path.join(tmp, 'cache'));
+        const open = () => openModel(httpRepo('test/llama', { revision: 'c0ffee' }), { dtype: 'q8', cache });
+        const cold = await open();
+        const coldBlock = await cold.buffer('block_00.bin');
+        const warm = await open();
+        const sent = h.stats.cdnBytes;
+        const warmBlock = await warm.buffer('block_00.bin');
+        ok('a second load reads the converted file and asks the hub for no weights',
+            h.stats.cdnBytes === sent && sha(warmBlock) === want.files['block_00.bin'] && sha(coldBlock) === sha(warmBlock),
+            `${h.stats.cdnBytes - sent} bytes`);
+        const entry = warm.manifest.files['block_00.bin'][3];
+        const slice = new Uint8Array(await warm.buffer('block_00.bin', null, { from: entry.offset + 3, to: entry.offset + 999 }));
+        ok('a range of a cached file comes from the cache', h.stats.cdnBytes === sent
+            && Buffer.compare(slice, new Uint8Array(warmBlock).subarray(entry.offset + 3, entry.offset + 999)) === 0);
+        await warm.buffer('client.bin', null, { from: 0, to: 64 });
+        const listing = () => fs.readdirSync(cache.root).flatMap((d) => fs.readdirSync(path.join(cache.root, d)));
+        ok('a partial read caches nothing', same(listing().sort(), ['KEY', 'block_00.bin']), `${listing()}`);
+        const it = warm.stream('lm_head.bin')[Symbol.asyncIterator]();
+        await it.next();
+        await it.return();
+        ok('a load abandoned midway leaves no file', same(listing().sort(), ['KEY', 'block_00.bin']), `${listing()}`);
+        const other = await openModel(httpRepo('test/llama', { revision: 'c0ffee' }), { dtype: 'f32', cache });
+        ok('another dtype is another key', sha(await other.buffer('block_00.bin')) === golden.llama.f32.files['block_00.bin']
+            && fs.readdirSync(cache.root).length === 2);
+        ok('the key names repo, commit, dtype and converter version',
+            listing().includes('KEY') && fs.readdirSync(cache.root).some((d) =>
+                fs.readFileSync(path.join(cache.root, d, 'KEY'), 'utf8').trim() === `test/llama@c0ffee:q8:c${CONVERT_VERSION}`));
+
+        console.log('the cache has a budget');
+        ok('the oldest models go first, until the rest fits', same(evictions(
+            [{ key: 'a', bytes: 40, used: 3 }, { key: 'b', bytes: 40, used: 1 }, { key: 'c', bytes: 40, used: 2 }], 90), ['b']));
+        ok('the model being written is never dropped', same(evictions(
+            [{ key: 'a', bytes: 500, used: 1 }, { key: 'b', bytes: 40, used: 2 }], 100, 'a'), ['b']));
+        ok('under budget nothing goes', evictions([{ key: 'a', bytes: 10, used: 1 }], 100).length === 0);
+        const small = diskCache(path.join(tmp, 'cache-small'), { budget: 60000 });
+        const m1 = await openModel(httpRepo('test/llama', { revision: 'c0ffee' }), { dtype: 'q8', cache: small });
+        await m1.buffer('block_00.bin');
+        await new Promise((r) => setTimeout(r, 20));
+        const m2 = await openModel(httpRepo('test/moe', { revision: 'c0ffee' }), { dtype: 'q8', cache: small });
+        await m2.buffer('block_00.bin');
+        const u1 = await small.usage();
+        ok('two small models fit', u1.models === 2 && u1.bytes > 0 && u1.budget === 60000, JSON.stringify(u1));
+        const m3 = await openModel(httpRepo('test/llama', { revision: 'c0ffee' }), { dtype: 'f32', cache: small });
+        await m3.buffer('block_00.bin');
+        const keys = fs.readdirSync(small.root).map((d) => fs.readFileSync(path.join(small.root, d, 'KEY'), 'utf8').trim());
+        ok('a third pushes out the least recently used', !keys.some((k) => k.startsWith('test/llama@c0ffee:q8'))
+            && keys.some((k) => k.startsWith('test/llama@c0ffee:f32')), keys.join(' | '));
+    } finally {
+        setHub(null);
+        await h.close();
+    }
+}
+
+fs.rmSync(tmp, { recursive: true, force: true });
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

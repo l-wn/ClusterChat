@@ -28,6 +28,9 @@ import { openRoom } from './room.js';
 import { MAX_GB } from './lend.js';
 import { installRtcProxy } from './rtc-proxy.js';
 import { packError } from './serve-protocol.js';
+import { setToken } from './hf/repo.js';
+import { setCache } from './hf/source.js';
+import { opfsCache } from './hf/opfs-cache.js';
 
 // What the Runner tells the page about itself. `engine.runner` is a live object
 // holding GPUBuffers, Maps and session frames, so only these numbers cross —
@@ -265,7 +268,13 @@ export function install(post) {
         // non-extractable CryptoKey, which cannot be cloned. crypto.subtle is
         // available here, so the room is derived on this side and the page
         // keeps only its tag and historyTag (see the snapshot).
-        async connect({ invite, relayOnly, chats, sessions, snaps, ctx, server }) {
+        //
+        // `source` is what a model converted on the way in needs in this
+        // realm, where the engine loads it: an access token for gated
+        // repositories, and whether to keep converted files (sources.js).
+        async connect({ invite, relayOnly, chats, sessions, snaps, ctx, server, source }) {
+            if (source?.token !== undefined) setToken(source.token);
+            if (source?.cache) setCache(opfsCache(source.cacheBytes ? { budget: source.cacheBytes } : {}));
             const room = await openRoom(invite?.secret ?? null,
                 { model: invite?.model ?? null, overrideToken: invite?.overrideToken ?? null });
             const platform = {

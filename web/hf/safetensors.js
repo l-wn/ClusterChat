@@ -1,0 +1,196 @@
+// Reads tensors out of a HuggingFace checkpoint's safetensors shards by byte
+// range, without downloading a shard. The JS twin of `class Shards` in
+// tools/convert_hf.py.
+//
+// A safetensors file is an 8-byte little-endian header length, that many bytes
+// of JSON ({ name: { dtype, shape, data_offsets: [from, to] } }), then the
+// tensor data, with offsets counted from the end of the header. So one small
+// read per shard gives every tensor's shape and position, and a tensor's rows
+// are one contiguous range.
+//
+// `repo` is the transport (repo.js's httpRepo, or a directory reader in
+// tools/): { json(path), range(path, from, to) → Uint8Array }.
+
+import { fromF16 } from '../f16.js';
+
+// Bytes asked for with the header length. Most headers fit, so a shard's
+// header costs one request.
+const HEADER_GUESS = 256 * 1024;
+
+// A header larger than this is not a checkpoint this code should parse.
+const HEADER_MAX = 256 * 1024 * 1024;
+
+// Source dtypes the converter reads. Everything is widened to f32, exactly.
+const BYTES = { F32: 4, F16: 2, BF16: 2, F64: 8 };
+
+// Bytes per range request, and how many requests one read keeps in flight.
+const PIECE = 8 * 1024 * 1024;
+const PARALLEL = 6;
+
+// A tensor read whole and kept for the file being built, when several output
+// tensors are cut from it (q_proj's query and gate rows, in_proj_qkv's three
+// projections). Above this size its parts are read one range at a time.
+const PIN_MAX = 512 * 1024 * 1024;
+
+export async function readHeader(repo, path) {
+    let head = await repo.range(path, 0, HEADER_GUESS - 1);
+    if (head.byteLength < 8) throw new Error(`${path}: too short to be safetensors`);
+    const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
+    const n = Number(view.getBigUint64(0, true));
+    if (!(n > 0 && n <= HEADER_MAX)) throw new Error(`${path}: implausible safetensors header length ${n}`);
+    if (head.byteLength < 8 + n) {
+        const rest = await repo.range(path, head.byteLength, 8 + n - 1);
+        const all = new Uint8Array(8 + n);
+        all.set(head, 0);
+        all.set(rest, head.byteLength);
+        head = all;
+    }
+    let json;
+    try {
+        json = JSON.parse(new TextDecoder().decode(head.subarray(8, 8 + n)));
+    } catch (e) {
+        throw new Error(`${path}: safetensors header is not JSON (${e.message})`);
+    }
+    const tensors = new Map();
+    for (const [name, t] of Object.entries(json)) {
+        if (name === '__metadata__') continue;
+        tensors.set(name, { dtype: t.dtype, shape: t.shape, path,
+                            at: 8 + n + t.data_offsets[0],
+                            bytes: t.data_offsets[1] - t.data_offsets[0] });
+    }
+    return tensors;
+}
+
+// A composite VLM checkpoint nests the text stack under model.language_model.
+// The converter addresses tensors by the text backbone's names.
+export const normalize = (key) => key.startsWith('model.language_model.')
+    ? 'model.' + key.slice('model.language_model.'.length) : key;
+
+export class Shards {
+    constructor(repo, tensors) {
+        this.repo = repo;
+        this.tensors = tensors;          // normalized name → { dtype, shape, path, at, bytes }
+        this.pinned = new Map();         // name → Uint8Array of the whole tensor
+        this.read = 0;                   // source bytes fetched, for progress and tests
+    }
+
+    // Every shard's header. A sharded checkpoint lists its files in
+    // model.safetensors.index.json; a small one is a single model.safetensors.
+    static async open(repo) {
+        const index = await repo.json('model.safetensors.index.json');
+        const paths = index ? [...new Set(Object.values(index.weight_map))].sort()
+                            : ['model.safetensors'];
+        const tensors = new Map();
+        const headers = await Promise.all(paths.map((p) => readHeader(repo, p)));
+        for (const header of headers) {
+            for (const [name, t] of header) tensors.set(normalize(name), t);
+        }
+        return new Shards(repo, tensors);
+    }
+
+    has(key) { return this.tensors.has(key); }
+    keys() { return this.tensors.keys(); }
+    info(key) {
+        const t = this.tensors.get(key);
+        if (!t) throw new Error(`checkpoint has no tensor ${key}`);
+        return t;
+    }
+
+    // name → { dtype, shape }: all ingest.js needs, and small enough to send.
+    table() {
+        const out = new Map();
+        for (const [k, t] of this.tensors) out.set(k, { dtype: t.dtype, shape: t.shape });
+        return out;
+    }
+
+    async pin(key) {
+        const t = this.info(key);
+        if (t.bytes > PIN_MAX || this.pinned.has(key)) return;
+        this.pinned.set(key, await this.#fetch(t, 0, t.bytes));
+    }
+
+    unpin() { this.pinned.clear(); }
+
+    // One span of a tensor's bytes, fetched as PIECE-sized ranges, a few at a
+    // time: a failed range costs one piece, and a large tensor downloads over
+    // several connections.
+    async #fetch(t, from, n) {
+        const start = t.at + from;
+        if (n <= PIECE) {
+            const buf = await this.repo.range(t.path, start, start + n - 1);
+            if (buf.byteLength !== n) throw new Error(`${t.path}: asked for ${n} bytes at ${start}, got ${buf.byteLength}`);
+            this.read += n;
+            return buf;
+        }
+        const out = new Uint8Array(n);
+        const pieces = Math.ceil(n / PIECE);
+        let next = 0;
+        const worker = async () => {
+            for (;;) {
+                const i = next++;
+                if (i >= pieces) return;
+                const lo = i * PIECE, len = Math.min(PIECE, n - lo);
+                const buf = await this.repo.range(t.path, start + lo, start + lo + len - 1);
+                if (buf.byteLength !== len) throw new Error(`${t.path}: asked for ${len} bytes at ${start + lo}, got ${buf.byteLength}`);
+                out.set(buf, lo);
+                this.read += len;
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(PARALLEL, pieces) }, worker));
+        return out;
+    }
+
+    // A small integer tensor's values, as decimal strings when they may not
+    // fit a double (I64/U64) and as numbers otherwise. For buffers a manifest
+    // records (the PLE hash parameters), never for weights.
+    async ints(key) {
+        const t = this.info(key);
+        const raw = await this.#fetch(t, 0, t.bytes);
+        const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+        const read = { I64: [8, (o) => view.getBigInt64(o, true)], U64: [8, (o) => view.getBigUint64(o, true)],
+                       I32: [4, (o) => view.getInt32(o, true)], U32: [4, (o) => view.getUint32(o, true)] }[t.dtype];
+        if (!read) throw new Error(`${key}: ${t.dtype} is not an integer buffer this reader takes`);
+        const out = [];
+        for (let o = 0; o < t.bytes; o += read[0]) out.push(read[1](o));
+        return out;
+    }
+
+    // Rows [r0, r0 + n) of a tensor viewed as [rows, width], as f32.
+    async rows(key, r0, n, width) {
+        const t = this.info(key);
+        const size = BYTES[t.dtype];
+        if (!size) throw new Error(`${key}: dtype ${t.dtype} is not a float the converter reads`);
+        const from = r0 * width * size, len = n * width * size;
+        if (from + len > t.bytes) {
+            throw new Error(`${key}: rows ${r0}..${r0 + n} of width ${width} lie past its ${t.bytes} bytes`);
+        }
+        const held = this.pinned.get(key);
+        const raw = held ? held.subarray(from, from + len) : await this.#fetch(t, from, len);
+        return decode(raw, t.dtype);
+    }
+}
+
+// Raw little-endian tensor bytes → f32. Every conversion here is exact: a
+// bf16 is the top half of an f32, and every f16 is representable.
+export function decode(raw, dtype) {
+    // A typed-array view needs alignment the range read does not promise.
+    const size = BYTES[dtype];
+    const aligned = raw.byteOffset % size === 0
+        ? raw : new Uint8Array(raw);                 // a copy starts at offset 0
+    const count = raw.byteLength / size;
+    if (dtype === 'F32') {
+        return new Float32Array(aligned.buffer, aligned.byteOffset, count).slice();
+    }
+    if (dtype === 'BF16') {
+        const src = new Uint16Array(aligned.buffer, aligned.byteOffset, count);
+        const out = new Float32Array(count);
+        const bits = new Uint32Array(out.buffer);
+        for (let i = 0; i < count; i++) bits[i] = src[i] << 16;
+        return out;
+    }
+    if (dtype === 'F16') {
+        return fromF16(new Uint16Array(aligned.buffer, aligned.byteOffset, count));
+    }
+    // F64 rounds, as torch's .to(float32) does.
+    return Float32Array.from(new Float64Array(aligned.buffer, aligned.byteOffset, count));
+}

@@ -334,7 +334,9 @@ function formulaWeightBytes(d, kind, index = null) {
     // fused projection and two head-dim norms.
     const ix = kind === 'indexed_attention' && d.indexer
         ? (d.indexer.nHeads + 1) * d.indexer.headDim * H + 2 * d.indexer.headDim : 0;
-    return (qDim * H * (hybrid ? 3 : 2) + kv * H * 2 + ffn + hc + ix) * (d.bytes ?? 4);
+    // Qwen2's three projection biases; a rounding error next to the matrices.
+    const bias = d.attnBias || d.attn_bias ? qDim + 2 * kv : 0;
+    return (qDim * H * (hybrid ? 3 : 2) + kv * H * 2 + ffn + hc + ix + bias) * (d.bytes ?? 4);
 }
 
 // The FFN's weights (in weight counts, not bytes): the dense SwiGLU, or on a

@@ -74,6 +74,20 @@
       border: 1.5px solid var(--rule-strong); border-radius: var(--r-lg); cursor: pointer; background: #fff;
       transition: border-color .18s var(--ease), box-shadow .18s var(--ease), transform .18s var(--ease); }
     .choice:hover { border-color: var(--faint); }
+    .bring { margin-top: 18px; display: flex; flex-direction: column; gap: 8px; }
+    .bring label { font-weight: 600; font-size: 14px; }
+    .bring-row { display: flex; gap: 8px; }
+    .bring-row input { flex: 1; min-width: 0; padding: 10px 12px; border: 1px solid var(--rule-strong); border-radius: 10px;
+        background: #fff; color: inherit; font: inherit; font-size: 14px; }
+    .bring-row input:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+    .bring-row button { padding: 10px 16px; border: 1px solid var(--rule-strong); border-radius: 10px; background: #fff;
+        color: inherit; font: inherit; font-weight: 600; font-size: 14px; cursor: pointer; }
+    .bring-row button:disabled { opacity: .6; cursor: default; }
+    .bring-out { font-size: 13px; line-height: 1.45; color: var(--muted); }
+    .bring-out.bad { color: var(--err, #b42318); }
+    .bring-out ul { margin: 4px 0 0; padding-left: 18px; }
+    .bring-out .warn { margin: 8px 0 0; padding: 8px 10px; border-radius: 8px; background: #fff7e6; color: #8a5a00;
+        border: 1px solid #f0d28a; }
     .choice input { position: absolute; opacity: 0; pointer-events: none; }
     .choice:has(input:checked) { border-color: var(--signal); box-shadow: 0 0 0 3px var(--signal-soft); }
     .choice:has(input:focus-visible) { outline: 2px solid var(--signal); outline-offset: 3px; }
@@ -241,6 +255,15 @@
           <div class="group-body">
           <p class="why">Bigger models give better answers and need more graphics card memory from your group.</p>
           <div class="choices two" id="models"></div>
+          <div class="bring" id="bring" hidden>
+            <label for="link">Or bring one from HuggingFace</label>
+            <div class="bring-row">
+              <input id="link" type="text" inputmode="url" spellcheck="false" autocomplete="off" autocapitalize="off"
+                     placeholder="huggingface.co/Qwen/Qwen2.5-7B-Instruct">
+              <button id="check" type="button">Check</button>
+            </div>
+            <div class="bring-out" id="linkOut" aria-live="polite" hidden></div>
+          </div>
         </div>
         </details>
 

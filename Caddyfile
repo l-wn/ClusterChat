@@ -30,10 +30,12 @@
 		# else (fonts, icons, the signaling wss) is same-origin.
 		Cross-Origin-Embedder-Policy require-corp
 		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()"
+		# huggingface.co and its CDN hosts are for a cluster whose model is
+		# loaded from its HuggingFace repository (web/model/sources.js).
 		# Report-only until a full session shows no violations. Then rename it
 		# to Content-Security-Policy. connect-src 'self' covers the same-origin
 		# wss.
-		Content-Security-Policy-Report-Only "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' {$WEIGHTS_ORIGIN:https://weights.clusterchat.io}; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+		Content-Security-Policy-Report-Only "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' {$WEIGHTS_ORIGIN:https://weights.clusterchat.io} https://huggingface.co https://*.huggingface.co https://*.hf.co; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 	}
 }
 
@@ -63,6 +65,12 @@
 	# The GitHub star count for the front page's star button, which the
 	# signaling server keeps (signal-server.js).
 	handle /stars.json {
+		reverse_proxy 127.0.0.1:8080
+	}
+
+	# Which model sources a visitor may bring by link, for the create page
+	# (signal-server.js, MODEL_SOURCES).
+	handle /sources.json {
 		reverse_proxy 127.0.0.1:8080
 	}
 

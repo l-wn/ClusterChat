@@ -20,10 +20,14 @@ const ROOT = new URL('..', import.meta.url).pathname;
 const TARGETS = {
     'tiny-moe':   { weights: '/weights/tiny-moe-hf',   oracle: '/oracle/tiny-moe' },
     'tiny-next':  { weights: '/weights/tiny-next-hf',  oracle: '/oracle/tiny-next' },
+    // The Qwen3.5 hybrid with routed FFNs (--family qwen3_5_moe).
+    'tiny-qwen35moe': { weights: '/weights/tiny-qwen35moe-hf', oracle: '/oracle/tiny-qwen35moe' },
     // The qwen4_exp variants (tools/dump_tiny_qwen4_oracle.py): QSA +
     // hyper-connections, and the full architecture with a PLE layer.
     'tiny-qwen4-qsa': { weights: '/weights/tiny-qwen4-qsa-hf', oracle: '/oracle/tiny-qwen4-qsa' },
     'tiny-qwen4':     { weights: '/weights/tiny-qwen4-hf',     oracle: '/oracle/tiny-qwen4' },
+    // The same with output_gate_type "sigmoid", as the published Flash-Next has (--gate sigmoid).
+    'tiny-qwen4-sig': { weights: '/weights/tiny-qwen4-sig-hf', oracle: '/oracle/tiny-qwen4-sig' },
 };
 const only = process.argv[2];
 const names = only ? [only] : Object.keys(TARGETS);

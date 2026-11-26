@@ -10,12 +10,19 @@ import { REFUSED } from '../web/net.js';
 import { readInvite, inviteModel, openRoom } from '../web/room.js';
 import { templates } from './plugins.js';
 import { cacheTokenizer, cacheWeights } from './cache.js';
+import { diskCache } from './hf-cache.js';
+import { setCache as setHfCache } from '../web/hf/source.js';
+import { setToken as setHfToken } from '../web/hf/repo.js';
 import { fsPleReader } from './ple.js';
 
 globalThis.crypto ??= webcrypto;    // Node 18
 cacheTokenizer();
 // Bytes of weights from the disk cache and from the network, for the screen.
 export const downloads = cacheWeights();
+// A checkpoint loaded straight from HuggingFace is converted here; keep the result.
+setHfCache(diskCache());
+// For gated repositories. Sent to huggingface.co only.
+setHfToken(process.env.HF_TOKEN);
 
 export const DEFAULT_SERVER = 'https://clusterchat.io';
 const LINK_WAIT_MS = 30000;

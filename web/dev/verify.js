@@ -150,6 +150,9 @@ const kvTol = (want, tol) => {
 };
 
 // Runs every stage and returns { rows, ok }. `w` must be the real loaded weights.
+// Whether block 0 has a k_proj bias, set by each verifier before its k rows.
+let KB = false;
+
 export async function verifyAgainstOracle(device, d, w, oracle,
                                           { maxDecodeSteps = 20, dtype = 'f32' } = {}) {
     if (d.ple) {
@@ -196,7 +199,8 @@ export async function verifyAgainstOracle(device, d, w, oracle,
     // assume a full-attention block 0 (see loadOracle), and compares only
     // block_00's output.
     if (!d.hybrid) {
-        run('ln1', (pass) => rmsnorm(device, pass, s.x, w.layers[0].input_layernorm, s.h, T, H));
+        run('ln1', (pass) => rmsnorm(device, pass, s.x, w.layers[0].input_layernorm, s.h, T, H, d.rms_eps));
+        KB = !!w.layers[0].k_bias;
         r.close('block00 rmsnorm (input_layernorm)', await read(s.h, T * H),
             oracle.block00_ln1.data, TOL.block0);
     }
@@ -206,12 +210,15 @@ export async function verifyAgainstOracle(device, d, w, oracle,
     if (!d.hybrid) {
         const kvDim = d.n_kv_heads * D;
         r.close('block00 q_proj', await read(s.q, T * d.n_heads * D), oracle.block00_q.data, TOL.block0);
-        r.close('block00 k_proj', await read(s.k, T * kvDim), oracle.block00_k.data, TOL.block0);
+        // A k_proj bias (Qwen2) never reaches s.k or the cache: its share of
+        // the scores is added exactly (kernels.js k_bias_scores), so these two
+        // have nothing to be compared with. The attention output row covers it.
+        if (!KB) r.close('block00 k_proj', await read(s.k, T * kvDim), oracle.block00_k.data, TOL.block0);
         r.close('block00 v_proj', await read(s.v, T * kvDim), oracle.block00_v.data, TOL.block0);
 
         r.close('block00 rope(Q)', await read(s.qh, d.n_heads * T * D),
             oracle.block00_q_rope.data, TOL.rope);
-        r.close('block00 rope(K cache)', await kCacheRows(), oracle.block00_k_rope.data,
+        if (!KB) r.close('block00 rope(K cache)', await kCacheRows(), oracle.block00_k_rope.data,
             kvTol(oracle.block00_k_rope.data, TOL.rope));
 
         r.close('block00 attn out (o_proj)', await read(s.attn, T * H),
@@ -405,7 +412,8 @@ export async function verifyAgainstOracleStreaming(device, { baseUrl, manifest, 
     w.layers[0] = b0;
 
     if (!coarse) {
-        run('ln1', (pass) => rmsnorm(device, pass, s.x, b0.input_layernorm, s.h, T, H));
+        run('ln1', (pass) => rmsnorm(device, pass, s.x, b0.input_layernorm, s.h, T, H, d.rms_eps));
+        KB = !!b0.k_bias;
         r.close('block00 rmsnorm (input_layernorm)', await read(s.h, T * H),
             oracle.block00_ln1.data, TOL.block0);
     }
@@ -415,12 +423,15 @@ export async function verifyAgainstOracleStreaming(device, { baseUrl, manifest, 
     if (!coarse) {
         const kvDim = d.n_kv_heads * D;
         r.close('block00 q_proj', await read(s.q, T * d.n_heads * D), oracle.block00_q.data, TOL.block0);
-        r.close('block00 k_proj', await read(s.k, T * kvDim), oracle.block00_k.data, TOL.block0);
+        // A k_proj bias (Qwen2) never reaches s.k or the cache: its share of
+        // the scores is added exactly (kernels.js k_bias_scores), so these two
+        // have nothing to be compared with. The attention output row covers it.
+        if (!KB) r.close('block00 k_proj', await read(s.k, T * kvDim), oracle.block00_k.data, TOL.block0);
         r.close('block00 v_proj', await read(s.v, T * kvDim), oracle.block00_v.data, TOL.block0);
 
         r.close('block00 rope(Q)', await read(s.qh, d.n_heads * T * D),
             oracle.block00_q_rope.data, TOL.rope);
-        r.close('block00 rope(K cache)', await kCacheRows(), oracle.block00_k_rope.data,
+        if (!KB) r.close('block00 rope(K cache)', await kCacheRows(), oracle.block00_k_rope.data,
             kvTol(oracle.block00_k_rope.data, TOL.rope));
 
         r.close('block00 attn out (o_proj)', await read(s.attn, T * H),

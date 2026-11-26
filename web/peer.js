@@ -16,7 +16,9 @@ import { EngineClient } from './serve-client.js';
 import { positions, coverage, holders, holding, filling, describeRange, storedBytes, costDims,
          blockBytes, blockWeightBytes, endBytes, mtpBytes,
          positionBytes as splitPositionBytes, missingBytes as splitMissingBytes } from './split.js';
-import { chatFormat, stopRe } from './prompt.js';
+import { chatFormat, stopRe, hasThinking, chatNotice } from './prompt.js';
+import { isSource, openSource } from './model/sources.js';
+import { setToken as setHubToken } from './hf/repo.js';
 import { runTurn } from './turn.js';
 import { makeMessage } from './message.js';
 import { summarize, formatLine, formatText } from './profile.js';
@@ -864,7 +866,13 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
         // non-extractable CryptoKey and cannot be cloned, so the worker
         // derives the same room from the same secret. This side keeps its own
         // for `historyTag` (the saved chats) and `tag` (the header chip).
+        // For a model loaded from its source (sources.js): an access token
+        // for gated repositories, kept in localStorage and never in the URL,
+        // and the cache of converted files, which a peer always keeps.
+        const token = (() => { try { return localStorage.getItem('hf_token'); } catch { return null; } })();
+        setHubToken(token);
         ({ manifest } = await engine.connect({
+            source: { token, cache: true },
             invite: { secret, model: inviteModel(location.hash) },
             relayOnly: !directParam(),
             chats: creatorChats(secret),
@@ -891,7 +899,26 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
     // here.
     attach();
     render();
-    ui.thinkingLabel.hidden = CHAT !== 'qwen';
+    ui.thinkingLabel.hidden = !hasThinking(CHAT);
+    // A model loaded from its source may have more to say: that the link was
+    // a re-upload and its original is what runs, and which prompt format its
+    // own chat template calls for.
+    if (isSource(running.weights)) {
+        openSource(running.weights).then(async (source) => {
+            if (source.notice) note(source.notice);
+            // A family not compared with its reference: it runs, and may be wrong.
+            if (source.warnings?.length) {
+                note(`⚠ ${manifest.model} is a kind of model that has not been verified here. It runs, but its `
+                    + 'answers may be wrong in ways that show no error.');
+            }
+            const template = await source.chat();
+            CHAT = chatFormat(manifest, template);
+            TURN_RE = stopRe(CHAT);
+            ui.thinkingLabel.hidden = !hasThinking(CHAT);
+            const weaker = chatNotice(manifest, template);
+            if (weaker) note(weaker);
+        }).catch((err) => console.warn('could not read the model source for its notices:', err));
+    }
     // The model's name: beside the brand in the header, and heading its bar
     // on the pre-join card.
     const modelName = manifest.model.split('/').pop();

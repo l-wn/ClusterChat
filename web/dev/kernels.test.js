@@ -17,7 +17,7 @@
 import {
     F32, DIMS, uploadF32, uploadF16, uploadQ8, makeStorage, readF32,
     matmulNobias, GEMV_ROWS_MAX, topkRows, topkPairs, argmaxRows, gatherEmbedNoPos, rmsnorm, reshapeHeads, storeKV, kvRowWords, dequantKV, uploadU32, rope,
-    qkScoresGQA, causalSoftmax, attnAVGQA, mergeHeads, addInplace, siluMul, withPass,
+    qkScoresGQA, kBiasScores, causalSoftmax, attnAVGQA, mergeHeads, addInplace, addBias, siluMul, withPass,
     sigmoidMul, roundF16, causalConv1d, l2NormalizeHeads, gatedDeltaNetStep, updateConvHistory,
     moeRoute, moeGus, moeDnc, sigmoidScaleAdd,
     qsaPrep, qsaPool, qsaScore, qsaSelect,
@@ -1207,6 +1207,45 @@ async function testAddInplace(device, r) {
     r.close('add_inplace', await readF32(device, ab, N * F32), addInplaceCPU(a, b));
 }
 
+async function testAddBias(device, r) {
+    const T = 7, N = 150;                           // T*N is not a multiple of 256
+    const rng = makeRng(9);
+    const y = randF32(T * N, rng), b = randF32(N, rng);
+
+    const yb = uploadF32(device, y), bb = uploadF32(device, b);
+    submit(device, 'add_bias', (pass) => addBias(device, pass, yb, bb, T, N));
+
+    r.close('add_bias', await readF32(device, yb, T * N * F32), y.map((v, i) => v + b[i % N]));
+}
+
+// What a k_proj bias adds to the scores: q . rope_t(b) / sqrt(D), computed
+// here in f64 with the rope table's own angles, on top of scores already there.
+async function testKBiasScores(device, r) {
+    const T_new = 5, T_act = 11, D = 16, nHeads = 4, group = 2, nKV = nHeads / group, theta = 10000;
+    const rng = makeRng(21);
+    for (const rot of [D, D / 2]) {                 // full and partial rotary
+        const Q = randF32(nHeads * T_new * D, rng), bias = randF32(nKV * D, rng);
+        const before = randF32(nHeads * T_new * T_act, rng);
+        const want = Float32Array.from(before);
+        const half = rot / 2;
+        for (let h = 0; h < nHeads; h++) for (let i = 0; i < T_new; i++) for (let t = 0; t < T_act; t++) {
+            const q = h * T_new * D + i * D, b = Math.floor(h / group) * D;
+            let sum = 0;
+            for (let p = 0; p < half; p++) {
+                const ang = t * Math.pow(theta, -(2 * p) / rot), cs = Math.cos(ang), sn = Math.sin(ang);
+                sum += Q[q + p] * (bias[b + p] * cs - bias[b + p + half] * sn)
+                     + Q[q + p + half] * (bias[b + p + half] * cs + bias[b + p] * sn);
+            }
+            for (let c = rot; c < D; c++) sum += Q[q + c] * bias[b + c];
+            want[h * T_new * T_act + i * T_act + t] += sum / Math.sqrt(D);
+        }
+        const qb = uploadF32(device, Q), bb = uploadF32(device, bias), sb = uploadF32(device, before);
+        submit(device, 'k_bias_scores', (pass) =>
+            kBiasScores(device, pass, qb, bb, sb, T_new, T_act, D, nHeads, group, { theta, rotDim: rot }));
+        r.close(`k_bias_scores rot=${rot}`, await readF32(device, sb, want.length * F32), want);
+    }
+}
+
 async function testSiluMul(device, r) {
     const N = 1000;
     const rng = makeRng(9);
@@ -2284,6 +2323,8 @@ export async function runAllTests(device) {
     await testRmsnorm(device, r);
     await testSiluMul(device, r);
     await testAddInplace(device, r);
+    await testAddBias(device, r);
+    await testKBiasScores(device, r);
     await testReshapeMergeHeads(device, r);
     await testStoreKV(device, r);
     await testRoundF16(device, r);

@@ -13,7 +13,7 @@ import { loadManifest, loadWeights, dimsFromManifest, activeWeights } from './mo
 import { forwardIds } from './model/generate.js';
 import { penaltyState, sampleFromLogitsRow } from './model/sampling.js';
 import { encode, decode } from './model/tokenizer.js';
-import { chatFormat, wrapTurn, stopRe } from './prompt.js';
+import { chatFormat, wrapTurn, stopRe, hasThinking } from './prompt.js';
 import { splitReasoning } from './turn.js';
 import { makeMessage } from './message.js';
 
@@ -141,7 +141,7 @@ export async function boot() {
     EOS = manifest.eos_token_id ?? 0;
     CHAT = chatFormat(manifest);
     TURN_RE = stopRe(CHAT);
-    ui.thinkingLabel.hidden = CHAT !== 'qwen';
+    ui.thinkingLabel.hidden = !hasThinking(CHAT);
 
     const problems = checkDims(d);
     if (problems.length) {

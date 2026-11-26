@@ -18,6 +18,8 @@
 import { uploadF32, uploadF16, uploadQ8, isQ8, q8Of, DIMS, MOE_EXPERTS_MAX } from './kernels.js';
 import { DTYPE_BYTES, storedBytes, fileBytes, rowWidth } from '../split.js';
 
+import { isSource, openSource } from './sources.js';
+
 // Weight formats the kernels can read. f16 and q8 reduce the download and the
 // VRAM a range costs. The shaders convert to f32 on read, so all accumulation
 // is f32.
@@ -72,7 +74,7 @@ export function activeWeights() {
         const url = cfg.url.replace(/\/$/, '');
         // A bare host is a valid relative URL and would be fetched from this
         // page's origin, so it is rejected.
-        if (!url.startsWith('/') && !/^https?:\/\//.test(url)) {
+        if (!url.startsWith('/') && !/^https?:\/\//.test(url) && !isSource(url)) {
             throw new Error(`${CHECKPOINT_URL}: "${url}" has no scheme and is not a ` +
                 `rooted path, so it would be resolved against this page rather than ` +
                 `fetched from that host. Use "/weights/<dir>" or "https://<host>/<prefix>".`);
@@ -123,6 +125,9 @@ export async function fetchRetry(url, { retries = 3, delayMs = 500, stallMs } = 
 
 export async function loadManifest(baseUrl) {
     baseUrl ??= await activeWeights();
+    // A source (sources.js: a HuggingFace repository, an unconverted
+    // checkpoint at a URL) has no manifest.json: its provider writes one.
+    if (isSource(baseUrl)) return (await openSource(baseUrl)).manifest();
     // Through loadFile(), so the manifest gets the same deadline, retries and
     // resumption as a weight file: it comes from the same host, and no block
     // can be fetched until it has parsed.
@@ -182,6 +187,11 @@ export function dimsFromManifest(manifest) {
         // already; this flag carries them on a uniform-attention checkpoint
         // (qwen3_moe).
         qkNorm: !!manifest.qk_norm,
+        // Qwen2: a bias on the q, k and v projections (q_bias, k_bias, v_bias).
+        attnBias: !!manifest.attn_bias,
+        // The activation gating the Gated DeltaNet's output norm: 'silu'
+        // unless the manifest says 'sigmoid' (qwen4_exp's output_gate_type).
+        gatedNormAct: manifest.gated_norm_act ?? 'silu',
         // Actual file sizes, for split.js's blockWeightBytes() and endBytes().
         // Undefined when the manifest lists no files.
         stored:     storedBytes(manifest),
@@ -488,6 +498,9 @@ async function fetchWhole(url, { stallMs, onBytes } = {}) {
 // watchdog and the per-range attempt count; both are for tests.
 export async function loadFile(baseUrl, filename, onBytes,
                                { bytes, stallMs, retries } = {}) {
+    // A source's files do not exist anywhere: its provider produces each on
+    // the way in (for a checkpoint, from byte ranges of its safetensors).
+    if (isSource(baseUrl)) return (await openSource(baseUrl)).buffer(filename, onBytes);
     const url = `${baseUrl}/${filename}`;
 
     // Whole file first, so a cached copy is used and a new one can be cached.
@@ -549,6 +562,16 @@ export async function loadFileInto(baseUrl, filename, sink,
     const url = `${baseUrl}/${filename}`;
     if (!(bytes > 0)) throw new Error(`${filename}: loadFileInto needs the manifest size`);
     let done = from;
+    if (isSource(baseUrl)) {
+        const source = await openSource(baseUrl);
+        for await (const chunk of source.file(filename, { from, to: bytes })) {
+            const n = chunk.byteLength;
+            await sink(done, chunk);
+            done += n;
+            onBytes?.(done, bytes);
+        }
+        return;
+    }
     while (done < bytes) {
         const to = Math.min(done + CHUNK, bytes) - 1;
         const { status, buf } = await fetchRange(url, done, to, { stallMs, retries });
@@ -685,6 +708,7 @@ function fullAttnBlockShapes(d) {
     // The attention output gate rides only on the hybrid family's layers;
     // QK-norm also on plain Qwen3 attention (d.qkNorm).
     if (d.hybrid) shapes.attn_gate = [qDim, H];
+    if (d.attnBias) Object.assign(shapes, { q_bias: [qDim], k_bias: [kvDim], v_bias: [kvDim] });
     if (d.hybrid || d.qkNorm) {
         shapes.q_norm = [d.head_dim];
         shapes.k_norm = [d.head_dim];
@@ -1039,7 +1063,9 @@ async function loadNorm(device, { baseUrl, manifest, d, dtype }) {
     const rebased = wanted.map((e) => ({ ...e, offset: e.offset - lo,
         ...(e.scales_offset != null && { scales_offset: e.scales_offset - lo }) }));
     try {
-        const { status, buf } = await fetchRange(`${baseUrl}/client.bin`, lo, hi - 1);
+        const { status, buf } = isSource(baseUrl)
+            ? { status: 206, buf: await (await openSource(baseUrl)).buffer('client.bin', null, { from: lo, to: hi }) }
+            : await fetchRange(`${baseUrl}/client.bin`, lo, hi - 1);
         if (status === 206 && buf.byteLength === hi - lo) {
             return await uploadTensors(device, buf, rebased, 'client.bin', expected, dtype);
         }

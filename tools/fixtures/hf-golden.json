@@ -1,0 +1,9350 @@
+{
+ "llama": {
+  "q8": {
+   "manifest": {
+    "act": "silu",
+    "arch": "llama",
+    "bos_token_id": 1,
+    "chat_format": null,
+    "dtype": "q8",
+    "eos_token_id": 2,
+    "ffn": 136,
+    "files": {
+     "block_00.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "q_proj",
+       "offset": 288,
+       "scales_offset": 5472,
+       "scales_size": 576,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 5184
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "k_proj",
+       "offset": 6048,
+       "scales_offset": 8640,
+       "scales_size": 288,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 2592
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "v_proj",
+       "offset": 8928,
+       "scales_offset": 11520,
+       "scales_size": 288,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 2592
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "o_proj",
+       "offset": 11808,
+       "scales_offset": 16992,
+       "scales_size": 576,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 5184
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 17568,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "gate_proj",
+       "offset": 17856,
+       "scales_offset": 27648,
+       "scales_size": 1088,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 9792
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "up_proj",
+       "offset": 28736,
+       "scales_offset": 38528,
+       "scales_size": 1088,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 9792
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "down_proj",
+       "offset": 39616,
+       "scales_offset": 49408,
+       "scales_size": 864,
+       "shape": [
+        72,
+        136
+       ],
+       "size": 9792
+      }
+     ],
+     "block_01.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "q_proj",
+       "offset": 288,
+       "scales_offset": 5472,
+       "scales_size": 576,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 5184
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "k_proj",
+       "offset": 6048,
+       "scales_offset": 8640,
+       "scales_size": 288,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 2592
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "v_proj",
+       "offset": 8928,
+       "scales_offset": 11520,
+       "scales_size": 288,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 2592
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "o_proj",
+       "offset": 11808,
+       "scales_offset": 16992,
+       "scales_size": 576,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 5184
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 17568,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "gate_proj",
+       "offset": 17856,
+       "scales_offset": 27648,
+       "scales_size": 1088,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 9792
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "up_proj",
+       "offset": 28736,
+       "scales_offset": 38528,
+       "scales_size": 1088,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 9792
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "down_proj",
+       "offset": 39616,
+       "scales_offset": 49408,
+       "scales_size": 864,
+       "shape": [
+        72,
+        136
+       ],
+       "size": 9792
+      }
+     ],
+     "client.bin": [
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "wte",
+       "offset": 0,
+       "scales_offset": 21600,
+       "scales_size": 2400,
+       "shape": [
+        300,
+        72
+       ],
+       "size": 21600
+      },
+      {
+       "dtype": "f32",
+       "name": "norm",
+       "offset": 24000,
+       "shape": [
+        72
+       ],
+       "size": 288
+      }
+     ],
+     "lm_head.bin": [
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "lm_head",
+       "offset": 0,
+       "scales_offset": 21600,
+       "scales_size": 2400,
+       "shape": [
+        300,
+        72
+       ],
+       "size": 21600
+      }
+     ]
+    },
+    "group": 2,
+    "head_dim": 18,
+    "hidden": 72,
+    "layout": "row_major",
+    "n_head": 4,
+    "n_kv_head": 2,
+    "n_layer": 2,
+    "n_pos": 512,
+    "norm": "rmsnorm",
+    "rms_eps": 0.00001,
+    "rope_scaling": {
+     "factor": 8,
+     "high_freq_factor": 4,
+     "low_freq_factor": 1,
+     "original_max_position_embeddings": 256
+    },
+    "rope_theta": 500000,
+    "tied_lm_head": false,
+    "vocab": 300,
+    "weight_layout": "out_in"
+   },
+   "files": {
+    "client.bin": "c2b9234acc526bde928de81b24c3307e8ddeba3107d710a6a3610c0db068bea0",
+    "lm_head.bin": "d063439c164e2843b4af60ac60f1d859bd55044eae970356d8bdac5469d4b82b",
+    "block_00.bin": "18eeb570f6ccba49c95ec5ed863c9d2dccb60e86f95f43ddccc1f15531b0d00e",
+    "block_01.bin": "991bf1708b40666ef4e550d81969ba01cddb613034c9a7374d2c38bcac9fe124"
+   }
+  },
+  "f32": {
+   "manifest": {
+    "act": "silu",
+    "arch": "llama",
+    "bos_token_id": 1,
+    "chat_format": null,
+    "dtype": "f32",
+    "eos_token_id": 2,
+    "ffn": 136,
+    "files": {
+     "block_00.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "f32",
+       "name": "q_proj",
+       "offset": 288,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 20736
+      },
+      {
+       "dtype": "f32",
+       "name": "k_proj",
+       "offset": 21024,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 10368
+      },
+      {
+       "dtype": "f32",
+       "name": "v_proj",
+       "offset": 31392,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 10368
+      },
+      {
+       "dtype": "f32",
+       "name": "o_proj",
+       "offset": 41760,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 20736
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 62496,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "f32",
+       "name": "gate_proj",
+       "offset": 62784,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 39168
+      },
+      {
+       "dtype": "f32",
+       "name": "up_proj",
+       "offset": 101952,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 39168
+      },
+      {
+       "dtype": "f32",
+       "name": "down_proj",
+       "offset": 141120,
+       "shape": [
+        72,
+        136
+       ],
+       "size": 39168
+      }
+     ],
+     "block_01.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "f32",
+       "name": "q_proj",
+       "offset": 288,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 20736
+      },
+      {
+       "dtype": "f32",
+       "name": "k_proj",
+       "offset": 21024,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 10368
+      },
+      {
+       "dtype": "f32",
+       "name": "v_proj",
+       "offset": 31392,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 10368
+      },
+      {
+       "dtype": "f32",
+       "name": "o_proj",
+       "offset": 41760,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 20736
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 62496,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "f32",
+       "name": "gate_proj",
+       "offset": 62784,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 39168
+      },
+      {
+       "dtype": "f32",
+       "name": "up_proj",
+       "offset": 101952,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 39168
+      },
+      {
+       "dtype": "f32",
+       "name": "down_proj",
+       "offset": 141120,
+       "shape": [
+        72,
+        136
+       ],
+       "size": 39168
+      }
+     ],
+     "client.bin": [
+      {
+       "dtype": "f32",
+       "name": "wte",
+       "offset": 0,
+       "shape": [
+        300,
+        72
+       ],
+       "size": 86400
+      },
+      {
+       "dtype": "f32",
+       "name": "norm",
+       "offset": 86400,
+       "shape": [
+        72
+       ],
+       "size": 288
+      }
+     ],
+     "lm_head.bin": [
+      {
+       "dtype": "f32",
+       "name": "lm_head",
+       "offset": 0,
+       "shape": [
+        300,
+        72
+       ],
+       "size": 86400
+      }
+     ]
+    },
+    "group": 2,
+    "head_dim": 18,
+    "hidden": 72,
+    "layout": "row_major",
+    "n_head": 4,
+    "n_kv_head": 2,
+    "n_layer": 2,
+    "n_pos": 512,
+    "norm": "rmsnorm",
+    "rms_eps": 0.00001,
+    "rope_scaling": {
+     "factor": 8,
+     "high_freq_factor": 4,
+     "low_freq_factor": 1,
+     "original_max_position_embeddings": 256
+    },
+    "rope_theta": 500000,
+    "tied_lm_head": false,
+    "vocab": 300,
+    "weight_layout": "out_in"
+   },
+   "files": {
+    "client.bin": "ce8be1babb17558a27c3ec4a5326b94223908afb4750cea3bace0f2241b6c8ae",
+    "lm_head.bin": "a2bcc2e4df1c9102e9a1f27b836c88e16f7cdb339c8b2ec38fe8bbb32c5f1331",
+    "block_00.bin": "9a1c32e87c114922012af871e8b2f7a5881046385da8f64701539e81fb76308f",
+    "block_01.bin": "cc5f9392b86d0c9ab1d5bb9c0f8cc769680a976acebc0764c6edbbab1ddcf089"
+   }
+  },
+  "f16": {
+   "manifest": {
+    "act": "silu",
+    "arch": "llama",
+    "bos_token_id": 1,
+    "chat_format": null,
+    "dtype": "f16",
+    "eos_token_id": 2,
+    "ffn": 136,
+    "files": {
+     "block_00.bin": [
+      {
+       "dtype": "f16",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        72
+       ],
+       "size": 144
+      },
+      {
+       "dtype": "f16",
+       "name": "q_proj",
+       "offset": 144,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 10368
+      },
+      {
+       "dtype": "f16",
+       "name": "k_proj",
+       "offset": 10512,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 5184
+      },
+      {
+       "dtype": "f16",
+       "name": "v_proj",
+       "offset": 15696,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 5184
+      },
+      {
+       "dtype": "f16",
+       "name": "o_proj",
+       "offset": 20880,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 10368
+      },
+      {
+       "dtype": "f16",
+       "name": "post_attention_layernorm",
+       "offset": 31248,
+       "shape": [
+        72
+       ],
+       "size": 144
+      },
+      {
+       "dtype": "f16",
+       "name": "gate_proj",
+       "offset": 31392,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 19584
+      },
+      {
+       "dtype": "f16",
+       "name": "up_proj",
+       "offset": 50976,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 19584
+      },
+      {
+       "dtype": "f16",
+       "name": "down_proj",
+       "offset": 70560,
+       "shape": [
+        72,
+        136
+       ],
+       "size": 19584
+      }
+     ],
+     "block_01.bin": [
+      {
+       "dtype": "f16",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        72
+       ],
+       "size": 144
+      },
+      {
+       "dtype": "f16",
+       "name": "q_proj",
+       "offset": 144,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 10368
+      },
+      {
+       "dtype": "f16",
+       "name": "k_proj",
+       "offset": 10512,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 5184
+      },
+      {
+       "dtype": "f16",
+       "name": "v_proj",
+       "offset": 15696,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 5184
+      },
+      {
+       "dtype": "f16",
+       "name": "o_proj",
+       "offset": 20880,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 10368
+      },
+      {
+       "dtype": "f16",
+       "name": "post_attention_layernorm",
+       "offset": 31248,
+       "shape": [
+        72
+       ],
+       "size": 144
+      },
+      {
+       "dtype": "f16",
+       "name": "gate_proj",
+       "offset": 31392,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 19584
+      },
+      {
+       "dtype": "f16",
+       "name": "up_proj",
+       "offset": 50976,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 19584
+      },
+      {
+       "dtype": "f16",
+       "name": "down_proj",
+       "offset": 70560,
+       "shape": [
+        72,
+        136
+       ],
+       "size": 19584
+      }
+     ],
+     "client.bin": [
+      {
+       "dtype": "f16",
+       "name": "wte",
+       "offset": 0,
+       "shape": [
+        300,
+        72
+       ],
+       "size": 43200
+      },
+      {
+       "dtype": "f16",
+       "name": "norm",
+       "offset": 43200,
+       "shape": [
+        72
+       ],
+       "size": 144
+      }
+     ],
+     "lm_head.bin": [
+      {
+       "dtype": "f16",
+       "name": "lm_head",
+       "offset": 0,
+       "shape": [
+        300,
+        72
+       ],
+       "size": 43200
+      }
+     ]
+    },
+    "group": 2,
+    "head_dim": 18,
+    "hidden": 72,
+    "layout": "row_major",
+    "n_head": 4,
+    "n_kv_head": 2,
+    "n_layer": 2,
+    "n_pos": 512,
+    "norm": "rmsnorm",
+    "rms_eps": 0.00001,
+    "rope_scaling": {
+     "factor": 8,
+     "high_freq_factor": 4,
+     "low_freq_factor": 1,
+     "original_max_position_embeddings": 256
+    },
+    "rope_theta": 500000,
+    "tied_lm_head": false,
+    "vocab": 300,
+    "weight_layout": "out_in"
+   },
+   "files": {
+    "client.bin": "af7bb7e6d8ba09a9b2e88ba6acb7425e06fc1187a4c765e88260928bc8dfdf45",
+    "lm_head.bin": "fc9ef53cb7730cabcf8e51ffb62a75856e63855566c053a089b156df39f056a0",
+    "block_00.bin": "2d579511d61a16246338bdd534a370e29c4c297fa2abf12fe9f2b59d9134b198",
+    "block_01.bin": "28775284e06852b9eb472eb97fb87c1a7eb1b4155e7045b159ebd42356be689b"
+   }
+  }
+ },
+ "qwen2": {
+  "q8": {
+   "manifest": {
+    "act": "silu",
+    "arch": "qwen2",
+    "attn_bias": true,
+    "bos_token_id": 1,
+    "chat_format": null,
+    "dtype": "q8",
+    "eos_token_id": 2,
+    "ffn": 136,
+    "files": {
+     "block_00.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "q_proj",
+       "offset": 288,
+       "scales_offset": 5472,
+       "scales_size": 576,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 5184
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "k_proj",
+       "offset": 6048,
+       "scales_offset": 8640,
+       "scales_size": 288,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 2592
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "v_proj",
+       "offset": 8928,
+       "scales_offset": 11520,
+       "scales_size": 288,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 2592
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "o_proj",
+       "offset": 11808,
+       "scales_offset": 16992,
+       "scales_size": 576,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 5184
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 17568,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "gate_proj",
+       "offset": 17856,
+       "scales_offset": 27648,
+       "scales_size": 1088,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 9792
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "up_proj",
+       "offset": 28736,
+       "scales_offset": 38528,
+       "scales_size": 1088,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 9792
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "down_proj",
+       "offset": 39616,
+       "scales_offset": 49408,
+       "scales_size": 864,
+       "shape": [
+        72,
+        136
+       ],
+       "size": 9792
+      },
+      {
+       "dtype": "f32",
+       "name": "q_bias",
+       "offset": 50272,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "f32",
+       "name": "k_bias",
+       "offset": 50560,
+       "shape": [
+        36
+       ],
+       "size": 144
+      },
+      {
+       "dtype": "f32",
+       "name": "v_bias",
+       "offset": 50704,
+       "shape": [
+        36
+       ],
+       "size": 144
+      }
+     ],
+     "block_01.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "q_proj",
+       "offset": 288,
+       "scales_offset": 5472,
+       "scales_size": 576,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 5184
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "k_proj",
+       "offset": 6048,
+       "scales_offset": 8640,
+       "scales_size": 288,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 2592
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "v_proj",
+       "offset": 8928,
+       "scales_offset": 11520,
+       "scales_size": 288,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 2592
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "o_proj",
+       "offset": 11808,
+       "scales_offset": 16992,
+       "scales_size": 576,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 5184
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 17568,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "gate_proj",
+       "offset": 17856,
+       "scales_offset": 27648,
+       "scales_size": 1088,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 9792
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "up_proj",
+       "offset": 28736,
+       "scales_offset": 38528,
+       "scales_size": 1088,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 9792
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "down_proj",
+       "offset": 39616,
+       "scales_offset": 49408,
+       "scales_size": 864,
+       "shape": [
+        72,
+        136
+       ],
+       "size": 9792
+      },
+      {
+       "dtype": "f32",
+       "name": "q_bias",
+       "offset": 50272,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "f32",
+       "name": "k_bias",
+       "offset": 50560,
+       "shape": [
+        36
+       ],
+       "size": 144
+      },
+      {
+       "dtype": "f32",
+       "name": "v_bias",
+       "offset": 50704,
+       "shape": [
+        36
+       ],
+       "size": 144
+      }
+     ],
+     "client.bin": [
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "wte",
+       "offset": 0,
+       "scales_offset": 21600,
+       "scales_size": 2400,
+       "shape": [
+        300,
+        72
+       ],
+       "size": 21600
+      },
+      {
+       "dtype": "f32",
+       "name": "norm",
+       "offset": 24000,
+       "shape": [
+        72
+       ],
+       "size": 288
+      }
+     ]
+    },
+    "group": 2,
+    "head_dim": 18,
+    "hidden": 72,
+    "layout": "row_major",
+    "n_head": 4,
+    "n_kv_head": 2,
+    "n_layer": 2,
+    "n_pos": 512,
+    "norm": "rmsnorm",
+    "rms_eps": 0.000001,
+    "rope_scaling": null,
+    "rope_theta": 1000000,
+    "tied_lm_head": true,
+    "vocab": 300,
+    "weight_layout": "out_in"
+   },
+   "files": {
+    "client.bin": "40f342e9cf510b23dd2eaef002e458c77174900e438b7c266a9918a8d9c48ab2",
+    "block_00.bin": "86c3e47fe8c3cc0f9f8c127c6021a8ff30fd0d062cb67e889a8054393b7c2e50",
+    "block_01.bin": "b7fbc57859ff656e9667424c33db30c08f974b2bac27a10eb53d67c6cb9f707e"
+   }
+  },
+  "f32": {
+   "manifest": {
+    "act": "silu",
+    "arch": "qwen2",
+    "attn_bias": true,
+    "bos_token_id": 1,
+    "chat_format": null,
+    "dtype": "f32",
+    "eos_token_id": 2,
+    "ffn": 136,
+    "files": {
+     "block_00.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "f32",
+       "name": "q_proj",
+       "offset": 288,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 20736
+      },
+      {
+       "dtype": "f32",
+       "name": "k_proj",
+       "offset": 21024,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 10368
+      },
+      {
+       "dtype": "f32",
+       "name": "v_proj",
+       "offset": 31392,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 10368
+      },
+      {
+       "dtype": "f32",
+       "name": "o_proj",
+       "offset": 41760,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 20736
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 62496,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "f32",
+       "name": "gate_proj",
+       "offset": 62784,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 39168
+      },
+      {
+       "dtype": "f32",
+       "name": "up_proj",
+       "offset": 101952,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 39168
+      },
+      {
+       "dtype": "f32",
+       "name": "down_proj",
+       "offset": 141120,
+       "shape": [
+        72,
+        136
+       ],
+       "size": 39168
+      },
+      {
+       "dtype": "f32",
+       "name": "q_bias",
+       "offset": 180288,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "f32",
+       "name": "k_bias",
+       "offset": 180576,
+       "shape": [
+        36
+       ],
+       "size": 144
+      },
+      {
+       "dtype": "f32",
+       "name": "v_bias",
+       "offset": 180720,
+       "shape": [
+        36
+       ],
+       "size": 144
+      }
+     ],
+     "block_01.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "f32",
+       "name": "q_proj",
+       "offset": 288,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 20736
+      },
+      {
+       "dtype": "f32",
+       "name": "k_proj",
+       "offset": 21024,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 10368
+      },
+      {
+       "dtype": "f32",
+       "name": "v_proj",
+       "offset": 31392,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 10368
+      },
+      {
+       "dtype": "f32",
+       "name": "o_proj",
+       "offset": 41760,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 20736
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 62496,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "f32",
+       "name": "gate_proj",
+       "offset": 62784,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 39168
+      },
+      {
+       "dtype": "f32",
+       "name": "up_proj",
+       "offset": 101952,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 39168
+      },
+      {
+       "dtype": "f32",
+       "name": "down_proj",
+       "offset": 141120,
+       "shape": [
+        72,
+        136
+       ],
+       "size": 39168
+      },
+      {
+       "dtype": "f32",
+       "name": "q_bias",
+       "offset": 180288,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "f32",
+       "name": "k_bias",
+       "offset": 180576,
+       "shape": [
+        36
+       ],
+       "size": 144
+      },
+      {
+       "dtype": "f32",
+       "name": "v_bias",
+       "offset": 180720,
+       "shape": [
+        36
+       ],
+       "size": 144
+      }
+     ],
+     "client.bin": [
+      {
+       "dtype": "f32",
+       "name": "wte",
+       "offset": 0,
+       "shape": [
+        300,
+        72
+       ],
+       "size": 86400
+      },
+      {
+       "dtype": "f32",
+       "name": "norm",
+       "offset": 86400,
+       "shape": [
+        72
+       ],
+       "size": 288
+      }
+     ]
+    },
+    "group": 2,
+    "head_dim": 18,
+    "hidden": 72,
+    "layout": "row_major",
+    "n_head": 4,
+    "n_kv_head": 2,
+    "n_layer": 2,
+    "n_pos": 512,
+    "norm": "rmsnorm",
+    "rms_eps": 0.000001,
+    "rope_scaling": null,
+    "rope_theta": 1000000,
+    "tied_lm_head": true,
+    "vocab": 300,
+    "weight_layout": "out_in"
+   },
+   "files": {
+    "client.bin": "74ed53424d324f6a6daedd5c779e8e77ab1b3c37f7eacca42807cf94accd25a1",
+    "block_00.bin": "98164a321f6b5bdf2ee8901b93bc52f3232c455c75d8c0da2a5ff8b27209a925",
+    "block_01.bin": "4ea5639c3c04a73f63d93f4516c9ca37f7d8216155083c514cd76e27378e4337"
+   }
+  },
+  "f16": {
+   "manifest": {
+    "act": "silu",
+    "arch": "qwen2",
+    "attn_bias": true,
+    "bos_token_id": 1,
+    "chat_format": null,
+    "dtype": "f16",
+    "eos_token_id": 2,
+    "ffn": 136,
+    "files": {
+     "block_00.bin": [
+      {
+       "dtype": "f16",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        72
+       ],
+       "size": 144
+      },
+      {
+       "dtype": "f16",
+       "name": "q_proj",
+       "offset": 144,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 10368
+      },
+      {
+       "dtype": "f16",
+       "name": "k_proj",
+       "offset": 10512,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 5184
+      },
+      {
+       "dtype": "f16",
+       "name": "v_proj",
+       "offset": 15696,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 5184
+      },
+      {
+       "dtype": "f16",
+       "name": "o_proj",
+       "offset": 20880,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 10368
+      },
+      {
+       "dtype": "f16",
+       "name": "post_attention_layernorm",
+       "offset": 31248,
+       "shape": [
+        72
+       ],
+       "size": 144
+      },
+      {
+       "dtype": "f16",
+       "name": "gate_proj",
+       "offset": 31392,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 19584
+      },
+      {
+       "dtype": "f16",
+       "name": "up_proj",
+       "offset": 50976,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 19584
+      },
+      {
+       "dtype": "f16",
+       "name": "down_proj",
+       "offset": 70560,
+       "shape": [
+        72,
+        136
+       ],
+       "size": 19584
+      },
+      {
+       "dtype": "f32",
+       "name": "q_bias",
+       "offset": 90144,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "f32",
+       "name": "k_bias",
+       "offset": 90432,
+       "shape": [
+        36
+       ],
+       "size": 144
+      },
+      {
+       "dtype": "f32",
+       "name": "v_bias",
+       "offset": 90576,
+       "shape": [
+        36
+       ],
+       "size": 144
+      }
+     ],
+     "block_01.bin": [
+      {
+       "dtype": "f16",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        72
+       ],
+       "size": 144
+      },
+      {
+       "dtype": "f16",
+       "name": "q_proj",
+       "offset": 144,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 10368
+      },
+      {
+       "dtype": "f16",
+       "name": "k_proj",
+       "offset": 10512,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 5184
+      },
+      {
+       "dtype": "f16",
+       "name": "v_proj",
+       "offset": 15696,
+       "shape": [
+        36,
+        72
+       ],
+       "size": 5184
+      },
+      {
+       "dtype": "f16",
+       "name": "o_proj",
+       "offset": 20880,
+       "shape": [
+        72,
+        72
+       ],
+       "size": 10368
+      },
+      {
+       "dtype": "f16",
+       "name": "post_attention_layernorm",
+       "offset": 31248,
+       "shape": [
+        72
+       ],
+       "size": 144
+      },
+      {
+       "dtype": "f16",
+       "name": "gate_proj",
+       "offset": 31392,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 19584
+      },
+      {
+       "dtype": "f16",
+       "name": "up_proj",
+       "offset": 50976,
+       "shape": [
+        136,
+        72
+       ],
+       "size": 19584
+      },
+      {
+       "dtype": "f16",
+       "name": "down_proj",
+       "offset": 70560,
+       "shape": [
+        72,
+        136
+       ],
+       "size": 19584
+      },
+      {
+       "dtype": "f32",
+       "name": "q_bias",
+       "offset": 90144,
+       "shape": [
+        72
+       ],
+       "size": 288
+      },
+      {
+       "dtype": "f32",
+       "name": "k_bias",
+       "offset": 90432,
+       "shape": [
+        36
+       ],
+       "size": 144
+      },
+      {
+       "dtype": "f32",
+       "name": "v_bias",
+       "offset": 90576,
+       "shape": [
+        36
+       ],
+       "size": 144
+      }
+     ],
+     "client.bin": [
+      {
+       "dtype": "f16",
+       "name": "wte",
+       "offset": 0,
+       "shape": [
+        300,
+        72
+       ],
+       "size": 43200
+      },
+      {
+       "dtype": "f16",
+       "name": "norm",
+       "offset": 43200,
+       "shape": [
+        72
+       ],
+       "size": 144
+      }
+     ]
+    },
+    "group": 2,
+    "head_dim": 18,
+    "hidden": 72,
+    "layout": "row_major",
+    "n_head": 4,
+    "n_kv_head": 2,
+    "n_layer": 2,
+    "n_pos": 512,
+    "norm": "rmsnorm",
+    "rms_eps": 0.000001,
+    "rope_scaling": null,
+    "rope_theta": 1000000,
+    "tied_lm_head": true,
+    "vocab": 300,
+    "weight_layout": "out_in"
+   },
+   "files": {
+    "client.bin": "4a5ad3c996ea19f6247d7225d58cefab58fe5af8f0cf898a1c6db3941228c6d2",
+    "block_00.bin": "fad935f830f872d38ed2ac40b2a619d3db52867b17d211fef97f28c81ad1fd8b",
+    "block_01.bin": "56ae47f15bb2bc813297675707de3abc496494068ad615e5985586880fbc0bef"
+   }
+  }
+ },
+ "qwen3-moe": {
+  "q8": {
+   "manifest": {
+    "act": "silu",
+    "arch": "qwen3_moe",
+    "bos_token_id": 1,
+    "chat_format": null,
+    "dtype": "q8",
+    "eos_token_id": 2,
+    "experts": {
+     "block_00": {
+      "align": 4096,
+      "experts": 4,
+      "file": "block_00.experts.bin",
+      "record_bytes": 8192,
+      "size": 32768,
+      "slices": [
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "gate",
+        "offset": 0,
+        "scales_offset": 2048,
+        "scales_size": 128,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 2048
+       },
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "up",
+        "offset": 2176,
+        "scales_offset": 4224,
+        "scales_size": 128,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 2048
+       },
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "down",
+        "offset": 4352,
+        "scales_offset": 6400,
+        "scales_size": 256,
+        "shape": [
+         64,
+         32
+        ],
+        "size": 2048
+       }
+      ]
+     },
+     "block_02": {
+      "align": 4096,
+      "experts": 4,
+      "file": "block_02.experts.bin",
+      "record_bytes": 8192,
+      "size": 32768,
+      "slices": [
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "gate",
+        "offset": 0,
+        "scales_offset": 2048,
+        "scales_size": 128,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 2048
+       },
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "up",
+        "offset": 2176,
+        "scales_offset": 4224,
+        "scales_size": 128,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 2048
+       },
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "down",
+        "offset": 4352,
+        "scales_offset": 6400,
+        "scales_size": 256,
+        "shape": [
+         64,
+         32
+        ],
+        "size": 2048
+       }
+      ]
+     }
+    },
+    "ffn": 128,
+    "files": {
+     "block_00.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "q_proj",
+       "offset": 256,
+       "scales_offset": 4352,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "k_proj",
+       "offset": 4608,
+       "scales_offset": 6656,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "v_proj",
+       "offset": 6784,
+       "scales_offset": 8832,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "f32",
+       "name": "q_norm",
+       "offset": 8960,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "k_norm",
+       "offset": 9024,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "o_proj",
+       "offset": 9088,
+       "scales_offset": 13184,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 13440,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "router",
+       "offset": 13696,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 1024
+      }
+     ],
+     "block_01.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "q_proj",
+       "offset": 256,
+       "scales_offset": 4352,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "k_proj",
+       "offset": 4608,
+       "scales_offset": 6656,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "v_proj",
+       "offset": 6784,
+       "scales_offset": 8832,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "f32",
+       "name": "q_norm",
+       "offset": 8960,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "k_norm",
+       "offset": 9024,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "o_proj",
+       "offset": 9088,
+       "scales_offset": 13184,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 13440,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "gate_proj",
+       "offset": 13696,
+       "scales_offset": 21888,
+       "scales_size": 512,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "up_proj",
+       "offset": 22400,
+       "scales_offset": 30592,
+       "scales_size": 512,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "down_proj",
+       "offset": 31104,
+       "scales_offset": 39296,
+       "scales_size": 512,
+       "shape": [
+        64,
+        128
+       ],
+       "size": 8192
+      }
+     ],
+     "block_02.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "q_proj",
+       "offset": 256,
+       "scales_offset": 4352,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "k_proj",
+       "offset": 4608,
+       "scales_offset": 6656,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "v_proj",
+       "offset": 6784,
+       "scales_offset": 8832,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "f32",
+       "name": "q_norm",
+       "offset": 8960,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "k_norm",
+       "offset": 9024,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "o_proj",
+       "offset": 9088,
+       "scales_offset": 13184,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 13440,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "router",
+       "offset": 13696,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 1024
+      }
+     ],
+     "client.bin": [
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "wte",
+       "offset": 0,
+       "scales_offset": 17920,
+       "scales_size": 1120,
+       "shape": [
+        280,
+        64
+       ],
+       "size": 17920
+      },
+      {
+       "dtype": "f32",
+       "name": "norm",
+       "offset": 19040,
+       "shape": [
+        64
+       ],
+       "size": 256
+      }
+     ],
+     "lm_head.bin": [
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "lm_head",
+       "offset": 0,
+       "scales_offset": 17920,
+       "scales_size": 1120,
+       "shape": [
+        280,
+        64
+       ],
+       "size": 17920
+      }
+     ]
+    },
+    "group": 2,
+    "head_dim": 16,
+    "hidden": 64,
+    "layout": "row_major",
+    "moe_intermediate_size": 32,
+    "moe_layers": [
+     0,
+     2
+    ],
+    "moe_norm_topk": true,
+    "moe_num_experts": 4,
+    "moe_top_k": 2,
+    "n_head": 4,
+    "n_kv_head": 2,
+    "n_layer": 3,
+    "n_pos": 1024,
+    "norm": "rmsnorm",
+    "qk_norm": true,
+    "rms_eps": 0.000001,
+    "rope_scaling": null,
+    "rope_theta": 1000000,
+    "tied_lm_head": false,
+    "vocab": 280,
+    "weight_layout": "out_in"
+   },
+   "files": {
+    "client.bin": "3dba9e0cdcb900a87cd7738feb77d37be6721d2121817830ca6a8e0145dba15c",
+    "lm_head.bin": "1f2560c0d4df8625aba26a1f6d7024cd7a4e3c65b57355fae2827dda5f43f645",
+    "block_00.bin": "5af1e4ca57ff6e4521b156aa7912ff6fc5e4525da36a2aaea2beb6d9994e57be",
+    "block_01.bin": "85f489760772bc0d06782d7a72ae51e20bbcc5929af301487def1c05ad0d3b37",
+    "block_02.bin": "58432d9433624efcceacef86ccb38b429722e5ace01090a60b4363ecbfba6709",
+    "block_00.experts.bin": "22900b2b399a526fa90064c2e903e680ac644e99b155b6048b7156e6706369e8",
+    "block_02.experts.bin": "67ace8cabf8a9f7be8ee3ca35f37aecffbdc765e151175064e5005f0b1beaf45"
+   }
+  },
+  "f32": {
+   "manifest": {
+    "act": "silu",
+    "arch": "qwen3_moe",
+    "bos_token_id": 1,
+    "chat_format": null,
+    "dtype": "f32",
+    "eos_token_id": 2,
+    "experts": {
+     "block_00": {
+      "align": 4096,
+      "experts": 4,
+      "file": "block_00.experts.bin",
+      "record_bytes": 24576,
+      "size": 98304,
+      "slices": [
+       {
+        "dtype": "f32",
+        "name": "gate",
+        "offset": 0,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 8192
+       },
+       {
+        "dtype": "f32",
+        "name": "up",
+        "offset": 8192,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 8192
+       },
+       {
+        "dtype": "f32",
+        "name": "down",
+        "offset": 16384,
+        "shape": [
+         64,
+         32
+        ],
+        "size": 8192
+       }
+      ]
+     },
+     "block_02": {
+      "align": 4096,
+      "experts": 4,
+      "file": "block_02.experts.bin",
+      "record_bytes": 24576,
+      "size": 98304,
+      "slices": [
+       {
+        "dtype": "f32",
+        "name": "gate",
+        "offset": 0,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 8192
+       },
+       {
+        "dtype": "f32",
+        "name": "up",
+        "offset": 8192,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 8192
+       },
+       {
+        "dtype": "f32",
+        "name": "down",
+        "offset": 16384,
+        "shape": [
+         64,
+         32
+        ],
+        "size": 8192
+       }
+      ]
+     }
+    },
+    "ffn": 128,
+    "files": {
+     "block_00.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "q_proj",
+       "offset": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "k_proj",
+       "offset": 16640,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "v_proj",
+       "offset": 24832,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "q_norm",
+       "offset": 33024,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "k_norm",
+       "offset": 33088,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "o_proj",
+       "offset": 33152,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 49536,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "router",
+       "offset": 49792,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 1024
+      }
+     ],
+     "block_01.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "q_proj",
+       "offset": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "k_proj",
+       "offset": 16640,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "v_proj",
+       "offset": 24832,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "q_norm",
+       "offset": 33024,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "k_norm",
+       "offset": 33088,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "o_proj",
+       "offset": 33152,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 49536,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "gate_proj",
+       "offset": 49792,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 32768
+      },
+      {
+       "dtype": "f32",
+       "name": "up_proj",
+       "offset": 82560,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 32768
+      },
+      {
+       "dtype": "f32",
+       "name": "down_proj",
+       "offset": 115328,
+       "shape": [
+        64,
+        128
+       ],
+       "size": 32768
+      }
+     ],
+     "block_02.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "q_proj",
+       "offset": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "k_proj",
+       "offset": 16640,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "v_proj",
+       "offset": 24832,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "q_norm",
+       "offset": 33024,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "k_norm",
+       "offset": 33088,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "o_proj",
+       "offset": 33152,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 49536,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "router",
+       "offset": 49792,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 1024
+      }
+     ],
+     "client.bin": [
+      {
+       "dtype": "f32",
+       "name": "wte",
+       "offset": 0,
+       "shape": [
+        280,
+        64
+       ],
+       "size": 71680
+      },
+      {
+       "dtype": "f32",
+       "name": "norm",
+       "offset": 71680,
+       "shape": [
+        64
+       ],
+       "size": 256
+      }
+     ],
+     "lm_head.bin": [
+      {
+       "dtype": "f32",
+       "name": "lm_head",
+       "offset": 0,
+       "shape": [
+        280,
+        64
+       ],
+       "size": 71680
+      }
+     ]
+    },
+    "group": 2,
+    "head_dim": 16,
+    "hidden": 64,
+    "layout": "row_major",
+    "moe_intermediate_size": 32,
+    "moe_layers": [
+     0,
+     2
+    ],
+    "moe_norm_topk": true,
+    "moe_num_experts": 4,
+    "moe_top_k": 2,
+    "n_head": 4,
+    "n_kv_head": 2,
+    "n_layer": 3,
+    "n_pos": 1024,
+    "norm": "rmsnorm",
+    "qk_norm": true,
+    "rms_eps": 0.000001,
+    "rope_scaling": null,
+    "rope_theta": 1000000,
+    "tied_lm_head": false,
+    "vocab": 280,
+    "weight_layout": "out_in"
+   },
+   "files": {
+    "client.bin": "04157d5eebbf04c095d48c4aeb7e21ff36eca4cd4fa9342a5542ada5ee59a09e",
+    "lm_head.bin": "fe32e01644b8f1866f71e772a8c49aad35ae2d449ad0912ab985c098bbc61da0",
+    "block_00.bin": "be48b0973edc9f8b6c5d14dfb77c0a13cc074c6f86b9c9d5cd30d8135b9b901d",
+    "block_01.bin": "868be38f04bc3d5743d16a27922cca730f28b83b84216ce91a2c94983dc15473",
+    "block_02.bin": "34532eb3eb9ce2485b487d98802f0c75319aafa8ab7a7459bd24a0aa01bc7a43",
+    "block_00.experts.bin": "189cd2c76c3bc82d79808e5edeb8467ddff9918e0e80c3dcd33ec7e4bc95521a",
+    "block_02.experts.bin": "d871cbfa1078791dc329641e47e9c78f6dae007a64dd78db9177b1d03df23a3b"
+   }
+  }
+ },
+ "qwen3.5": {
+  "q8": {
+   "manifest": {
+    "act": "silu",
+    "arch": "qwen3_5_text",
+    "bos_token_id": null,
+    "chat_format": null,
+    "dtype": "q8",
+    "eos_token_id": 7,
+    "ffn": 128,
+    "files": {
+     "block_00.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 256,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_q",
+       "offset": 512,
+       "scales_offset": 1536,
+       "scales_size": 64,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_k",
+       "offset": 1600,
+       "scales_offset": 2624,
+       "scales_size": 64,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_v",
+       "offset": 2688,
+       "scales_offset": 4736,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_z",
+       "offset": 4864,
+       "scales_offset": 6912,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_b",
+       "offset": 7040,
+       "scales_offset": 7296,
+       "scales_size": 16,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_a",
+       "offset": 7312,
+       "scales_offset": 7568,
+       "scales_size": 16,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_q",
+       "offset": 7584,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_k",
+       "offset": 7840,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_v",
+       "offset": 8096,
+       "shape": [
+        32,
+        4
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "gate_params",
+       "offset": 8608,
+       "shape": [
+        8
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "f32",
+       "name": "gated_norm",
+       "offset": 8640,
+       "shape": [
+        8
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "out_proj",
+       "offset": 8672,
+       "scales_offset": 10720,
+       "scales_size": 256,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "gate_proj",
+       "offset": 10976,
+       "scales_offset": 19168,
+       "scales_size": 512,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "up_proj",
+       "offset": 19680,
+       "scales_offset": 27872,
+       "scales_size": 512,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "down_proj",
+       "offset": 28384,
+       "scales_offset": 36576,
+       "scales_size": 512,
+       "shape": [
+        64,
+        128
+       ],
+       "size": 8192
+      }
+     ],
+     "block_01.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "q_proj",
+       "offset": 256,
+       "scales_offset": 4352,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "attn_gate",
+       "offset": 4608,
+       "scales_offset": 8704,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "k_proj",
+       "offset": 8960,
+       "scales_offset": 11008,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "v_proj",
+       "offset": 11136,
+       "scales_offset": 13184,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "f32",
+       "name": "q_norm",
+       "offset": 13312,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "k_norm",
+       "offset": 13376,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "o_proj",
+       "offset": 13440,
+       "scales_offset": 17536,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 17792,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "gate_proj",
+       "offset": 18048,
+       "scales_offset": 26240,
+       "scales_size": 512,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "up_proj",
+       "offset": 26752,
+       "scales_offset": 34944,
+       "scales_size": 512,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "down_proj",
+       "offset": 35456,
+       "scales_offset": 43648,
+       "scales_size": 512,
+       "shape": [
+        64,
+        128
+       ],
+       "size": 8192
+      }
+     ],
+     "block_02.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 256,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_q",
+       "offset": 512,
+       "scales_offset": 1536,
+       "scales_size": 64,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_k",
+       "offset": 1600,
+       "scales_offset": 2624,
+       "scales_size": 64,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_v",
+       "offset": 2688,
+       "scales_offset": 4736,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_z",
+       "offset": 4864,
+       "scales_offset": 6912,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_b",
+       "offset": 7040,
+       "scales_offset": 7296,
+       "scales_size": 16,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_a",
+       "offset": 7312,
+       "scales_offset": 7568,
+       "scales_size": 16,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_q",
+       "offset": 7584,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_k",
+       "offset": 7840,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_v",
+       "offset": 8096,
+       "shape": [
+        32,
+        4
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "gate_params",
+       "offset": 8608,
+       "shape": [
+        8
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "f32",
+       "name": "gated_norm",
+       "offset": 8640,
+       "shape": [
+        8
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "out_proj",
+       "offset": 8672,
+       "scales_offset": 10720,
+       "scales_size": 256,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "gate_proj",
+       "offset": 10976,
+       "scales_offset": 19168,
+       "scales_size": 512,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "up_proj",
+       "offset": 19680,
+       "scales_offset": 27872,
+       "scales_size": 512,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "down_proj",
+       "offset": 28384,
+       "scales_offset": 36576,
+       "scales_size": 512,
+       "shape": [
+        64,
+        128
+       ],
+       "size": 8192
+      }
+     ],
+     "client.bin": [
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "wte",
+       "offset": 0,
+       "scales_offset": 20480,
+       "scales_size": 1280,
+       "shape": [
+        320,
+        64
+       ],
+       "size": 20480
+      },
+      {
+       "dtype": "f32",
+       "name": "norm",
+       "offset": 21760,
+       "shape": [
+        64
+       ],
+       "size": 256
+      }
+     ],
+     "mtp.bin": [
+      {
+       "dtype": "f32",
+       "name": "enorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "hnorm",
+       "offset": 256,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "fc_e",
+       "offset": 512,
+       "scales_offset": 4608,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "fc_h",
+       "offset": 4864,
+       "scales_offset": 8960,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 9216,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "q_proj",
+       "offset": 9472,
+       "scales_offset": 13568,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "attn_gate",
+       "offset": 13824,
+       "scales_offset": 17920,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "k_proj",
+       "offset": 18176,
+       "scales_offset": 20224,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "v_proj",
+       "offset": 20352,
+       "scales_offset": 22400,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "f32",
+       "name": "q_norm",
+       "offset": 22528,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "k_norm",
+       "offset": 22592,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "o_proj",
+       "offset": 22656,
+       "scales_offset": 26752,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 27008,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "gate_proj",
+       "offset": 27264,
+       "scales_offset": 35456,
+       "scales_size": 512,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "up_proj",
+       "offset": 35968,
+       "scales_offset": 44160,
+       "scales_size": 512,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "down_proj",
+       "offset": 44672,
+       "scales_offset": 52864,
+       "scales_size": 512,
+       "shape": [
+        64,
+        128
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "mtp_norm",
+       "offset": 53376,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "embed_draft",
+       "offset": 53632,
+       "scales_offset": 74112,
+       "scales_size": 1280,
+       "shape": [
+        320,
+        64
+       ],
+       "size": 20480
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "head_draft",
+       "offset": 75392,
+       "scales_offset": 95872,
+       "scales_size": 1280,
+       "shape": [
+        320,
+        64
+       ],
+       "size": 20480
+      }
+     ]
+    },
+    "group": 2,
+    "head_dim": 16,
+    "hidden": 64,
+    "layer_types": [
+     "linear_attention",
+     "full_attention",
+     "linear_attention"
+    ],
+    "layout": "row_major",
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 8,
+    "linear_num_key_heads": 2,
+    "linear_num_value_heads": 4,
+    "linear_value_head_dim": 8,
+    "mtp": {
+     "draft_vocab": 320,
+     "file": "mtp.bin"
+    },
+    "n_head": 4,
+    "n_kv_head": 2,
+    "n_layer": 3,
+    "n_pos": 2048,
+    "norm": "rmsnorm",
+    "rms_eps": 0.000001,
+    "rope_scaling": null,
+    "rope_theta": 10000000,
+    "rot_dim": 4,
+    "tied_lm_head": true,
+    "vocab": 320,
+    "weight_layout": "out_in"
+   },
+   "files": {
+    "client.bin": "f1aa80f7b292fcb95b1800148ce03d1f8327f2ddf2df1271abf5cf135bad9567",
+    "block_00.bin": "26f92fee5d3fc17d6325daa5f5dc09c1ab0359c00620b26fcc0dae7f47d6c8a2",
+    "block_01.bin": "af38a30afc55b58acc88acd923163391679cb3c1f22a78b56c0e43ee6119ad54",
+    "block_02.bin": "63817d0531b3ab79d37bb133cc5de41ed2e1a6efaf5cd27135867b085a8dce06",
+    "mtp.bin": "f6ca445e3d3765ea7e6b65676dcb39b790e32a188c6d03b6397ba516a7b1370e"
+   }
+  },
+  "f32": {
+   "manifest": {
+    "act": "silu",
+    "arch": "qwen3_5_text",
+    "bos_token_id": null,
+    "chat_format": null,
+    "dtype": "f32",
+    "eos_token_id": 7,
+    "ffn": 128,
+    "files": {
+     "block_00.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 256,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_q",
+       "offset": 512,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_k",
+       "offset": 4608,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_v",
+       "offset": 8704,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_z",
+       "offset": 16896,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_b",
+       "offset": 25088,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_a",
+       "offset": 26112,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_q",
+       "offset": 27136,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_k",
+       "offset": 27392,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_v",
+       "offset": 27648,
+       "shape": [
+        32,
+        4
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "gate_params",
+       "offset": 28160,
+       "shape": [
+        8
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "f32",
+       "name": "gated_norm",
+       "offset": 28192,
+       "shape": [
+        8
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "f32",
+       "name": "out_proj",
+       "offset": 28224,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "gate_proj",
+       "offset": 36416,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 32768
+      },
+      {
+       "dtype": "f32",
+       "name": "up_proj",
+       "offset": 69184,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 32768
+      },
+      {
+       "dtype": "f32",
+       "name": "down_proj",
+       "offset": 101952,
+       "shape": [
+        64,
+        128
+       ],
+       "size": 32768
+      }
+     ],
+     "block_01.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "q_proj",
+       "offset": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "attn_gate",
+       "offset": 16640,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "k_proj",
+       "offset": 33024,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "v_proj",
+       "offset": 41216,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "q_norm",
+       "offset": 49408,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "k_norm",
+       "offset": 49472,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "o_proj",
+       "offset": 49536,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 65920,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "gate_proj",
+       "offset": 66176,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 32768
+      },
+      {
+       "dtype": "f32",
+       "name": "up_proj",
+       "offset": 98944,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 32768
+      },
+      {
+       "dtype": "f32",
+       "name": "down_proj",
+       "offset": 131712,
+       "shape": [
+        64,
+        128
+       ],
+       "size": 32768
+      }
+     ],
+     "block_02.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 256,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_q",
+       "offset": 512,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_k",
+       "offset": 4608,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_v",
+       "offset": 8704,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_z",
+       "offset": 16896,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_b",
+       "offset": 25088,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_a",
+       "offset": 26112,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_q",
+       "offset": 27136,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_k",
+       "offset": 27392,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_v",
+       "offset": 27648,
+       "shape": [
+        32,
+        4
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "gate_params",
+       "offset": 28160,
+       "shape": [
+        8
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "f32",
+       "name": "gated_norm",
+       "offset": 28192,
+       "shape": [
+        8
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "f32",
+       "name": "out_proj",
+       "offset": 28224,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "gate_proj",
+       "offset": 36416,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 32768
+      },
+      {
+       "dtype": "f32",
+       "name": "up_proj",
+       "offset": 69184,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 32768
+      },
+      {
+       "dtype": "f32",
+       "name": "down_proj",
+       "offset": 101952,
+       "shape": [
+        64,
+        128
+       ],
+       "size": 32768
+      }
+     ],
+     "client.bin": [
+      {
+       "dtype": "f32",
+       "name": "wte",
+       "offset": 0,
+       "shape": [
+        320,
+        64
+       ],
+       "size": 81920
+      },
+      {
+       "dtype": "f32",
+       "name": "norm",
+       "offset": 81920,
+       "shape": [
+        64
+       ],
+       "size": 256
+      }
+     ],
+     "mtp.bin": [
+      {
+       "dtype": "f32",
+       "name": "enorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "hnorm",
+       "offset": 256,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "fc_e",
+       "offset": 512,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "fc_h",
+       "offset": 16896,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 33280,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "q_proj",
+       "offset": 33536,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "attn_gate",
+       "offset": 49920,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "k_proj",
+       "offset": 66304,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "v_proj",
+       "offset": 74496,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "q_norm",
+       "offset": 82688,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "k_norm",
+       "offset": 82752,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "o_proj",
+       "offset": 82816,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 99200,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "gate_proj",
+       "offset": 99456,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 32768
+      },
+      {
+       "dtype": "f32",
+       "name": "up_proj",
+       "offset": 132224,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 32768
+      },
+      {
+       "dtype": "f32",
+       "name": "down_proj",
+       "offset": 164992,
+       "shape": [
+        64,
+        128
+       ],
+       "size": 32768
+      },
+      {
+       "dtype": "f32",
+       "name": "mtp_norm",
+       "offset": 197760,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "embed_draft",
+       "offset": 198016,
+       "shape": [
+        320,
+        64
+       ],
+       "size": 81920
+      },
+      {
+       "dtype": "f32",
+       "name": "head_draft",
+       "offset": 279936,
+       "shape": [
+        320,
+        64
+       ],
+       "size": 81920
+      }
+     ]
+    },
+    "group": 2,
+    "head_dim": 16,
+    "hidden": 64,
+    "layer_types": [
+     "linear_attention",
+     "full_attention",
+     "linear_attention"
+    ],
+    "layout": "row_major",
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 8,
+    "linear_num_key_heads": 2,
+    "linear_num_value_heads": 4,
+    "linear_value_head_dim": 8,
+    "mtp": {
+     "draft_vocab": 320,
+     "file": "mtp.bin"
+    },
+    "n_head": 4,
+    "n_kv_head": 2,
+    "n_layer": 3,
+    "n_pos": 2048,
+    "norm": "rmsnorm",
+    "rms_eps": 0.000001,
+    "rope_scaling": null,
+    "rope_theta": 10000000,
+    "rot_dim": 4,
+    "tied_lm_head": true,
+    "vocab": 320,
+    "weight_layout": "out_in"
+   },
+   "files": {
+    "client.bin": "31ec74bac40c67f29a76f357c383a3de61b4ceedb98adf5e3a5edaf3fd07ac7a",
+    "block_00.bin": "05d525b63ffbbf737309c9ca40f3ab0dacb90e37bd0bb7b5a88782dbbde6cb11",
+    "block_01.bin": "cdfd5fbd15e12ed3819d12eb84dcd0ec69562b10da144937f846632af39c1b10",
+    "block_02.bin": "01c18005de26e0af158ed1b4384887a9c952699285e8061cf35063171a18059a",
+    "mtp.bin": "166d3161c618163e8bd41a48bb8448c7d493c5cf0c5fe485b3d23337fd81c65c"
+   }
+  },
+  "f16": {
+   "manifest": {
+    "act": "silu",
+    "arch": "qwen3_5_text",
+    "bos_token_id": null,
+    "chat_format": null,
+    "dtype": "f16",
+    "eos_token_id": 7,
+    "ffn": 128,
+    "files": {
+     "block_00.bin": [
+      {
+       "dtype": "f16",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 128
+      },
+      {
+       "dtype": "f16",
+       "name": "post_attention_layernorm",
+       "offset": 128,
+       "shape": [
+        64
+       ],
+       "size": 128
+      },
+      {
+       "dtype": "f16",
+       "name": "in_proj_q",
+       "offset": 256,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "f16",
+       "name": "in_proj_k",
+       "offset": 2304,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "f16",
+       "name": "in_proj_v",
+       "offset": 4352,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f16",
+       "name": "in_proj_z",
+       "offset": 8448,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f16",
+       "name": "in_proj_b",
+       "offset": 12544,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f16",
+       "name": "in_proj_a",
+       "offset": 13056,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f16",
+       "name": "conv1d_q",
+       "offset": 13568,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 128
+      },
+      {
+       "dtype": "f16",
+       "name": "conv1d_k",
+       "offset": 13696,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 128
+      },
+      {
+       "dtype": "f16",
+       "name": "conv1d_v",
+       "offset": 13824,
+       "shape": [
+        32,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f16",
+       "name": "gate_params",
+       "offset": 14080,
+       "shape": [
+        8
+       ],
+       "size": 16
+      },
+      {
+       "dtype": "f16",
+       "name": "gated_norm",
+       "offset": 14096,
+       "shape": [
+        8
+       ],
+       "size": 16
+      },
+      {
+       "dtype": "f16",
+       "name": "out_proj",
+       "offset": 14112,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f16",
+       "name": "gate_proj",
+       "offset": 18208,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f16",
+       "name": "up_proj",
+       "offset": 34592,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f16",
+       "name": "down_proj",
+       "offset": 50976,
+       "shape": [
+        64,
+        128
+       ],
+       "size": 16384
+      }
+     ],
+     "block_01.bin": [
+      {
+       "dtype": "f16",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 128
+      },
+      {
+       "dtype": "f16",
+       "name": "q_proj",
+       "offset": 128,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f16",
+       "name": "attn_gate",
+       "offset": 8320,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f16",
+       "name": "k_proj",
+       "offset": 16512,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f16",
+       "name": "v_proj",
+       "offset": 20608,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f16",
+       "name": "q_norm",
+       "offset": 24704,
+       "shape": [
+        16
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "f16",
+       "name": "k_norm",
+       "offset": 24736,
+       "shape": [
+        16
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "f16",
+       "name": "o_proj",
+       "offset": 24768,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f16",
+       "name": "post_attention_layernorm",
+       "offset": 32960,
+       "shape": [
+        64
+       ],
+       "size": 128
+      },
+      {
+       "dtype": "f16",
+       "name": "gate_proj",
+       "offset": 33088,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f16",
+       "name": "up_proj",
+       "offset": 49472,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f16",
+       "name": "down_proj",
+       "offset": 65856,
+       "shape": [
+        64,
+        128
+       ],
+       "size": 16384
+      }
+     ],
+     "block_02.bin": [
+      {
+       "dtype": "f16",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 128
+      },
+      {
+       "dtype": "f16",
+       "name": "post_attention_layernorm",
+       "offset": 128,
+       "shape": [
+        64
+       ],
+       "size": 128
+      },
+      {
+       "dtype": "f16",
+       "name": "in_proj_q",
+       "offset": 256,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "f16",
+       "name": "in_proj_k",
+       "offset": 2304,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "f16",
+       "name": "in_proj_v",
+       "offset": 4352,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f16",
+       "name": "in_proj_z",
+       "offset": 8448,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f16",
+       "name": "in_proj_b",
+       "offset": 12544,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f16",
+       "name": "in_proj_a",
+       "offset": 13056,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f16",
+       "name": "conv1d_q",
+       "offset": 13568,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 128
+      },
+      {
+       "dtype": "f16",
+       "name": "conv1d_k",
+       "offset": 13696,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 128
+      },
+      {
+       "dtype": "f16",
+       "name": "conv1d_v",
+       "offset": 13824,
+       "shape": [
+        32,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f16",
+       "name": "gate_params",
+       "offset": 14080,
+       "shape": [
+        8
+       ],
+       "size": 16
+      },
+      {
+       "dtype": "f16",
+       "name": "gated_norm",
+       "offset": 14096,
+       "shape": [
+        8
+       ],
+       "size": 16
+      },
+      {
+       "dtype": "f16",
+       "name": "out_proj",
+       "offset": 14112,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f16",
+       "name": "gate_proj",
+       "offset": 18208,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f16",
+       "name": "up_proj",
+       "offset": 34592,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f16",
+       "name": "down_proj",
+       "offset": 50976,
+       "shape": [
+        64,
+        128
+       ],
+       "size": 16384
+      }
+     ],
+     "client.bin": [
+      {
+       "dtype": "f16",
+       "name": "wte",
+       "offset": 0,
+       "shape": [
+        320,
+        64
+       ],
+       "size": 40960
+      },
+      {
+       "dtype": "f16",
+       "name": "norm",
+       "offset": 40960,
+       "shape": [
+        64
+       ],
+       "size": 128
+      }
+     ],
+     "mtp.bin": [
+      {
+       "dtype": "f16",
+       "name": "enorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 128
+      },
+      {
+       "dtype": "f16",
+       "name": "hnorm",
+       "offset": 128,
+       "shape": [
+        64
+       ],
+       "size": 128
+      },
+      {
+       "dtype": "f16",
+       "name": "fc_e",
+       "offset": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f16",
+       "name": "fc_h",
+       "offset": 8448,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f16",
+       "name": "input_layernorm",
+       "offset": 16640,
+       "shape": [
+        64
+       ],
+       "size": 128
+      },
+      {
+       "dtype": "f16",
+       "name": "q_proj",
+       "offset": 16768,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f16",
+       "name": "attn_gate",
+       "offset": 24960,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f16",
+       "name": "k_proj",
+       "offset": 33152,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f16",
+       "name": "v_proj",
+       "offset": 37248,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f16",
+       "name": "q_norm",
+       "offset": 41344,
+       "shape": [
+        16
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "f16",
+       "name": "k_norm",
+       "offset": 41376,
+       "shape": [
+        16
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "f16",
+       "name": "o_proj",
+       "offset": 41408,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f16",
+       "name": "post_attention_layernorm",
+       "offset": 49600,
+       "shape": [
+        64
+       ],
+       "size": 128
+      },
+      {
+       "dtype": "f16",
+       "name": "gate_proj",
+       "offset": 49728,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f16",
+       "name": "up_proj",
+       "offset": 66112,
+       "shape": [
+        128,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f16",
+       "name": "down_proj",
+       "offset": 82496,
+       "shape": [
+        64,
+        128
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f16",
+       "name": "mtp_norm",
+       "offset": 98880,
+       "shape": [
+        64
+       ],
+       "size": 128
+      },
+      {
+       "dtype": "f16",
+       "name": "embed_draft",
+       "offset": 99008,
+       "shape": [
+        320,
+        64
+       ],
+       "size": 40960
+      },
+      {
+       "dtype": "f16",
+       "name": "head_draft",
+       "offset": 139968,
+       "shape": [
+        320,
+        64
+       ],
+       "size": 40960
+      }
+     ]
+    },
+    "group": 2,
+    "head_dim": 16,
+    "hidden": 64,
+    "layer_types": [
+     "linear_attention",
+     "full_attention",
+     "linear_attention"
+    ],
+    "layout": "row_major",
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 8,
+    "linear_num_key_heads": 2,
+    "linear_num_value_heads": 4,
+    "linear_value_head_dim": 8,
+    "mtp": {
+     "draft_vocab": 320,
+     "file": "mtp.bin"
+    },
+    "n_head": 4,
+    "n_kv_head": 2,
+    "n_layer": 3,
+    "n_pos": 2048,
+    "norm": "rmsnorm",
+    "rms_eps": 0.000001,
+    "rope_scaling": null,
+    "rope_theta": 10000000,
+    "rot_dim": 4,
+    "tied_lm_head": true,
+    "vocab": 320,
+    "weight_layout": "out_in"
+   },
+   "files": {
+    "client.bin": "21c79decaeb73a2080b3202704c949a98505eca2f69ab61a0245bcc6307e2a16",
+    "block_00.bin": "72a64c16f0b698475192f51acde1d6bb8c39d9be2a17edb2ffba49876cf5d7c8",
+    "block_01.bin": "c5520badabdfe6af88b8ec844a137aa89fdfa18cdccbc26e5219fff574420808",
+    "block_02.bin": "ee738797a842aa78233eb6c929cc2726ce4b60feb07b4b80f7df997970aafbcf",
+    "mtp.bin": "dc2edc81fb873dace3f33ec640db772db1320991eeb98345606af470cf4f315a"
+   }
+  }
+ },
+ "qwen3.5-moe": {
+  "q8": {
+   "manifest": {
+    "act": "silu",
+    "arch": "qwen3_5_moe_text",
+    "bos_token_id": null,
+    "chat_format": null,
+    "dtype": "q8",
+    "eos_token_id": 7,
+    "experts": {
+     "block_00": {
+      "align": 4096,
+      "experts": 4,
+      "file": "block_00.experts.bin",
+      "record_bytes": 8192,
+      "size": 32768,
+      "slices": [
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "gate",
+        "offset": 0,
+        "scales_offset": 2048,
+        "scales_size": 128,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 2048
+       },
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "up",
+        "offset": 2176,
+        "scales_offset": 4224,
+        "scales_size": 128,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 2048
+       },
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "down",
+        "offset": 4352,
+        "scales_offset": 6400,
+        "scales_size": 256,
+        "shape": [
+         64,
+         32
+        ],
+        "size": 2048
+       }
+      ]
+     },
+     "block_01": {
+      "align": 4096,
+      "experts": 4,
+      "file": "block_01.experts.bin",
+      "record_bytes": 8192,
+      "size": 32768,
+      "slices": [
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "gate",
+        "offset": 0,
+        "scales_offset": 2048,
+        "scales_size": 128,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 2048
+       },
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "up",
+        "offset": 2176,
+        "scales_offset": 4224,
+        "scales_size": 128,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 2048
+       },
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "down",
+        "offset": 4352,
+        "scales_offset": 6400,
+        "scales_size": 256,
+        "shape": [
+         64,
+         32
+        ],
+        "size": 2048
+       }
+      ]
+     }
+    },
+    "ffn": 0,
+    "files": {
+     "block_00.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 256,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_q",
+       "offset": 512,
+       "scales_offset": 1536,
+       "scales_size": 64,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_k",
+       "offset": 1600,
+       "scales_offset": 2624,
+       "scales_size": 64,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_v",
+       "offset": 2688,
+       "scales_offset": 4736,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_z",
+       "offset": 4864,
+       "scales_offset": 6912,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_b",
+       "offset": 7040,
+       "scales_offset": 7296,
+       "scales_size": 16,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_a",
+       "offset": 7312,
+       "scales_offset": 7568,
+       "scales_size": 16,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_q",
+       "offset": 7584,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_k",
+       "offset": 7840,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_v",
+       "offset": 8096,
+       "shape": [
+        32,
+        4
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "gate_params",
+       "offset": 8608,
+       "shape": [
+        8
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "f32",
+       "name": "gated_norm",
+       "offset": 8640,
+       "shape": [
+        8
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "out_proj",
+       "offset": 8672,
+       "scales_offset": 10720,
+       "scales_size": 256,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "f32",
+       "name": "router",
+       "offset": 10976,
+       "shape": [
+        5,
+        64
+       ],
+       "size": 1280
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_gate_proj",
+       "offset": 12256,
+       "scales_offset": 14304,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_up_proj",
+       "offset": 14432,
+       "scales_offset": 16480,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_down_proj",
+       "offset": 16608,
+       "scales_offset": 18656,
+       "scales_size": 256,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 2048
+      }
+     ],
+     "block_01.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "q_proj",
+       "offset": 256,
+       "scales_offset": 4352,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "attn_gate",
+       "offset": 4608,
+       "scales_offset": 8704,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "k_proj",
+       "offset": 8960,
+       "scales_offset": 11008,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "v_proj",
+       "offset": 11136,
+       "scales_offset": 13184,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "f32",
+       "name": "q_norm",
+       "offset": 13312,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "k_norm",
+       "offset": 13376,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "o_proj",
+       "offset": 13440,
+       "scales_offset": 17536,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 17792,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "router",
+       "offset": 18048,
+       "shape": [
+        5,
+        64
+       ],
+       "size": 1280
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_gate_proj",
+       "offset": 19328,
+       "scales_offset": 21376,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_up_proj",
+       "offset": 21504,
+       "scales_offset": 23552,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_down_proj",
+       "offset": 23680,
+       "scales_offset": 25728,
+       "scales_size": 256,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 2048
+      }
+     ],
+     "client.bin": [
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "wte",
+       "offset": 0,
+       "scales_offset": 19200,
+       "scales_size": 1200,
+       "shape": [
+        300,
+        64
+       ],
+       "size": 19200
+      },
+      {
+       "dtype": "f32",
+       "name": "norm",
+       "offset": 20400,
+       "shape": [
+        64
+       ],
+       "size": 256
+      }
+     ],
+     "lm_head.bin": [
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "lm_head",
+       "offset": 0,
+       "scales_offset": 19200,
+       "scales_size": 1200,
+       "shape": [
+        300,
+        64
+       ],
+       "size": 19200
+      }
+     ]
+    },
+    "group": 2,
+    "head_dim": 16,
+    "hidden": 64,
+    "layer_types": [
+     "linear_attention",
+     "full_attention"
+    ],
+    "layout": "row_major",
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 8,
+    "linear_num_key_heads": 2,
+    "linear_num_value_heads": 4,
+    "linear_value_head_dim": 8,
+    "moe_intermediate_size": 32,
+    "moe_layers": [
+     0,
+     1
+    ],
+    "moe_norm_topk": true,
+    "moe_num_experts": 4,
+    "moe_shared_expert_intermediate_size": 32,
+    "moe_shared_gate": true,
+    "moe_top_k": 2,
+    "n_head": 4,
+    "n_kv_head": 2,
+    "n_layer": 2,
+    "n_pos": 2048,
+    "norm": "rmsnorm",
+    "rms_eps": 0.000001,
+    "rope_scaling": null,
+    "rope_theta": 10000000,
+    "rot_dim": 4,
+    "tied_lm_head": false,
+    "vocab": 300,
+    "weight_layout": "out_in"
+   },
+   "files": {
+    "client.bin": "9aae3ed87ae838a4b8bb221ce849e58d4aeaea65c07155342038fe30495dcd5f",
+    "lm_head.bin": "ede9b2db5e5137bf7e66f1cd301781d5c2f9332a7eb293d03f6b1996e8efd166",
+    "block_00.bin": "aa03fff02762ef7180235cd230d2a87cb5db391635bd1f01544dffce43f3d98a",
+    "block_01.bin": "8cb2235beaf42257e830b58eec459035d74d58f38eb4b4eb2a760c0609cd58d9",
+    "block_00.experts.bin": "67037ba5c8d6ef319432793220180fdb1bdf5d98479dccb52f4389aaafa11aea",
+    "block_01.experts.bin": "c86b182540b58aabc4b2770783083ba65b4fd512afd95107186874ce43f7e03d"
+   }
+  },
+  "f32": {
+   "manifest": {
+    "act": "silu",
+    "arch": "qwen3_5_moe_text",
+    "bos_token_id": null,
+    "chat_format": null,
+    "dtype": "f32",
+    "eos_token_id": 7,
+    "experts": {
+     "block_00": {
+      "align": 4096,
+      "experts": 4,
+      "file": "block_00.experts.bin",
+      "record_bytes": 24576,
+      "size": 98304,
+      "slices": [
+       {
+        "dtype": "f32",
+        "name": "gate",
+        "offset": 0,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 8192
+       },
+       {
+        "dtype": "f32",
+        "name": "up",
+        "offset": 8192,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 8192
+       },
+       {
+        "dtype": "f32",
+        "name": "down",
+        "offset": 16384,
+        "shape": [
+         64,
+         32
+        ],
+        "size": 8192
+       }
+      ]
+     },
+     "block_01": {
+      "align": 4096,
+      "experts": 4,
+      "file": "block_01.experts.bin",
+      "record_bytes": 24576,
+      "size": 98304,
+      "slices": [
+       {
+        "dtype": "f32",
+        "name": "gate",
+        "offset": 0,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 8192
+       },
+       {
+        "dtype": "f32",
+        "name": "up",
+        "offset": 8192,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 8192
+       },
+       {
+        "dtype": "f32",
+        "name": "down",
+        "offset": 16384,
+        "shape": [
+         64,
+         32
+        ],
+        "size": 8192
+       }
+      ]
+     }
+    },
+    "ffn": 0,
+    "files": {
+     "block_00.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 256,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_q",
+       "offset": 512,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_k",
+       "offset": 4608,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_v",
+       "offset": 8704,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_z",
+       "offset": 16896,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_b",
+       "offset": 25088,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_a",
+       "offset": 26112,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_q",
+       "offset": 27136,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_k",
+       "offset": 27392,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_v",
+       "offset": 27648,
+       "shape": [
+        32,
+        4
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "gate_params",
+       "offset": 28160,
+       "shape": [
+        8
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "f32",
+       "name": "gated_norm",
+       "offset": 28192,
+       "shape": [
+        8
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "f32",
+       "name": "out_proj",
+       "offset": 28224,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "router",
+       "offset": 36416,
+       "shape": [
+        5,
+        64
+       ],
+       "size": 1280
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_gate_proj",
+       "offset": 37696,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_up_proj",
+       "offset": 45888,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_down_proj",
+       "offset": 54080,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 8192
+      }
+     ],
+     "block_01.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "q_proj",
+       "offset": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "attn_gate",
+       "offset": 16640,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "k_proj",
+       "offset": 33024,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "v_proj",
+       "offset": 41216,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "q_norm",
+       "offset": 49408,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "k_norm",
+       "offset": 49472,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "o_proj",
+       "offset": 49536,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 65920,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "router",
+       "offset": 66176,
+       "shape": [
+        5,
+        64
+       ],
+       "size": 1280
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_gate_proj",
+       "offset": 67456,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_up_proj",
+       "offset": 75648,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_down_proj",
+       "offset": 83840,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 8192
+      }
+     ],
+     "client.bin": [
+      {
+       "dtype": "f32",
+       "name": "wte",
+       "offset": 0,
+       "shape": [
+        300,
+        64
+       ],
+       "size": 76800
+      },
+      {
+       "dtype": "f32",
+       "name": "norm",
+       "offset": 76800,
+       "shape": [
+        64
+       ],
+       "size": 256
+      }
+     ],
+     "lm_head.bin": [
+      {
+       "dtype": "f32",
+       "name": "lm_head",
+       "offset": 0,
+       "shape": [
+        300,
+        64
+       ],
+       "size": 76800
+      }
+     ]
+    },
+    "group": 2,
+    "head_dim": 16,
+    "hidden": 64,
+    "layer_types": [
+     "linear_attention",
+     "full_attention"
+    ],
+    "layout": "row_major",
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 8,
+    "linear_num_key_heads": 2,
+    "linear_num_value_heads": 4,
+    "linear_value_head_dim": 8,
+    "moe_intermediate_size": 32,
+    "moe_layers": [
+     0,
+     1
+    ],
+    "moe_norm_topk": true,
+    "moe_num_experts": 4,
+    "moe_shared_expert_intermediate_size": 32,
+    "moe_shared_gate": true,
+    "moe_top_k": 2,
+    "n_head": 4,
+    "n_kv_head": 2,
+    "n_layer": 2,
+    "n_pos": 2048,
+    "norm": "rmsnorm",
+    "rms_eps": 0.000001,
+    "rope_scaling": null,
+    "rope_theta": 10000000,
+    "rot_dim": 4,
+    "tied_lm_head": false,
+    "vocab": 300,
+    "weight_layout": "out_in"
+   },
+   "files": {
+    "client.bin": "a5d3da75c3913fdc09905e0e80b5f09843a64546ccea3f27a630f698e5532584",
+    "lm_head.bin": "79dd930057f6dd672674db6b314001c86aae8b154e128b5db41f7c8548c83662",
+    "block_00.bin": "fa357cd90da14127385f7ae9500141ba9f63153901de3cd3196e255a0774f436",
+    "block_01.bin": "6deb5267f3883ec8f9f4d956ac3462f95bfeffa54391dab5b68ae1f9fe0ab462",
+    "block_00.experts.bin": "ba4b74e1331c61652bbd5b451ffa2870e4939d8428a16b03df22492c84e71cc4",
+    "block_01.experts.bin": "8479752fe7f8cff4a0cc98adeb97a16bb71f547ae712e5b19332895b69707d7b"
+   }
+  }
+ },
+ "qwen3-next": {
+  "q8": {
+   "manifest": {
+    "act": "silu",
+    "arch": "qwen3_next",
+    "bos_token_id": 1,
+    "chat_format": null,
+    "dtype": "q8",
+    "eos_token_id": 2,
+    "experts": {
+     "block_00": {
+      "align": 4096,
+      "experts": 4,
+      "file": "block_00.experts.bin",
+      "record_bytes": 8192,
+      "size": 32768,
+      "slices": [
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "gate",
+        "offset": 0,
+        "scales_offset": 2048,
+        "scales_size": 128,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 2048
+       },
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "up",
+        "offset": 2176,
+        "scales_offset": 4224,
+        "scales_size": 128,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 2048
+       },
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "down",
+        "offset": 4352,
+        "scales_offset": 6400,
+        "scales_size": 256,
+        "shape": [
+         64,
+         32
+        ],
+        "size": 2048
+       }
+      ]
+     },
+     "block_01": {
+      "align": 4096,
+      "experts": 4,
+      "file": "block_01.experts.bin",
+      "record_bytes": 8192,
+      "size": 32768,
+      "slices": [
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "gate",
+        "offset": 0,
+        "scales_offset": 2048,
+        "scales_size": 128,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 2048
+       },
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "up",
+        "offset": 2176,
+        "scales_offset": 4224,
+        "scales_size": 128,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 2048
+       },
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "down",
+        "offset": 4352,
+        "scales_offset": 6400,
+        "scales_size": 256,
+        "shape": [
+         64,
+         32
+        ],
+        "size": 2048
+       }
+      ]
+     }
+    },
+    "ffn": 128,
+    "files": {
+     "block_00.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 256,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_q",
+       "offset": 512,
+       "scales_offset": 1536,
+       "scales_size": 64,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_k",
+       "offset": 1600,
+       "scales_offset": 2624,
+       "scales_size": 64,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_v",
+       "offset": 2688,
+       "scales_offset": 4736,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_z",
+       "offset": 4864,
+       "scales_offset": 6912,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_b",
+       "offset": 7040,
+       "scales_offset": 7296,
+       "scales_size": 16,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_a",
+       "offset": 7312,
+       "scales_offset": 7568,
+       "scales_size": 16,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_q",
+       "offset": 7584,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_k",
+       "offset": 7840,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_v",
+       "offset": 8096,
+       "shape": [
+        32,
+        4
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "gate_params",
+       "offset": 8608,
+       "shape": [
+        8
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "f32",
+       "name": "gated_norm",
+       "offset": 8640,
+       "shape": [
+        8
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "out_proj",
+       "offset": 8672,
+       "scales_offset": 10720,
+       "scales_size": 256,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "f32",
+       "name": "router",
+       "offset": 10976,
+       "shape": [
+        5,
+        64
+       ],
+       "size": 1280
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_gate_proj",
+       "offset": 12256,
+       "scales_offset": 14304,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_up_proj",
+       "offset": 14432,
+       "scales_offset": 16480,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_down_proj",
+       "offset": 16608,
+       "scales_offset": 18656,
+       "scales_size": 256,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 2048
+      }
+     ],
+     "block_01.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "q_proj",
+       "offset": 256,
+       "scales_offset": 4352,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "attn_gate",
+       "offset": 4608,
+       "scales_offset": 8704,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "k_proj",
+       "offset": 8960,
+       "scales_offset": 11008,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "v_proj",
+       "offset": 11136,
+       "scales_offset": 13184,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "f32",
+       "name": "q_norm",
+       "offset": 13312,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "k_norm",
+       "offset": 13376,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "o_proj",
+       "offset": 13440,
+       "scales_offset": 17536,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 17792,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "router",
+       "offset": 18048,
+       "shape": [
+        5,
+        64
+       ],
+       "size": 1280
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_gate_proj",
+       "offset": 19328,
+       "scales_offset": 21376,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_up_proj",
+       "offset": 21504,
+       "scales_offset": 23552,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_down_proj",
+       "offset": 23680,
+       "scales_offset": 25728,
+       "scales_size": 256,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 2048
+      }
+     ],
+     "client.bin": [
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "wte",
+       "offset": 0,
+       "scales_offset": 19200,
+       "scales_size": 1200,
+       "shape": [
+        300,
+        64
+       ],
+       "size": 19200
+      },
+      {
+       "dtype": "f32",
+       "name": "norm",
+       "offset": 20400,
+       "shape": [
+        64
+       ],
+       "size": 256
+      }
+     ],
+     "lm_head.bin": [
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "lm_head",
+       "offset": 0,
+       "scales_offset": 19200,
+       "scales_size": 1200,
+       "shape": [
+        300,
+        64
+       ],
+       "size": 19200
+      }
+     ]
+    },
+    "group": 2,
+    "head_dim": 16,
+    "hidden": 64,
+    "layer_types": [
+     "linear_attention",
+     "full_attention"
+    ],
+    "layout": "row_major",
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 8,
+    "linear_num_key_heads": 2,
+    "linear_num_value_heads": 4,
+    "linear_value_head_dim": 8,
+    "moe_intermediate_size": 32,
+    "moe_layers": [
+     0,
+     1
+    ],
+    "moe_norm_topk": true,
+    "moe_num_experts": 4,
+    "moe_shared_expert_intermediate_size": 32,
+    "moe_shared_gate": true,
+    "moe_top_k": 2,
+    "n_head": 4,
+    "n_kv_head": 2,
+    "n_layer": 2,
+    "n_pos": 2048,
+    "norm": "rmsnorm",
+    "rms_eps": 0.000001,
+    "rope_scaling": null,
+    "rope_theta": 10000,
+    "rot_dim": 4,
+    "tied_lm_head": false,
+    "vocab": 300,
+    "weight_layout": "out_in"
+   },
+   "files": {
+    "client.bin": "1bb763564b0499eceaf3836a7c4ea878dc10268b978a97b398d221e2fd2dc1cc",
+    "lm_head.bin": "f5ee0efd715e408015cfc1c600a6e1130bfae375c29c44b7bacf5b129ae98eda",
+    "block_00.bin": "50d9db339165cf54d0f03e3764081d925d8ac34a449c1d4fbb4bb48d2c77dc9c",
+    "block_01.bin": "e8c43c752a7387344eb56ec0d3549d29a2b98551ebd6a662f9926f90a1bd135d",
+    "block_00.experts.bin": "bfd44ab5ab640a67c8245395f4ab6a8bfae075780666893a14dd0935c80cba8d",
+    "block_01.experts.bin": "117c3d9fa2eada544a88e4460a9aae71c879afba1d2d5ee519bd94991daa2c67"
+   }
+  },
+  "f32": {
+   "manifest": {
+    "act": "silu",
+    "arch": "qwen3_next",
+    "bos_token_id": 1,
+    "chat_format": null,
+    "dtype": "f32",
+    "eos_token_id": 2,
+    "experts": {
+     "block_00": {
+      "align": 4096,
+      "experts": 4,
+      "file": "block_00.experts.bin",
+      "record_bytes": 24576,
+      "size": 98304,
+      "slices": [
+       {
+        "dtype": "f32",
+        "name": "gate",
+        "offset": 0,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 8192
+       },
+       {
+        "dtype": "f32",
+        "name": "up",
+        "offset": 8192,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 8192
+       },
+       {
+        "dtype": "f32",
+        "name": "down",
+        "offset": 16384,
+        "shape": [
+         64,
+         32
+        ],
+        "size": 8192
+       }
+      ]
+     },
+     "block_01": {
+      "align": 4096,
+      "experts": 4,
+      "file": "block_01.experts.bin",
+      "record_bytes": 24576,
+      "size": 98304,
+      "slices": [
+       {
+        "dtype": "f32",
+        "name": "gate",
+        "offset": 0,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 8192
+       },
+       {
+        "dtype": "f32",
+        "name": "up",
+        "offset": 8192,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 8192
+       },
+       {
+        "dtype": "f32",
+        "name": "down",
+        "offset": 16384,
+        "shape": [
+         64,
+         32
+        ],
+        "size": 8192
+       }
+      ]
+     }
+    },
+    "ffn": 128,
+    "files": {
+     "block_00.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 256,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_q",
+       "offset": 512,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_k",
+       "offset": 4608,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_v",
+       "offset": 8704,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_z",
+       "offset": 16896,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_b",
+       "offset": 25088,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_a",
+       "offset": 26112,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_q",
+       "offset": 27136,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_k",
+       "offset": 27392,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_v",
+       "offset": 27648,
+       "shape": [
+        32,
+        4
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "gate_params",
+       "offset": 28160,
+       "shape": [
+        8
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "f32",
+       "name": "gated_norm",
+       "offset": 28192,
+       "shape": [
+        8
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "f32",
+       "name": "out_proj",
+       "offset": 28224,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "router",
+       "offset": 36416,
+       "shape": [
+        5,
+        64
+       ],
+       "size": 1280
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_gate_proj",
+       "offset": 37696,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_up_proj",
+       "offset": 45888,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_down_proj",
+       "offset": 54080,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 8192
+      }
+     ],
+     "block_01.bin": [
+      {
+       "dtype": "f32",
+       "name": "input_layernorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "q_proj",
+       "offset": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "attn_gate",
+       "offset": 16640,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "k_proj",
+       "offset": 33024,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "v_proj",
+       "offset": 41216,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "q_norm",
+       "offset": 49408,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "k_norm",
+       "offset": 49472,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "o_proj",
+       "offset": 49536,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "post_attention_layernorm",
+       "offset": 65920,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "router",
+       "offset": 66176,
+       "shape": [
+        5,
+        64
+       ],
+       "size": 1280
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_gate_proj",
+       "offset": 67456,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_up_proj",
+       "offset": 75648,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_down_proj",
+       "offset": 83840,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 8192
+      }
+     ],
+     "client.bin": [
+      {
+       "dtype": "f32",
+       "name": "wte",
+       "offset": 0,
+       "shape": [
+        300,
+        64
+       ],
+       "size": 76800
+      },
+      {
+       "dtype": "f32",
+       "name": "norm",
+       "offset": 76800,
+       "shape": [
+        64
+       ],
+       "size": 256
+      }
+     ],
+     "lm_head.bin": [
+      {
+       "dtype": "f32",
+       "name": "lm_head",
+       "offset": 0,
+       "shape": [
+        300,
+        64
+       ],
+       "size": 76800
+      }
+     ]
+    },
+    "group": 2,
+    "head_dim": 16,
+    "hidden": 64,
+    "layer_types": [
+     "linear_attention",
+     "full_attention"
+    ],
+    "layout": "row_major",
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 8,
+    "linear_num_key_heads": 2,
+    "linear_num_value_heads": 4,
+    "linear_value_head_dim": 8,
+    "moe_intermediate_size": 32,
+    "moe_layers": [
+     0,
+     1
+    ],
+    "moe_norm_topk": true,
+    "moe_num_experts": 4,
+    "moe_shared_expert_intermediate_size": 32,
+    "moe_shared_gate": true,
+    "moe_top_k": 2,
+    "n_head": 4,
+    "n_kv_head": 2,
+    "n_layer": 2,
+    "n_pos": 2048,
+    "norm": "rmsnorm",
+    "rms_eps": 0.000001,
+    "rope_scaling": null,
+    "rope_theta": 10000,
+    "rot_dim": 4,
+    "tied_lm_head": false,
+    "vocab": 300,
+    "weight_layout": "out_in"
+   },
+   "files": {
+    "client.bin": "c1e29efe0705a514abc71c15fda72db208522b923441b9e533149aa0dedb0001",
+    "lm_head.bin": "e3cef3dfaf1af7093d5b17ba97f035547732bb9973c56475f64d0be03532dc0c",
+    "block_00.bin": "93ea9de5aec1c6de427f8a9a59faa12c037091d6a4196a8dfacce10f96e72301",
+    "block_01.bin": "9944df5aaa5d7190cad0f5a3d6c45510054f435b3da5113f6eb21ca7e2d06777",
+    "block_00.experts.bin": "82b74a11e90364ea0b6c559c2637fbfb1e7c1414ca36bc923247a88578e43021",
+    "block_01.experts.bin": "a22956643a2f141e0938ec8ad42f7346c0c2121114ba1cdcd690a9c91cd68669"
+   }
+  }
+ },
+ "qwen4": {
+  "q8": {
+   "manifest": {
+    "act": "silu",
+    "arch": "qwen4_exp_text",
+    "bos_token_id": null,
+    "chat_format": null,
+    "dtype": "q8",
+    "eos_token_id": 7,
+    "experts": {
+     "block_00": {
+      "align": 4096,
+      "experts": 4,
+      "file": "block_00.experts.bin",
+      "record_bytes": 8192,
+      "size": 32768,
+      "slices": [
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "gate",
+        "offset": 0,
+        "scales_offset": 2048,
+        "scales_size": 128,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 2048
+       },
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "up",
+        "offset": 2176,
+        "scales_offset": 4224,
+        "scales_size": 128,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 2048
+       },
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "down",
+        "offset": 4352,
+        "scales_offset": 6400,
+        "scales_size": 256,
+        "shape": [
+         64,
+         32
+        ],
+        "size": 2048
+       }
+      ]
+     },
+     "block_01": {
+      "align": 4096,
+      "experts": 4,
+      "file": "block_01.experts.bin",
+      "record_bytes": 8192,
+      "size": 32768,
+      "slices": [
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "gate",
+        "offset": 0,
+        "scales_offset": 2048,
+        "scales_size": 128,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 2048
+       },
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "up",
+        "offset": 2176,
+        "scales_offset": 4224,
+        "scales_size": 128,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 2048
+       },
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "down",
+        "offset": 4352,
+        "scales_offset": 6400,
+        "scales_size": 256,
+        "shape": [
+         64,
+         32
+        ],
+        "size": 2048
+       }
+      ]
+     },
+     "mtp": {
+      "align": 4096,
+      "experts": 4,
+      "file": "mtp.experts.bin",
+      "record_bytes": 8192,
+      "size": 32768,
+      "slices": [
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "gate",
+        "offset": 0,
+        "scales_offset": 2048,
+        "scales_size": 128,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 2048
+       },
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "up",
+        "offset": 2176,
+        "scales_offset": 4224,
+        "scales_size": 128,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 2048
+       },
+       {
+        "dtype": "q8",
+        "group": 64,
+        "name": "down",
+        "offset": 4352,
+        "scales_offset": 6400,
+        "scales_size": 256,
+        "shape": [
+         64,
+         32
+        ],
+        "size": 2048
+       }
+      ]
+     }
+    },
+    "ffn": 0,
+    "files": {
+     "block_00.bin": [
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_q",
+       "offset": 0,
+       "scales_offset": 1024,
+       "scales_size": 64,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_k",
+       "offset": 1088,
+       "scales_offset": 2112,
+       "scales_size": 64,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_v",
+       "offset": 2176,
+       "scales_offset": 4224,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_z",
+       "offset": 4352,
+       "scales_offset": 6400,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_b",
+       "offset": 6528,
+       "scales_offset": 6784,
+       "scales_size": 16,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "in_proj_a",
+       "offset": 6800,
+       "scales_offset": 7056,
+       "scales_size": 16,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_q",
+       "offset": 7072,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_k",
+       "offset": 7328,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_v",
+       "offset": 7584,
+       "shape": [
+        32,
+        4
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "gate_params",
+       "offset": 8096,
+       "shape": [
+        8
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "f32",
+       "name": "gated_norm",
+       "offset": 8128,
+       "shape": [
+        8
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "out_proj",
+       "offset": 8160,
+       "scales_offset": 10208,
+       "scales_size": 256,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_attn_norm",
+       "offset": 10464,
+       "shape": [
+        128
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "hc_attn_down",
+       "offset": 10976,
+       "scales_offset": 12000,
+       "scales_size": 64,
+       "shape": [
+        8,
+        128
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "hc_attn_up",
+       "offset": 12064,
+       "scales_offset": 12080,
+       "scales_size": 8,
+       "shape": [
+        2,
+        8
+       ],
+       "size": 16
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_attn_inject",
+       "offset": 12088,
+       "shape": [
+        2,
+        64
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_mlp_norm",
+       "offset": 12600,
+       "shape": [
+        128
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "hc_mlp_down",
+       "offset": 13112,
+       "scales_offset": 14136,
+       "scales_size": 64,
+       "shape": [
+        8,
+        128
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "hc_mlp_up",
+       "offset": 14200,
+       "scales_offset": 14216,
+       "scales_size": 8,
+       "shape": [
+        2,
+        8
+       ],
+       "size": 16
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_mlp_inject",
+       "offset": 14224,
+       "shape": [
+        2,
+        64
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "ple_key",
+       "offset": 14736,
+       "scales_offset": 18832,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "ple_value",
+       "offset": 19088,
+       "scales_offset": 23184,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "ple_norm_key",
+       "offset": 23440,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "ple_norm_query",
+       "offset": 23696,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "ple_norm_conv",
+       "offset": 23952,
+       "shape": [
+        256
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "f32",
+       "name": "ple_conv",
+       "offset": 24976,
+       "shape": [
+        256,
+        4
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "router",
+       "offset": 29072,
+       "shape": [
+        5,
+        64
+       ],
+       "size": 1280
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_gate_proj",
+       "offset": 30352,
+       "scales_offset": 32400,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_up_proj",
+       "offset": 32528,
+       "scales_offset": 34576,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_down_proj",
+       "offset": 34704,
+       "scales_offset": 36752,
+       "scales_size": 256,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 2048
+      }
+     ],
+     "block_01.bin": [
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "q_proj",
+       "offset": 0,
+       "scales_offset": 4096,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "attn_gate",
+       "offset": 4352,
+       "scales_offset": 8448,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "k_proj",
+       "offset": 8704,
+       "scales_offset": 10752,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "v_proj",
+       "offset": 10880,
+       "scales_offset": 12928,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "f32",
+       "name": "q_norm",
+       "offset": 13056,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "k_norm",
+       "offset": 13120,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "o_proj",
+       "offset": 13184,
+       "scales_offset": 17280,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "indexer_qk_proj",
+       "offset": 17536,
+       "shape": [
+        48,
+        64
+       ],
+       "size": 12288
+      },
+      {
+       "dtype": "f32",
+       "name": "indexer_q_norm",
+       "offset": 29824,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "indexer_k_norm",
+       "offset": 29888,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_attn_norm",
+       "offset": 29952,
+       "shape": [
+        128
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "hc_attn_down",
+       "offset": 30464,
+       "scales_offset": 31488,
+       "scales_size": 64,
+       "shape": [
+        8,
+        128
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "hc_attn_up",
+       "offset": 31552,
+       "scales_offset": 31568,
+       "scales_size": 8,
+       "shape": [
+        2,
+        8
+       ],
+       "size": 16
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_attn_inject",
+       "offset": 31576,
+       "shape": [
+        2,
+        64
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_mlp_norm",
+       "offset": 32088,
+       "shape": [
+        128
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "hc_mlp_down",
+       "offset": 32600,
+       "scales_offset": 33624,
+       "scales_size": 64,
+       "shape": [
+        8,
+        128
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "hc_mlp_up",
+       "offset": 33688,
+       "scales_offset": 33704,
+       "scales_size": 8,
+       "shape": [
+        2,
+        8
+       ],
+       "size": 16
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_mlp_inject",
+       "offset": 33712,
+       "shape": [
+        2,
+        64
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "router",
+       "offset": 34224,
+       "shape": [
+        5,
+        64
+       ],
+       "size": 1280
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_gate_proj",
+       "offset": 35504,
+       "scales_offset": 37552,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_up_proj",
+       "offset": 37680,
+       "scales_offset": 39728,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_down_proj",
+       "offset": 39856,
+       "scales_offset": 41904,
+       "scales_size": 256,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 2048
+      }
+     ],
+     "client.bin": [
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "wte",
+       "offset": 0,
+       "scales_offset": 19200,
+       "scales_size": 1200,
+       "shape": [
+        300,
+        64
+       ],
+       "size": 19200
+      },
+      {
+       "dtype": "f32",
+       "name": "mixer_norm",
+       "offset": 20400,
+       "shape": [
+        128
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "mixer_down",
+       "offset": 20912,
+       "scales_offset": 21936,
+       "scales_size": 64,
+       "shape": [
+        8,
+        128
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "mixer_up",
+       "offset": 22000,
+       "scales_offset": 22016,
+       "scales_size": 8,
+       "shape": [
+        2,
+        8
+       ],
+       "size": 16
+      }
+     ],
+     "lm_head.bin": [
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "lm_head",
+       "offset": 0,
+       "scales_offset": 19200,
+       "scales_size": 1200,
+       "shape": [
+        300,
+        64
+       ],
+       "size": 19200
+      }
+     ],
+     "mtp.bin": [
+      {
+       "dtype": "f32",
+       "name": "enorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "hnorm",
+       "offset": 256,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "fc_e",
+       "offset": 512,
+       "scales_offset": 4608,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "fc_h",
+       "offset": 4864,
+       "scales_offset": 8960,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "q_proj",
+       "offset": 9216,
+       "scales_offset": 13312,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "attn_gate",
+       "offset": 13568,
+       "scales_offset": 17664,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "k_proj",
+       "offset": 17920,
+       "scales_offset": 19968,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "v_proj",
+       "offset": 20096,
+       "scales_offset": 22144,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "f32",
+       "name": "q_norm",
+       "offset": 22272,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "k_norm",
+       "offset": 22336,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "o_proj",
+       "offset": 22400,
+       "scales_offset": 26496,
+       "scales_size": 256,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "indexer_qk_proj",
+       "offset": 26752,
+       "shape": [
+        48,
+        64
+       ],
+       "size": 12288
+      },
+      {
+       "dtype": "f32",
+       "name": "indexer_q_norm",
+       "offset": 39040,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "indexer_k_norm",
+       "offset": 39104,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_attn_norm",
+       "offset": 39168,
+       "shape": [
+        128
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "hc_attn_down",
+       "offset": 39680,
+       "scales_offset": 40704,
+       "scales_size": 64,
+       "shape": [
+        8,
+        128
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "hc_attn_up",
+       "offset": 40768,
+       "scales_offset": 40784,
+       "scales_size": 8,
+       "shape": [
+        2,
+        8
+       ],
+       "size": 16
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_attn_inject",
+       "offset": 40792,
+       "shape": [
+        2,
+        64
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_mlp_norm",
+       "offset": 41304,
+       "shape": [
+        128
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "hc_mlp_down",
+       "offset": 41816,
+       "scales_offset": 42840,
+       "scales_size": 64,
+       "shape": [
+        8,
+        128
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "hc_mlp_up",
+       "offset": 42904,
+       "scales_offset": 42920,
+       "scales_size": 8,
+       "shape": [
+        2,
+        8
+       ],
+       "size": 16
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_mlp_inject",
+       "offset": 42928,
+       "shape": [
+        2,
+        64
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "router",
+       "offset": 43440,
+       "shape": [
+        5,
+        64
+       ],
+       "size": 1280
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_gate_proj",
+       "offset": 44720,
+       "scales_offset": 46768,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_up_proj",
+       "offset": 46896,
+       "scales_offset": 48944,
+       "scales_size": 128,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "shared_down_proj",
+       "offset": 49072,
+       "scales_offset": 51120,
+       "scales_size": 256,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 2048
+      },
+      {
+       "dtype": "f32",
+       "name": "mixer_norm",
+       "offset": 51376,
+       "shape": [
+        128
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "mixer_down",
+       "offset": 51888,
+       "scales_offset": 52912,
+       "scales_size": 64,
+       "shape": [
+        8,
+        128
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "mixer_up",
+       "offset": 52976,
+       "scales_offset": 52992,
+       "scales_size": 8,
+       "shape": [
+        2,
+        8
+       ],
+       "size": 16
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "embed_draft",
+       "offset": 53000,
+       "scales_offset": 72200,
+       "scales_size": 1200,
+       "shape": [
+        300,
+        64
+       ],
+       "size": 19200
+      },
+      {
+       "dtype": "q8",
+       "group": 64,
+       "name": "head_draft",
+       "offset": 73400,
+       "scales_offset": 92600,
+       "scales_size": 1200,
+       "shape": [
+        300,
+        64
+       ],
+       "size": 19200
+      }
+     ]
+    },
+    "gated_norm_act": "sigmoid",
+    "group": 2,
+    "hc": {
+     "count": 2,
+     "lowrank": 8
+    },
+    "head_dim": 16,
+    "hidden": 64,
+    "indexer": {
+     "budget": 8,
+     "head_dim": 16,
+     "kv_heads": 1,
+     "n_heads": 2,
+     "ratio": 4
+    },
+    "layer_types": [
+     "linear_attention",
+     "indexed_attention"
+    ],
+    "layout": "row_major",
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 8,
+    "linear_num_key_heads": 2,
+    "linear_num_value_heads": 4,
+    "linear_value_head_dim": 8,
+    "moe_intermediate_size": 32,
+    "moe_layers": [
+     0,
+     1
+    ],
+    "moe_norm_topk": true,
+    "moe_num_experts": 4,
+    "moe_shared_expert_intermediate_size": 32,
+    "moe_shared_gate": true,
+    "moe_top_k": 2,
+    "mtp": {
+     "draft_vocab": 300,
+     "file": "mtp.bin",
+     "qwen4": true
+    },
+    "n_head": 4,
+    "n_kv_head": 2,
+    "n_layer": 2,
+    "n_pos": 2048,
+    "norm": "rmsnorm",
+    "ple": {
+     "conv_kernel": 4,
+     "dilation": 3,
+     "dtype": "q8",
+     "embed_dim": 64,
+     "eos_token_id": 7,
+     "file": "ple.bin",
+     "group": 32,
+     "head_offsets": [
+      0,
+      5
+     ],
+     "head_vocab_sizes": [
+      5,
+      7
+     ],
+     "heads_per_ngram": 1,
+     "layer": 0,
+     "multipliers": [
+      "14383222055071283",
+      "17200026167610081",
+      "13040324987628097"
+     ],
+     "ngram_size": 3,
+     "rows": 12,
+     "width": 32
+    },
+    "rms_eps": 0.000001,
+    "rope_scaling": null,
+    "rope_theta": 10000000,
+    "rot_dim": 4,
+    "tied_lm_head": false,
+    "vocab": 300,
+    "weight_layout": "out_in"
+   },
+   "files": {
+    "client.bin": "1007fc55e292367bd7b7a039522892252988068e327e86746eecd101110f07f5",
+    "lm_head.bin": "84294898c1c5734ccc8a6a6500b7016ca6c55a27d0eb0982be48a14561dece98",
+    "block_00.bin": "9bc06e46856f24458fe6536fbfad13371bd640e71fedf71f23eb613f0d5132f9",
+    "block_01.bin": "442ede35c8fe4a3f1696e9e7065ff41b90c378cabe2047165580bc20e406603a",
+    "mtp.bin": "23d4e3ce21acc52021924a93e0ce2f2dc57359e3079850bc1fce66182ebbf2fd",
+    "block_00.experts.bin": "ec8f22119e32b190015d0339617e3324fde2db15bb3a6d31b886c3336f9901d1",
+    "block_01.experts.bin": "c7e1fce49f4bfffe4e84d8ab21295cded64aa337457a7d2015ecebaa4a184133",
+    "mtp.experts.bin": "75ff2cb2829c68ad15873ad679b0b78825664770adaa6c451fda0fc21893a2a5",
+    "ple.bin": "a7dfd93fb8f4e475122ffaf46454e3171ae11b4ae6c7a93640ae658a2e088c7d"
+   }
+  },
+  "f32": {
+   "manifest": {
+    "act": "silu",
+    "arch": "qwen4_exp_text",
+    "bos_token_id": null,
+    "chat_format": null,
+    "dtype": "f32",
+    "eos_token_id": 7,
+    "experts": {
+     "block_00": {
+      "align": 4096,
+      "experts": 4,
+      "file": "block_00.experts.bin",
+      "record_bytes": 24576,
+      "size": 98304,
+      "slices": [
+       {
+        "dtype": "f32",
+        "name": "gate",
+        "offset": 0,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 8192
+       },
+       {
+        "dtype": "f32",
+        "name": "up",
+        "offset": 8192,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 8192
+       },
+       {
+        "dtype": "f32",
+        "name": "down",
+        "offset": 16384,
+        "shape": [
+         64,
+         32
+        ],
+        "size": 8192
+       }
+      ]
+     },
+     "block_01": {
+      "align": 4096,
+      "experts": 4,
+      "file": "block_01.experts.bin",
+      "record_bytes": 24576,
+      "size": 98304,
+      "slices": [
+       {
+        "dtype": "f32",
+        "name": "gate",
+        "offset": 0,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 8192
+       },
+       {
+        "dtype": "f32",
+        "name": "up",
+        "offset": 8192,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 8192
+       },
+       {
+        "dtype": "f32",
+        "name": "down",
+        "offset": 16384,
+        "shape": [
+         64,
+         32
+        ],
+        "size": 8192
+       }
+      ]
+     },
+     "mtp": {
+      "align": 4096,
+      "experts": 4,
+      "file": "mtp.experts.bin",
+      "record_bytes": 24576,
+      "size": 98304,
+      "slices": [
+       {
+        "dtype": "f32",
+        "name": "gate",
+        "offset": 0,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 8192
+       },
+       {
+        "dtype": "f32",
+        "name": "up",
+        "offset": 8192,
+        "shape": [
+         32,
+         64
+        ],
+        "size": 8192
+       },
+       {
+        "dtype": "f32",
+        "name": "down",
+        "offset": 16384,
+        "shape": [
+         64,
+         32
+        ],
+        "size": 8192
+       }
+      ]
+     }
+    },
+    "ffn": 0,
+    "files": {
+     "block_00.bin": [
+      {
+       "dtype": "f32",
+       "name": "in_proj_q",
+       "offset": 0,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_k",
+       "offset": 4096,
+       "shape": [
+        16,
+        64
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_v",
+       "offset": 8192,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_z",
+       "offset": 16384,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_b",
+       "offset": 24576,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "f32",
+       "name": "in_proj_a",
+       "offset": 25600,
+       "shape": [
+        4,
+        64
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_q",
+       "offset": 26624,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_k",
+       "offset": 26880,
+       "shape": [
+        16,
+        4
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "conv1d_v",
+       "offset": 27136,
+       "shape": [
+        32,
+        4
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "gate_params",
+       "offset": 27648,
+       "shape": [
+        8
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "f32",
+       "name": "gated_norm",
+       "offset": 27680,
+       "shape": [
+        8
+       ],
+       "size": 32
+      },
+      {
+       "dtype": "f32",
+       "name": "out_proj",
+       "offset": 27712,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_attn_norm",
+       "offset": 35904,
+       "shape": [
+        128
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_attn_down",
+       "offset": 36416,
+       "shape": [
+        8,
+        128
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_attn_up",
+       "offset": 40512,
+       "shape": [
+        2,
+        8
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_attn_inject",
+       "offset": 40576,
+       "shape": [
+        2,
+        64
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_mlp_norm",
+       "offset": 41088,
+       "shape": [
+        128
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_mlp_down",
+       "offset": 41600,
+       "shape": [
+        8,
+        128
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_mlp_up",
+       "offset": 45696,
+       "shape": [
+        2,
+        8
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_mlp_inject",
+       "offset": 45760,
+       "shape": [
+        2,
+        64
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "ple_key",
+       "offset": 46272,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "ple_value",
+       "offset": 62656,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "ple_norm_key",
+       "offset": 79040,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "ple_norm_query",
+       "offset": 79296,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "ple_norm_conv",
+       "offset": 79552,
+       "shape": [
+        256
+       ],
+       "size": 1024
+      },
+      {
+       "dtype": "f32",
+       "name": "ple_conv",
+       "offset": 80576,
+       "shape": [
+        256,
+        4
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "router",
+       "offset": 84672,
+       "shape": [
+        5,
+        64
+       ],
+       "size": 1280
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_gate_proj",
+       "offset": 85952,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_up_proj",
+       "offset": 94144,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_down_proj",
+       "offset": 102336,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 8192
+      }
+     ],
+     "block_01.bin": [
+      {
+       "dtype": "f32",
+       "name": "q_proj",
+       "offset": 0,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "attn_gate",
+       "offset": 16384,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "k_proj",
+       "offset": 32768,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "v_proj",
+       "offset": 40960,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "q_norm",
+       "offset": 49152,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "k_norm",
+       "offset": 49216,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "o_proj",
+       "offset": 49280,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "indexer_qk_proj",
+       "offset": 65664,
+       "shape": [
+        48,
+        64
+       ],
+       "size": 12288
+      },
+      {
+       "dtype": "f32",
+       "name": "indexer_q_norm",
+       "offset": 77952,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "indexer_k_norm",
+       "offset": 78016,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_attn_norm",
+       "offset": 78080,
+       "shape": [
+        128
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_attn_down",
+       "offset": 78592,
+       "shape": [
+        8,
+        128
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_attn_up",
+       "offset": 82688,
+       "shape": [
+        2,
+        8
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_attn_inject",
+       "offset": 82752,
+       "shape": [
+        2,
+        64
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_mlp_norm",
+       "offset": 83264,
+       "shape": [
+        128
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_mlp_down",
+       "offset": 83776,
+       "shape": [
+        8,
+        128
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_mlp_up",
+       "offset": 87872,
+       "shape": [
+        2,
+        8
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_mlp_inject",
+       "offset": 87936,
+       "shape": [
+        2,
+        64
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "router",
+       "offset": 88448,
+       "shape": [
+        5,
+        64
+       ],
+       "size": 1280
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_gate_proj",
+       "offset": 89728,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_up_proj",
+       "offset": 97920,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_down_proj",
+       "offset": 106112,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 8192
+      }
+     ],
+     "client.bin": [
+      {
+       "dtype": "f32",
+       "name": "wte",
+       "offset": 0,
+       "shape": [
+        300,
+        64
+       ],
+       "size": 76800
+      },
+      {
+       "dtype": "f32",
+       "name": "mixer_norm",
+       "offset": 76800,
+       "shape": [
+        128
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "mixer_down",
+       "offset": 77312,
+       "shape": [
+        8,
+        128
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "mixer_up",
+       "offset": 81408,
+       "shape": [
+        2,
+        8
+       ],
+       "size": 64
+      }
+     ],
+     "lm_head.bin": [
+      {
+       "dtype": "f32",
+       "name": "lm_head",
+       "offset": 0,
+       "shape": [
+        300,
+        64
+       ],
+       "size": 76800
+      }
+     ],
+     "mtp.bin": [
+      {
+       "dtype": "f32",
+       "name": "enorm",
+       "offset": 0,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "hnorm",
+       "offset": 256,
+       "shape": [
+        64
+       ],
+       "size": 256
+      },
+      {
+       "dtype": "f32",
+       "name": "fc_e",
+       "offset": 512,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "fc_h",
+       "offset": 16896,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "q_proj",
+       "offset": 33280,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "attn_gate",
+       "offset": 49664,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "k_proj",
+       "offset": 66048,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "v_proj",
+       "offset": 74240,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "q_norm",
+       "offset": 82432,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "k_norm",
+       "offset": 82496,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "o_proj",
+       "offset": 82560,
+       "shape": [
+        64,
+        64
+       ],
+       "size": 16384
+      },
+      {
+       "dtype": "f32",
+       "name": "indexer_qk_proj",
+       "offset": 98944,
+       "shape": [
+        48,
+        64
+       ],
+       "size": 12288
+      },
+      {
+       "dtype": "f32",
+       "name": "indexer_q_norm",
+       "offset": 111232,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "indexer_k_norm",
+       "offset": 111296,
+       "shape": [
+        16
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_attn_norm",
+       "offset": 111360,
+       "shape": [
+        128
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_attn_down",
+       "offset": 111872,
+       "shape": [
+        8,
+        128
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_attn_up",
+       "offset": 115968,
+       "shape": [
+        2,
+        8
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_attn_inject",
+       "offset": 116032,
+       "shape": [
+        2,
+        64
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_mlp_norm",
+       "offset": 116544,
+       "shape": [
+        128
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_mlp_down",
+       "offset": 117056,
+       "shape": [
+        8,
+        128
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_mlp_up",
+       "offset": 121152,
+       "shape": [
+        2,
+        8
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "hc_mlp_inject",
+       "offset": 121216,
+       "shape": [
+        2,
+        64
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "router",
+       "offset": 121728,
+       "shape": [
+        5,
+        64
+       ],
+       "size": 1280
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_gate_proj",
+       "offset": 123008,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_up_proj",
+       "offset": 131200,
+       "shape": [
+        32,
+        64
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "shared_down_proj",
+       "offset": 139392,
+       "shape": [
+        64,
+        32
+       ],
+       "size": 8192
+      },
+      {
+       "dtype": "f32",
+       "name": "mixer_norm",
+       "offset": 147584,
+       "shape": [
+        128
+       ],
+       "size": 512
+      },
+      {
+       "dtype": "f32",
+       "name": "mixer_down",
+       "offset": 148096,
+       "shape": [
+        8,
+        128
+       ],
+       "size": 4096
+      },
+      {
+       "dtype": "f32",
+       "name": "mixer_up",
+       "offset": 152192,
+       "shape": [
+        2,
+        8
+       ],
+       "size": 64
+      },
+      {
+       "dtype": "f32",
+       "name": "embed_draft",
+       "offset": 152256,
+       "shape": [
+        300,
+        64
+       ],
+       "size": 76800
+      },
+      {
+       "dtype": "f32",
+       "name": "head_draft",
+       "offset": 229056,
+       "shape": [
+        300,
+        64
+       ],
+       "size": 76800
+      }
+     ]
+    },
+    "gated_norm_act": "sigmoid",
+    "group": 2,
+    "hc": {
+     "count": 2,
+     "lowrank": 8
+    },
+    "head_dim": 16,
+    "hidden": 64,
+    "indexer": {
+     "budget": 8,
+     "head_dim": 16,
+     "kv_heads": 1,
+     "n_heads": 2,
+     "ratio": 4
+    },
+    "layer_types": [
+     "linear_attention",
+     "indexed_attention"
+    ],
+    "layout": "row_major",
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 8,
+    "linear_num_key_heads": 2,
+    "linear_num_value_heads": 4,
+    "linear_value_head_dim": 8,
+    "moe_intermediate_size": 32,
+    "moe_layers": [
+     0,
+     1
+    ],
+    "moe_norm_topk": true,
+    "moe_num_experts": 4,
+    "moe_shared_expert_intermediate_size": 32,
+    "moe_shared_gate": true,
+    "moe_top_k": 2,
+    "mtp": {
+     "draft_vocab": 300,
+     "file": "mtp.bin",
+     "qwen4": true
+    },
+    "n_head": 4,
+    "n_kv_head": 2,
+    "n_layer": 2,
+    "n_pos": 2048,
+    "norm": "rmsnorm",
+    "ple": {
+     "conv_kernel": 4,
+     "dilation": 3,
+     "dtype": "f32",
+     "embed_dim": 64,
+     "eos_token_id": 7,
+     "file": "ple.bin",
+     "head_offsets": [
+      0,
+      5
+     ],
+     "head_vocab_sizes": [
+      5,
+      7
+     ],
+     "heads_per_ngram": 1,
+     "layer": 0,
+     "multipliers": [
+      "14383222055071283",
+      "17200026167610081",
+      "13040324987628097"
+     ],
+     "ngram_size": 3,
+     "rows": 12,
+     "width": 32
+    },
+    "rms_eps": 0.000001,
+    "rope_scaling": null,
+    "rope_theta": 10000000,
+    "rot_dim": 4,
+    "tied_lm_head": false,
+    "vocab": 300,
+    "weight_layout": "out_in"
+   },
+   "files": {
+    "client.bin": "117bb3e007a8f6219e0a4ce3ae02add2c0f36606ea8022f16ab3ebe7c7491630",
+    "lm_head.bin": "3fc964c350c936a0ba5e33037b3f818919aeac9cd4e6f044385a14e73318236d",
+    "block_00.bin": "f436906eedee23aee98ca22e46c64e4fef808fa6c267f7cbc41a75521a91cb6d",
+    "block_01.bin": "85bf6697d91dc9b626737653d76cd682766ff6b9c79af3a52e65ccd4602f36c6",
+    "mtp.bin": "a34991b7b9f427bb75b01e73a328f23b8a9079be1b8057ce7bc0680a3f7001b2",
+    "block_00.experts.bin": "df94384a2a0e299e62df03616e035423ea4dc1b0f1dbb14f7d1edd38df5e894c",
+    "block_01.experts.bin": "e34b296763251dffd51384dbf5a644efb81976d4b50992ae73f0634f6dbf1b15",
+    "mtp.experts.bin": "ac48d0c6204a7b7795e1e220aee220ec009d4a9a29fdbc5df7af784a8a12d618",
+    "ple.bin": "5747b2f2a0c044cb51cd17666b32e33b0efe4aca21cdad449016574a0ec5a298"
+   }
+  }
+ }
+}

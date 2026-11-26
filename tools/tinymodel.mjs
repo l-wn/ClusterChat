@@ -97,6 +97,8 @@ const HC_W     = HIDDEN * HC_COUNT;
 // per-expert record format tools/convert_hf.py writes, so the loader's and
 // the offload tiers' record paths are both exercised.
 const MOE       = has('moe') || QWEN4;
+// --attn-bias: a bias on q, k and v (Qwen2's attention), plain blocks only.
+const ATTN_BIAS = has('attn-bias') && !HYBRID;
 const MOE_EXP   = num('moe-experts', 8);
 const MOE_TOPK  = num('moe-topk', 2);
 const MOE_INTER = num('moe-inter', HIDDEN / 2);
@@ -560,6 +562,13 @@ for (let i = 0; i < N_LAYER; i++) {
             { name: 'k_norm',    shape: [HEAD_DIM],    data: ones(HEAD_DIM) },
         ] : []),
         ...(LAYER_TYPES?.[i] === 'indexed_attention' ? indexerTensors() : []),
+        // Large enough to move the scores: a bias the forward pass dropped
+        // would change the tokens the mesh test compares.
+        ...(ATTN_BIAS ? [
+            { name: 'q_bias', shape: [qDim],  data: gaussian(qDim, 0.5) },
+            { name: 'k_bias', shape: [kvDim], data: gaussian(kvDim, 0.5) },
+            { name: 'v_bias', shape: [kvDim], data: gaussian(kvDim, 0.5) },
+        ] : []),
     ]);
     if (MOE) bytes += writeExperts(`block_${String(i).padStart(2, '0')}`);
 }
@@ -577,6 +586,7 @@ const manifest = {
     vocab: VOCAB,
     n_pos: N_POS,
     rms_eps: 1e-5,
+    ...(ATTN_BIAS ? { attn_bias: true } : {}),
     rope_theta: 10000.0,
     norm: 'rmsnorm',
     act: 'silu',

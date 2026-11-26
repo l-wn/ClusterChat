@@ -170,6 +170,20 @@ console.log('\nthe model in an invite link');
     eq('a link with no model has none', inviteModel(`#mesh=${s}&from=Ana`), null);
     eq('nor does the global mesh', inviteModel(''), null);
     eq('a link for LEGACY_MODEL leaves it out', inviteUrl(s, base, '', null), `https://chat.example/chat#mesh=${s}`);
+    // A source reference in place of a catalog id.
+    const ref = `hf:Qwen/Qwen3-0.6B@${'c1899de2'.repeat(5)}:q8`;
+    const refUrl = inviteUrl(s, new URL('https://chat.example/chat'), 'Ana', ref);
+    ok('a reference is percent-encoded in the link', refUrl.includes('&model=hf%3AQwen%2FQwen3-0.6B%40') && !refUrl.includes(ref));
+    eq('and read back whole', inviteModel(new URL(refUrl).hash), ref);
+    eq('with its secret', readInvite(new URL(refUrl).hash), s);
+    eq('and the name after it', inviteFrom(new URL(refUrl).hash), 'Ana');
+    eq('a raw: reference too', inviteModel(new URL(inviteUrl(s, new URL('https://chat.example/chat'), '',
+        'raw:https://h.example/m/x@0123456789abcdef:q8')).hash), 'raw:https://h.example/m/x@0123456789abcdef:q8');
+    throws('a reference with an ampersand smuggled in throws', () => readInvite(`#mesh=${s}&model=${encodeURIComponent('hf:a/b&from=x')}`));
+    throws('so does one with a space', () => readInvite(`#mesh=${s}&model=hf%3Aa%2Fb%20c`));
+    const [byRef, byOther] = await Promise.all([openRoom(s, { model: ref }), openRoom(s, { model: ref.replace(':q8', ':f16') })]);
+    ok('a room opened by reference knows it, and another dtype is another room',
+        byRef.model === ref && byRef.joinToken !== byOther.joinToken);
     throws('a damaged model id throws', () => readInvite(`#mesh=${s}&model=Qwen 4B`));
     throws('so does an empty one', () => readInvite(`#mesh=${s}&model=`));
     throws('and a model after the name', () => readInvite(`#mesh=${s}&from=Ana&model=qwen3.5-4b`));

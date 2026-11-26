@@ -20,8 +20,11 @@ import numpy as np
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-MODEL = "meta-llama/Llama-3.1-8B-Instruct"
-OUT = "oracle/llama-3.1-8b-instruct"
+# Any Llama-shaped checkpoint dumps the same way (Qwen2.5, whose q/k/v have a
+# bias, included: the hooks read each projection's output). ORACLE_MODEL and
+# ORACLE_OUT name another one.
+MODEL = os.environ.get("ORACLE_MODEL", "meta-llama/Llama-3.1-8B-Instruct")
+OUT = os.environ.get("ORACLE_OUT", "oracle/llama-3.1-8b-instruct")
 PROMPT = "The capital of France is"
 DECODE_STEPS = 20
 
@@ -196,6 +199,11 @@ gen = model.generate(
     attention_mask=torch.ones_like(input_ids),
     max_new_tokens=DECODE_STEPS,
     do_sample=False,
+    # generate() takes its defaults from the checkpoint's generation_config,
+    # and Qwen2.5's has repetition_penalty 1.1: without this the "greedy"
+    # sequence is not the argmax of the logits, which is what the engine
+    # is compared with.
+    repetition_penalty=1.0,
     pad_token_id=cfg.eos_token_id if isinstance(cfg.eos_token_id, int) else cfg.eos_token_id[0],
 )
 gen_ids = gen[0].tolist()

@@ -272,7 +272,10 @@ Signaling server environment:
 | `ALLOWED_ORIGINS` | `https://clusterchat.io` | comma-separated page origins that may open a socket; any `localhost` port is always allowed |
 | `MAX_CONN_PER_IP` | 16 | sockets per client address, by Cloudflare's `CF-Connecting-IP` (uncapped without it) |
 | `CHECKPOINT` | `./checkpoint.json` | the checkpoint file; `/weights/...` URLs in it are read from disk next to it |
-| `WEIGHTS_URL` | from `checkpoint.json` | override the global mesh's checkpoint URL |
+| `WEIGHTS_URL` | from `checkpoint.json` | override the global mesh's checkpoint URL. May be a source reference (`hf:<org>/<name>`, `raw:/weights/<dir>`): the server pins it at boot |
+| `MODEL_SOURCES` | `hf` | which kinds of model a visitor may bring by link, comma-separated (`hf`, `raw`). Empty turns the paste-a-link field off. Any model the kernels can run is accepted; unverified families carry a warning |
+| `MODEL_ORIGINS` | none | origins a visitor's `raw:` URL may be on. The server reads a model's config from wherever a link says, so this is a list of places you trust |
+| `HF_TOKEN` | none | a HuggingFace access token for the server's own reads of gated repositories. Peers need their own |
 | `MANIFEST` | `./<url>/manifest.json` for a same-origin URL | the server's own copy of the manifest |
 | `N_LAYER`, `MIN_BLOCKS` | from the manifest | override the model depth / minimum range |
 | `TURN_SECRET`, `TURN_URLS` | unset | your own TURN server: coturn's `static-auth-secret`, and its comma-separated `turn:` URLs. Each peer gets its own 24-hour credential |

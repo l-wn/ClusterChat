@@ -28,6 +28,20 @@ const SECRET_RE = /^[A-Za-z0-9_-]{22}$/;
 export const LEGACY_MODEL = 'qwen3.8-27b';
 const MODEL_RE = /^[a-z0-9][a-z0-9.-]{0,39}$/;
 
+// A link may name its model two ways: by an id from the server's catalog
+// (MODEL_RE), or by a source reference (web/model/sources.js) such as
+// `hf:Qwen/Qwen3-0.6B@<commit>:q8`, which carries the exact model itself, so
+// a server needs no memory of it and a restart changes nothing. A reference
+// is a scheme, a colon, and printable ASCII with none of the characters a
+// link's hash gives meaning to; which schemes a server accepts is its
+// business (signal-server.js).
+const MODEL_REF_RE = /^[a-z][a-z0-9+.-]{0,15}:[\x21-\x7e]{1,400}$/;
+export const isModelRef = (s) => typeof s === 'string' && MODEL_REF_RE.test(s) && !/[&#\s]/.test(s);
+const isModel = (s) => MODEL_RE.test(s) || isModelRef(s);
+// In the hash a reference is percent-encoded (it holds `/`, `:` and `@`); a
+// catalog id is the same either way.
+const decodeModel = (s) => { try { return decodeURIComponent(s); } catch { return ''; } };
+
 // A version number included in every MAC, so MACs over a different set of
 // fields never verify.
 const SEAL_V = 1;
@@ -61,7 +75,7 @@ export function inviteUrl(secret, base = globalThis.location, from = '', model =
     const u = new URL(base.href);
     u.search = '';
     const name = cleanName(from);
-    u.hash = `mesh=${secret}${model ? `&model=${model}` : ''}`
+    u.hash = `mesh=${secret}${model ? `&model=${isModelRef(model) ? encodeURIComponent(model) : model}` : ''}`
         + `${name ? `&from=${encodeURIComponent(name)}` : ''}`;
     return u.href;
 }
@@ -100,7 +114,7 @@ export function readInvite(hash) {
         throw new Error('the invite code in this link is damaged. It should be 22 letters, ' +
             'digits, "-" or "_". Ask for the link again.');
     }
-    if (m[2] != null && !MODEL_RE.test(m[2])) {
+    if (m[2] != null && !isModel(decodeModel(m[2]))) {
         throw new Error(`the model in this link ("${m[2].slice(0, 40)}") is damaged. Ask for the link again.`);
     }
     return m[1];
@@ -112,7 +126,8 @@ const INVITE_RE = /^mesh=([^&]*)(?:&model=([^&]*))?(?:&from=[^&]*)?$/;
 // links and the global mesh). Throws as readInvite() does for a bad link.
 export function inviteModel(hash) {
     if (readInvite(hash) == null) return null;
-    return INVITE_RE.exec((hash ?? '').replace(/^#/, ''))[2] ?? null;
+    const raw = INVITE_RE.exec((hash ?? '').replace(/^#/, ''))[2];
+    return raw == null ? null : decodeModel(raw);
 }
 
 // SHA-256 of a join token, hex. The server keys a room by it. Its first six
@@ -139,7 +154,8 @@ export const GLOBAL = Object.freeze({
 
 // A room for this secret, or the global mesh for null.
 //
-// `model` is the link's model id, null for LEGACY_MODEL. It is mixed into the
+// `model` is the link's model: a catalog id or a source reference, null for
+// LEGACY_MODEL. It is mixed into the
 // join token and sent with every join (net.js), so after a server restart
 // whoever arrives first recreates the room with its model.
 //
@@ -149,7 +165,7 @@ export async function openRoom(secret, { model = null, overrideToken = null } = 
     if (secret == null) return GLOBAL;
     if (!SECRET_RE.test(secret)) throw new Error('not an invite secret');
     if (model === LEGACY_MODEL) model = null;
-    if (model != null && !MODEL_RE.test(model)) throw new Error('not a model id');
+    if (model != null && !isModel(model)) throw new Error('not a model id');
 
     const ikm = await crypto.subtle.importKey('raw', unb64url(secret), 'HKDF', false,
         ['deriveBits', 'deriveKey']);

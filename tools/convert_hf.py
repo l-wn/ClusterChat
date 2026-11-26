@@ -19,6 +19,8 @@ Supported (check_supported below verifies each):
       pre-norm residual, as in Llama and SmolLM2.
     * Grouped-query attention (n_kv_head <= n_head) and plain MHA.
     * Tied or untied LM heads.
+    * A bias on the q, k and v projections (Qwen2 / Qwen2.5), written as
+      q_bias/k_bias/v_bias and flagged attn_bias in the manifest.
     * Any RoPE theta, any even head_dim, any rms_norm_eps.
     * Llama 3.1+ "llama3" RoPE scaling (the NTK-aware frequency rescale). The
       four rope_scaling numbers are written to the manifest and applied on the
@@ -26,7 +28,7 @@ Supported (check_supported below verifies each):
 
 Rejected, because no kernel implements it:
 
-    * Attention biases (Qwen2 has q/k/v biases)     matmul_nobias only
+    * Biases on o_proj or the MLP                   only q/k/v have a bias kernel
     * Any RoPE scaling other than "llama3"          the rope kernel has no other form
     * Interleaved RoPE                              the kernel is Llama split-half
     * Sliding-window attention (Mistral)            causal_softmax is dense
@@ -129,6 +131,29 @@ LINEAR_ATTN_BLOCK_TENSORS = [
 # the indexer feeds a discrete top-k selection (like the router), and the
 # inject rows gate what each block writes back into every residual stream.
 # ple_conv is the PLE layer's dilated depthwise conv, conv1d's twin.
+# Qwen2's attention has a bias on the q, k and v projections and none on
+# o_proj. Written after BLOCK_TENSORS as q_bias/k_bias/v_bias (1-D, so f32 in
+# every build); the manifest's attn_bias tells the loader to expect them.
+ATTN_BIAS_TENSORS = [
+    ("q_bias", "self_attn.q_proj.bias"),
+    ("k_bias", "self_attn.k_proj.bias"),
+    ("v_bias", "self_attn.v_proj.bias"),
+]
+
+# f32 in every build, an f16 one included: the add_bias kernel reads f32.
+ALWAYS_F32_NAMES = {name for name, _ in ATTN_BIAS_TENSORS}
+
+# Buffers some checkpoints save beside their weights; the kernels build their own.
+SAVED_BUFFER_SUFFIXES = {"self_attn.rotary_emb.inv_freq"}
+
+
+def has_attn_bias(sd, hybrid):
+    """Whether the plain (Llama-shaped, no QK-norm) path's layers carry the
+    three biases. Decided on layer 0; the per-layer diff holds the rest to it."""
+    return (not hybrid and "model.layers.0.self_attn.q_norm.weight" not in sd
+            and all(f"model.layers.0.{s}" in sd for _, s in ATTN_BIAS_TENSORS))
+
+
 FORCE_F32_NAMES = {"conv1d_q", "conv1d_k", "conv1d_v",
                    "indexer_qk_proj", "hc_attn_inject", "hc_mlp_inject",
                    "ple_conv"}
@@ -196,6 +221,19 @@ def indexer_dims(cfg):
                 ratio=int(cfg.indexer_compress_ratio))
 
 
+def norm_layer_types(cfg):
+    """layer_types with one name for qwen4's sparse attention. The manifest
+    and the kernels call it "indexed_attention". transformers has called it
+    that and "qwen_sparse_attention", and a published config.json writes
+    "full_attention" for it: with an indexer configured, the config class
+    turns every full_attention layer into the sparse kind."""
+    kinds = list(getattr(cfg, "layer_types", None) or [])
+    if not indexer_dims(cfg):
+        return kinds
+    sparse = {"full_attention", "qwen_sparse_attention", "indexed_attention"}
+    return ["indexed_attention" if k in sparse else k for k in kinds]
+
+
 def ple_dims(cfg):
     """The PLE (n-gram lookup embedding) config, or None. ple_layer_ids is
     1-based in config.json (Qwen4ExpTextConfig checks layer_types[id - 1])."""
@@ -254,7 +292,10 @@ def moe_dims(cfg):
         top_k=int(cfg.num_experts_per_tok),
         inter=int(cfg.moe_intermediate_size),
         shared_inter=shared,
-        norm_topk=bool(getattr(cfg, "norm_topk_prob", False)),
+        # The Qwen3.5 hybrid-MoE router always renormalises its top-k weights:
+        # its config has no norm_topk_prob and its code no branch.
+        norm_topk=bool(getattr(cfg, "norm_topk_prob",
+                               str(getattr(cfg, "model_type", "")).startswith("qwen3_5_moe"))),
     )
 
 
@@ -1045,6 +1086,9 @@ def check_supported(cfg, sd, n_layer, head_dim, layer_types=None):
         detail = {k: v for k, v in rope.items() if k != "rope_type"}
         errs.append(f"rope_type {rope_type!r} {detail}: the rope kernel implements "
                     f"only the plain form and Llama 3's NTK-aware ('llama3') scaling")
+    if not all(getattr(cfg, "no_rope_layers", None) or [1]):
+        errs.append("no_rope_layers turns RoPE off in some layers (SmolLM3); "
+                    "the kernels rotate in every layer")
     if getattr(cfg, "rope_interleaved", False):
         errs.append("rope_interleaved: the kernel pairs (i, i+D/2), not (2i, 2i+1)")
     # Text-only mrope (qwen4_exp): every position-id grid holds the same text
@@ -1109,12 +1153,14 @@ def check_supported(cfg, sd, n_layer, head_dim, layer_types=None):
         attn = {s for _, s in BLOCK_TENSORS} - DENSE_FFN_SUFFIXES
         if qk_norm:
             attn |= {"self_attn.q_norm.weight", "self_attn.k_norm.weight"}
+        if has_attn_bias(sd, hybrid):
+            attn |= {s for _, s in ATTN_BIAS_TENSORS}
         # A MoE checkpoint can mix routed and dense layers (mlp_only_layers),
         # so every layer is diffed; a dense one has identical layers and layer
         # 0 stands for all.
         for i in (range(n_layer) if moe else [0]):
             prefix = f"model.layers.{i}."
-            present = {k[len(prefix):] for k in sd if k.startswith(prefix)}
+            present = {k[len(prefix):] for k in sd if k.startswith(prefix)} - SAVED_BUFFER_SUFFIXES
             stacked = f"{prefix}mlp.experts.gate_up_proj" in sd
             expected = attn | (moe_ffn_suffixes(cfg, moe, stacked) if i in moe_layers
                                else DENSE_FFN_SUFFIXES)
@@ -1286,7 +1332,8 @@ def pack_file(out_dir, filename, tensors, dtype="f32", force_f32=frozenset()):
     with open(f"{out_dir}/{filename}", "wb") as f:
         for name, arr in tensors:
             # 1-D tensors are norm weights and stay f32 in every build.
-            per_tensor = "f32" if (dtype == "q8" and (arr.ndim < 2 or name in force_f32)) else dtype
+            per_tensor = "f32" if (name in ALWAYS_F32_NAMES or (
+                dtype == "q8" and (arr.ndim < 2 or name in force_f32))) else dtype
 
             if per_tensor == "q8":
                 # In row chunks: groups run along K, so rows quantize
@@ -1384,7 +1431,7 @@ def main():
     # Qwen3.8-27B's mix of Gated DeltaNet and full attention (model_type
     # "qwen3_5"). Absent or uniform on every other supported model, which uses
     # the non-hybrid path below.
-    layer_types = list(getattr(cfg, "layer_types", None) or [])
+    layer_types = norm_layer_types(cfg)
     hybrid = len(set(layer_types)) > 1
     n_lin = layer_types.count("linear_attention") if hybrid else 0
     n_full = n_layer - n_lin if hybrid else 0
@@ -1546,6 +1593,9 @@ def main():
 
     if qk_norm:
         manifest["qk_norm"] = True
+    attn_bias = has_attn_bias(sd, hybrid)
+    if attn_bias:
+        manifest["attn_bias"] = True
     if hc:
         manifest["hc"] = hc            # {count, lowrank}
     if indexer:
@@ -1562,6 +1612,17 @@ def main():
         manifest["experts"] = {}
 
     if hybrid:
+        # The gate on the Gated DeltaNet's output norm, norm(x) * act(z).
+        # Hardcoded to silu in qwen3_5 / qwen3_next / qwen3_5_moe, which never
+        # read output_gate_type; chosen by it in qwen4_exp (falling back to
+        # hidden_act), and the published Flash-Next sets "sigmoid". Written
+        # only when it is not the kernels' default.
+        if str(getattr(cfg, "model_type", "")).startswith("qwen4_exp"):
+            gate_act = getattr(cfg, "output_gate_type", None) or getattr(cfg, "hidden_act", "silu")
+            if gate_act not in ("silu", "swish", "sigmoid"):
+                sys.exit(f"output_gate_type {gate_act!r}: the gated norm kernel has silu and sigmoid")
+            if gate_act == "sigmoid":
+                manifest["gated_norm_act"] = "sigmoid"
         manifest["layer_types"] = layer_types
         manifest["linear_key_head_dim"] = dims["Dk"]
         manifest["linear_value_head_dim"] = dims["Dv"]
@@ -1688,7 +1749,8 @@ def main():
                                                       force_f32=force_f32)
         else:
             p = f"model.layers.{i}"
-            tensors = [(name, f32(sd[f"{p}.{key}"])) for name, key in BLOCK_TENSORS]
+            tensors = [(name, f32(sd[f"{p}.{key}"]))
+                       for name, key in BLOCK_TENSORS + (ATTN_BIAS_TENSORS if attn_bias else [])]
             print(f"Packing {filename}...")
             manifest["files"][filename] = pack_file(out_dir, filename, tensors, args.dtype)
         if is_moe:

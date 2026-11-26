@@ -1,5 +1,15 @@
 // How a turn is wrapped before it reaches the model, and how the end of a
-// reply is detected. Four formats:
+// reply is detected.
+//
+// A format is an entry in a registry: { wrap(text, opts), stop, thinking }.
+// The pages and the CLI ask for one by name and never branch on which it is,
+// so a new way of formatting a prompt is a registerFormat() call. In
+// particular an engine that evaluates a checkpoint's own chat template can
+// register itself as a format and a classifier, and every model whose
+// template the built-ins below do not cover starts using it, with no change
+// anywhere else.
+//
+// Four formats are built in:
 //
 //   'chatml'      <|im_start|>role\n…<|im_end|>. <|im_end|> is an end-of-turn
 //                 token the checkpoint was trained to emit.
@@ -14,8 +24,9 @@
 //                 them because its training data contains dialogue. It was not
 //                 trained to stop, so the reply is cut by stopRe().
 //
-// The checkpoint chooses the format: convert_hf.py writes it into the manifest
-// as `chat_format`. A manifest without one gets 'transcript'.
+// The checkpoint chooses the format: the converter writes it into the
+// manifest as `chat_format` (it recognises the three templates above by their
+// tokens). A manifest without one gets 'transcript'.
 
 // SmolLM2-Instruct's default system message, from its chat template. Not used
 // by 'transcript', which has no system turn.
@@ -44,12 +55,39 @@ const QWEN_REASONING_INSTRUCTIONS =
     + 'validate key assumptions, consider plausible alternatives, and prioritize '
     + 'correctness, consistency, and clarity in the final answer.';
 
-// An unknown format falls back to 'transcript'; it does not throw.
-export function chatFormat(manifest) {
-    return manifest?.chat_format === 'chatml' ? 'chatml'
-        : manifest?.chat_format === 'qwen' ? 'qwen'
-        : manifest?.chat_format === 'llama3' ? 'llama3'
-        : 'transcript';
+const formats = new Map();
+// Classifiers, tried in order: (manifest, template text or null) → a
+// registered format's name, or null to pass. The built-in one reads the
+// manifest; one registered later is asked first.
+const classifiers = [(manifest) => manifest?.chat_format ?? null];
+
+// format: { wrap(text, { first, system, thinking }) → string, stop: RegExp,
+//           thinking: whether it has a reasoning mode }
+export function registerFormat(name, format, classify = null) {
+    formats.set(name, format);
+    if (classify) classifiers.unshift(classify);
+}
+
+export const formatNames = () => [...formats.keys()];
+
+// The format a model is prompted in. `template` is its chat template's text
+// when known (a source's chat(), web/model/sources.js). An unknown format
+// falls back to 'transcript'; it does not throw.
+export function chatFormat(manifest, template = null) {
+    for (const classify of classifiers) {
+        const name = classify(manifest, template);
+        if (name && formats.has(name)) return name;
+    }
+    return 'transcript';
+}
+
+// What to tell someone when a model that has a chat template is being
+// prompted as a plain transcript because nothing here speaks its template:
+// it will answer, and worse than it can. Null when there is nothing to say.
+export function chatNotice(manifest, template = null) {
+    if (chatFormat(manifest, template) !== 'transcript' || !template) return null;
+    return `${manifest?.model ?? 'This model'} has its own chat format, which this client does not `
+        + 'speak yet. It is being prompted as a plain transcript, so its answers will be weaker than they should be.';
 }
 
 // One user turn, as the text to encode and feed. Only the new text is encoded,
@@ -61,35 +99,15 @@ export function chatFormat(manifest) {
 // stops on its budget), so the cache holds an unclosed assistant turn. Without
 // the closing token the model sees nested turns.
 //
-// `thinking` applies only to 'qwen' and reproduces the template's two
-// `enable_thinking` behaviours. On: prepend a reasoning-effort instruction and
-// leave the assistant's <think> block open. Off: no instruction, and an empty
-// closed <think></think>.
+// `thinking` applies only to a format that has a reasoning mode ('qwen') and
+// reproduces the template's two `enable_thinking` behaviours. On: prepend a
+// reasoning-effort instruction and leave the assistant's <think> block open.
+// Off: no instruction, and an empty closed <think></think>.
 //
 // Off by default: at the mesh's token rate, a reasoning trace of hundreds to
 // thousands of tokens would delay the answer.
-export function wrapTurn(format, text, { first, system, thinking = false } = {}) {
-    if (format === 'chatml') {
-        const sys = system ?? SYSTEM;
-        const open = first ? `<|im_start|>system\n${sys}<|im_end|>\n` : '<|im_end|>\n';
-        return `${open}<|im_start|>user\n${text}<|im_end|>\n<|im_start|>assistant\n`;
-    }
-    if (format === 'qwen') {
-        const sys = system ?? QWEN_SYSTEM;
-        const sysBody = thinking ? `${QWEN_REASONING_INSTRUCTIONS}\n\n${sys}` : sys;
-        const open = first ? `<|im_start|>system\n${sysBody}<|im_end|>\n` : '<|im_end|>\n';
-        const think = thinking ? '<think>\n' : '<think>\n\n</think>\n\n';
-        return `${open}<|im_start|>user\n${text}<|im_end|>\n<|im_start|>assistant\n${think}`;
-    }
-    if (format === 'llama3') {
-        const sys = system ?? LLAMA3_SYSTEM;
-        const open = first
-            ? `<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n${sys}<|eot_id|>`
-            : '<|eot_id|>';
-        return `${open}<|start_header_id|>user<|end_header_id|>\n\n${text}<|eot_id|>`
-            + `<|start_header_id|>assistant<|end_header_id|>\n\n`;
-    }
-    return `${first ? '' : '\n'}User: ${text}\nAssistant:`;
+export function wrapTurn(format, text, opts = {}) {
+    return (formats.get(format) ?? formats.get('transcript')).wrap(text, opts);
 }
 
 // Where to cut a reply that did not stop on its own, matched against the
@@ -107,7 +125,46 @@ export function wrapTurn(format, text, { first, system, thinking = false } = {})
 //               splitReasoning().
 //   llama3      The same, for its own two markers.
 export function stopRe(format) {
-    if (format === 'chatml' || format === 'qwen') return /<\|im_(?:start|end)\|>/;
-    if (format === 'llama3') return /<\|(?:start_header_id|eot_id)\|>/;
-    return /\n[ \t]*[A-Z][A-Za-z0-9 ._'-]{0,24}:/;
+    return (formats.get(format) ?? formats.get('transcript')).stop;
 }
+
+// Whether a format has a reasoning mode to offer a toggle for.
+export const hasThinking = (format) => Boolean(formats.get(format)?.thinking);
+
+registerFormat('transcript', {
+    stop: /\n[ \t]*[A-Z][A-Za-z0-9 ._'-]{0,24}:/,
+    wrap: (text, { first } = {}) => `${first ? '' : '\n'}User: ${text}\nAssistant:`,
+});
+
+registerFormat('chatml', {
+    stop: /<\|im_(?:start|end)\|>/,
+    wrap(text, { first, system } = {}) {
+        const sys = system ?? SYSTEM;
+        const open = first ? `<|im_start|>system\n${sys}<|im_end|>\n` : '<|im_end|>\n';
+        return `${open}<|im_start|>user\n${text}<|im_end|>\n<|im_start|>assistant\n`;
+    },
+});
+
+registerFormat('qwen', {
+    stop: /<\|im_(?:start|end)\|>/,
+    thinking: true,
+    wrap(text, { first, system, thinking = false } = {}) {
+        const sys = system ?? QWEN_SYSTEM;
+        const sysBody = thinking ? `${QWEN_REASONING_INSTRUCTIONS}\n\n${sys}` : sys;
+        const open = first ? `<|im_start|>system\n${sysBody}<|im_end|>\n` : '<|im_end|>\n';
+        const think = thinking ? '<think>\n' : '<think>\n\n</think>\n\n';
+        return `${open}<|im_start|>user\n${text}<|im_end|>\n<|im_start|>assistant\n${think}`;
+    },
+});
+
+registerFormat('llama3', {
+    stop: /<\|(?:start_header_id|eot_id)\|>/,
+    wrap(text, { first, system } = {}) {
+        const sys = system ?? LLAMA3_SYSTEM;
+        const open = first
+            ? `<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n${sys}<|eot_id|>`
+            : '<|eot_id|>';
+        return `${open}<|start_header_id|>user<|end_header_id|>\n\n${text}<|eot_id|>`
+            + `<|start_header_id|>assistant<|end_header_id|>\n\n`;
+    },
+});

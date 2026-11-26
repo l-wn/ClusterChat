@@ -156,10 +156,10 @@ export class EngineClient {
     // CryptoKey, so it cannot be cloned; the worker derives it instead, and
     // the page keeps its tag and historyTag from the snapshot.
     async connect({ invite = null, relayOnly = true, chats = null, sessions = null,
-                    snaps = null, ctx = null, server = null } = {}) {
+                    snaps = null, ctx = null, server = null, source = null } = {}) {
         await this.start();
         const r = await this.call('connect',
-            { invite, relayOnly, chats, sessions, snaps, ctx, server });
+            { invite, relayOnly, chats, sessions, snaps, ctx, server, source });
         // The page tokenizes as well as the worker: web/turn.js decodes here to
         // find where a stop sequence cut the reply, so it can rewind the
         // context by the right number of tokens. web/model/tokenizer.js is a

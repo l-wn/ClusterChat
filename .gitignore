@@ -29,3 +29,6 @@ Thumbs.db
 gpus-ssh.txt
 *.jsonl
 token-budget-audit.html
+
+# Raw downloads of tools/hf-survey.mjs (configs, headers). The reports beside it are kept.
+survey/*/raw/

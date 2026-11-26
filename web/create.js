@@ -9,7 +9,9 @@
 // the invite link (`&model=<id>`, web/room.js), so the cluster keeps it even
 // after the signaling server restarts.
 
-import { newSecret, cleanName, nameKey, creatorKey, chatsKey, ctxKey, snapsKey, LEGACY_MODEL } from './room.js';
+import { newSecret, cleanName, nameKey, creatorKey, chatsKey, ctxKey, snapsKey, LEGACY_MODEL, isModelRef } from './room.js';
+import { parseModelRef, setToken } from './hf/repo.js';
+import { openSource } from './model/sources.js';
 import { storedBytes, costDims, modelBytes, CONTEXTS, DEFAULT_CTX, SNAP_SLOTS, MAX_PRIVATE_SNAPS } from './split.js';
 import { saveChoice, joinedKey } from './welcome.js';
 import { MAX_GB } from './lend.js';
@@ -215,6 +217,83 @@ $('lend').addEventListener('input', renderLend);
 $('name').addEventListener('input', render);
 render();
 
+// GiB for every chat length and prefix count a model can have, from its
+// manifest, or null when the manifest lists no files to price.
+function sizesOf(man) {
+    if (!storedBytes(man)) return null;
+    const dims = costDims(man), t = {};
+    for (const n of CONTEXTS.filter((c) => !man.n_pos || c <= man.n_pos)) {
+        for (const s of SNAPS) t[`${n}_${s}`] = modelBytes(dims, { nMax: n, snaps: s }) / GIB;
+    }
+    return t;
+}
+
+// A model brought by link: the field under the tiles. The link is resolved
+// here, in the browser (the repo's config and file headers, no weights):
+// whether these kernels can run it, with every reason if not; the original
+// when the link was a re-upload; and its size, from the manifest that
+// yields. What goes into the invite is the pinned reference, so everyone who
+// joins loads exactly this model (web/model/sources.js, web/room.js).
+let catalog = models;
+const UNVERIFIED = 'This kind of model has not been compared with its reference implementation here. '
+    + 'It loads and runs, but its answers may be subtly or badly wrong with no error shown.';
+const out = (html, bad = false) => {
+    const el = $('linkOut');
+    el.innerHTML = html;
+    el.classList.toggle('bad', bad);
+    el.hidden = false;
+};
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+async function bring() {
+    const text = $('link').value.trim();
+    if (!text) return;
+    let id;
+    try {
+        id = parseModelRef(text).id;
+    } catch {
+        return out('That does not look like a HuggingFace model. Paste its page address, or <code>owner/name</code>.', true);
+    }
+    $('check').disabled = true;
+    out(`Reading ${esc(id)} from HuggingFace…`);
+    try {
+        const source = await openSource(`hf:${id}:q8`);
+        const man = await source.manifest();
+        const t = sizesOf(man);
+        if (!t) throw new Error('its files could not be sized');
+        SIZES[source.ref] = t;
+        const name = man.model.split('/').pop();
+        // A family not compared with its reference runs, with a warning: it
+        // can answer wrongly without any error.
+        const unverified = source.warnings.length > 0;
+        models = [...catalog, { id: source.ref, name, sub: `From HuggingFace · ${man.model}`,
+                                ...(unverified && { tag: '⚠ Unverified' }) }];
+        state.model = source.ref;
+        showModels();
+        showCtx();
+        render();
+        out(`<b>${esc(name)} can run.</b> ${source.notice ? `${esc(source.notice)}. ` : ''}`
+            + 'Everyone who joins downloads their part of it from HuggingFace.'
+            + (unverified ? `<p class="warn"><b>⚠ Not verified.</b> ${esc(UNVERIFIED)}</p>` : ''));
+    } catch (err) {
+        const reasons = err.reasons ?? [err.message];
+        out(`<b>${esc(id)} cannot run here yet.</b><ul>${reasons.slice(0, 6).map((r) => `<li>${esc(r)}</li>`).join('')}</ul>`, true);
+    } finally {
+        $('check').disabled = false;
+    }
+}
+$('check').addEventListener('click', bring);
+$('link').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); bring(); } });
+// Offered only where the server takes it (MODEL_SOURCES). A server that does
+// not answer is an older one, or a dev setup with no route: not offered.
+(async () => {
+    try {
+        const { sources } = await (await fetch('/sources.json')).json();
+        if (!sources?.includes('hf')) return;
+        try { setToken(localStorage.getItem('hf_token')); } catch { /* storage blocked */ }
+        $('bring').hidden = false;
+    } catch { /* not offered */ }
+})();
+
 // The models checkpoint.json offers, each priced from its own manifest.
 (async () => {
     let cfg;
@@ -230,12 +309,8 @@ render();
     await Promise.all(offered.map(async (m) => {
         try {
             const man = await (await fetch(`${m.url.replace(/\/$/, '')}/manifest.json`)).json();
-            if (!storedBytes(man)) return;
-            const dims = costDims(man), t = {};
-            for (const n of CONTEXTS.filter((c) => !man.n_pos || c <= man.n_pos)) {
-                for (const s of SNAPS) t[`${n}_${s}`] = modelBytes(dims, { nMax: n, snaps: s }) / GIB;
-            }
-            SIZES[m.id] = t;
+            const t = sizesOf(man);
+            if (t) SIZES[m.id] = t;
         } catch (err) {
             console.info(`create: no manifest for ${m.id}`, err);
         }
@@ -243,7 +318,9 @@ render();
     // A model with no size, from its manifest or the table above, is left out.
     const priced = offered.filter((m) => SIZES[m.id]);
     if (!priced.length) return;
-    models = priced.map((m) => ({ id: m.id, name: m.name ?? m.id, ...BLURBS[m.id] }));
+    catalog = priced.map((m) => ({ id: m.id, name: m.name ?? m.id, ...BLURBS[m.id] }));
+    // A model already brought by link stays on offer.
+    models = [...catalog, ...models.filter((m) => isModelRef(m.id))];
     if (!models.some((m) => m.id === state.model)) state.model = models[0].id;
     showModels();
     showCtx();
@@ -266,7 +343,9 @@ function create() {
     saveChoice(lend ? { contribute: true, limit: `${lend}gb` } : { contribute: false, limit: '' });
     // LEGACY_MODEL's links name no model, as every link did before there
     // was a choice (web/room.js).
-    location.href = `/chat#mesh=${secret}${state.model !== LEGACY_MODEL ? `&model=${state.model}` : ''}`;
+    // A model brought by link is named by its reference, percent-encoded.
+    const model = isModelRef(state.model) ? encodeURIComponent(state.model) : state.model;
+    location.href = `/chat#mesh=${secret}${state.model !== LEGACY_MODEL ? `&model=${model}` : ''}`;
 }
 $('create').addEventListener('click', create);
 $('createMini').addEventListener('click', create);

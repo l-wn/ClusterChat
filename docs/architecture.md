@@ -226,6 +226,53 @@ hand another a forged `welcome` or `roster`.
 both server environment variables. Peer ids are one counter across every mesh,
 so they are never reused when a room empties and fills again.
 
+## Model sources
+
+Where a mesh's weights come from is a string, the *weights reference*, and
+`web/model/sources.js` is the one place that understands it. The loader, the
+tokenizer, the signaling server and the create page all go through it.
+
+| Reference | What it is |
+|---|---|
+| `/weights/<dir>`, `https://host/dir` | a directory already converted for the kernels (`manifest.json` + `.bin`). The native case, read by `loader.js`'s own HTTP code |
+| `hf:<org>/<name>@<commit>:<dtype>` | a HuggingFace repository |
+| `raw:<url>@<fingerprint>:<dtype>` | an unconverted checkpoint (config + safetensors) at any URL |
+
+The last two are *sources*: a provider registered for the scheme opens them and
+hands back the same shape a converted directory has (a manifest, files, a
+tokenizer), converting on the way in. Both are one format reader (`web/hf/`)
+over two transports. A transport is `{ id, revision, json, text, range }`: the
+hub (`web/hf/repo.js`), plain HTTP (`web/hf/url-repo.js`), a directory
+(`web/hf/dir-repo.js`). A new place to load from is a transport and a
+`registerSource()` call; a new format (GGUF) is a reader producing the same
+Source. Nothing else in the mesh changes.
+
+Three properties the rest of the system relies on:
+
+- **A mesh is handed a pinned reference.** An `hf:` reference names a commit, a
+  `raw:` one a fingerprint of the config and shard headers, so every peer
+  converts the same bytes. A source's output is byte-identical to
+  `tools/convert_hf.py`'s (`tools/hf.test.mjs` holds the two to each other), so
+  replicas of a block agree bit for bit however they were loaded.
+- **A re-upload leads to its original.** A GGUF-only, re-quantized or MLX
+  repository is followed to the model its tags name (`resolveModel`), and the
+  reference handed on is the original's.
+- **A peer converts only what it holds.** A file is produced from byte ranges of
+  the tensors it is made of, in small slices that yield to the serving loop,
+  and kept in a cache with a budget (OPFS in a page, disk in the CLI).
+
+An invite link's `&model=` is either a catalog id or a reference
+(`web/room.js`). A reference carries the model itself, so the server stores
+nothing: a join names it, `signal-models.js` checks it against the operator's
+policy, opens the source for its manifest and places the room. Any model the
+kernels can run is accepted. One whose family has not been compared with its
+reference is marked unverified, and the create page and the chat page warn
+that it can answer wrongly with no error.
+
+Prompt formatting has the same shape: `web/prompt.js` is a registry of formats,
+and a model whose chat template none of them speaks runs as a transcript and
+says so.
+
 ## Claims, holdings and growth
 
 A roster entry carries a **claim** `[lo, hi)` and a **holding** `[lo, have)`:

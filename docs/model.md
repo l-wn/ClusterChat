@@ -15,7 +15,10 @@ is used only by the tests and the smoke check.
 - **Weights are `[out, in]`** (`nn.Linear`'s own layout), so nothing is
   transposed on export. Every projection is `Y[M,N] = X[M,K] @ W[N,K]^T`
   (`matmulNobias`), and so is the LM head, which reads `wte` directly when tied.
-- **No biases** anywhere.
+- **No biases**, with one exception: Qwen2's q, k and v projections have one
+  (manifest `attn_bias`). q's and v's are added after the matmul (`add_bias`).
+  k's is kept out of the int8 KV cache, where it would swamp the content it is
+  added to, and its share of each score is added exactly (`k_bias_scores`).
 - **Activations and every accumulator are f32.** Stored weights are f16 or
   q8, and the KV cache is int8 with f32 scales (see Paged KV cache). The
   shaders widen both on read.

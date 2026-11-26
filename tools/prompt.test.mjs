@@ -6,6 +6,7 @@
 
 import {
     chatFormat, wrapTurn, stopRe, SYSTEM, LLAMA3_SYSTEM, QWEN_SYSTEM,
+    registerFormat, formatNames, hasThinking, chatNotice,
 } from '../web/prompt.js';
 
 let pass = 0, fail = 0;
@@ -99,6 +100,30 @@ console.log('\nstopRe: qwen shares chatml\'s markers, think tags are not a stop 
     ok('qwen does NOT stop on </think>', !stopRe('qwen').test('</think>'));
     ok('llama3 matches <|eot_id|>', stopRe('llama3').test('<|eot_id|>'));
     ok('llama3 does not match chatml\'s markers', !stopRe('llama3').test('<|im_end|>'));
+}
+
+console.log('\nformats are a registry');
+{
+    ok('the four built-ins are registered', ['transcript', 'chatml', 'qwen', 'llama3'].every((n) => formatNames().includes(n)));
+    ok('only qwen offers a reasoning toggle', hasThinking('qwen') && !hasThinking('chatml') && !hasThinking('nope'));
+    const mistral = { model: 'm/Mistral', chat_format: null };
+    const template = "{{ bos_token }}{% for m in messages %}[INST] {{ m.content }} [/INST]{% endfor %}";
+    eq('a template nothing speaks falls back to the transcript', chatFormat(mistral, template), 'transcript');
+    ok('and that is said', /has its own chat format/.test(chatNotice(mistral, template) ?? ''));
+    ok('a base model with no template has nothing to say', chatNotice({ chat_format: null }, null) === null);
+    ok('nor has a model whose format is spoken', chatNotice({ chat_format: 'chatml' }, '<|im_start|>') === null);
+    ok('an unknown format name wraps as a transcript rather than throw',
+        wrapTurn('nope', 'hi', { first: true }) === wrapTurn('transcript', 'hi', { first: true }) && stopRe('nope') === stopRe('transcript'));
+
+    // What an engine for a checkpoint's own template would do: one call.
+    registerFormat('inst', {
+        stop: /\[INST\]/,
+        wrap: (text, { first } = {}) => `${first ? '<s>' : ''}[INST] ${text} [/INST]`,
+    }, (manifest, tpl) => (tpl?.includes('[INST]') ? 'inst' : null));
+    eq('a registered format is chosen by its classifier', chatFormat(mistral, template), 'inst');
+    eq('and used by wrapTurn', wrapTurn('inst', 'hi', { first: true }), '<s>[INST] hi [/INST]');
+    ok('the notice goes away', chatNotice(mistral, template) === null);
+    eq('the built-in classification is untouched', chatFormat({ chat_format: 'qwen' }, '<|im_start|>'), 'qwen');
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

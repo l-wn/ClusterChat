@@ -24,6 +24,13 @@
 // Both load the tokenizer on first call. Every tab tokenizes locally.
 
 import { activeWeights, fetchRetry } from './loader.js';
+import { isSource, openSource } from './sources.js';
+
+// A converted checkpoint keeps its tokenizer in tokenizer/. A source
+// (sources.js) stays a reference: its tokenizer is read through the opened
+// source, which for a HuggingFace repo is the original when the reference was
+// a re-upload, pinned to the commit the weights come from, and authorised.
+const pathFor = (baseUrl) => (isSource(baseUrl) ? baseUrl : `${baseUrl}/tokenizer/tokenizer.json`);
 
 // Null until source() sets it (the mesh does, from the signaling server's
 // weightsUrl). When null, the checkpoint /checkpoint.json names is used,
@@ -37,7 +44,7 @@ let cache = null;
 // would change the meaning of ids in use. The same source again is fine: a
 // client that leaves and rejoins the same cluster sets it twice.
 export function source(baseUrl) {
-    const path = `${baseUrl}/tokenizer/tokenizer.json`;
+    const path = pathFor(baseUrl);
     if (cache && path !== tokenizerPath) throw new Error('tokenizer already loaded; set the source before first use');
     tokenizerPath = path;
 }
@@ -45,7 +52,7 @@ export function source(baseUrl) {
 // tokenizerPath if source() set one, otherwise the checkpoint
 // /checkpoint.json names. Shared by load() and selfTest().
 async function resolveTokenizerPath() {
-    return tokenizerPath ?? `${await activeWeights()}/tokenizer/tokenizer.json`;
+    return tokenizerPath ?? pathFor(await activeWeights());
 }
 
 export async function load(path) {
@@ -54,13 +61,18 @@ export async function load(path) {
     if (cache) return cache;
     path ??= await resolveTokenizerPath();
 
-    // Fetched with retries: it is several MB and every tab needs it.
-    const res = await fetchRetry(path);
-    if (!res.ok) {
-        throw new Error(`tokenizer.json not found at ${path} (status ${res.status}). ` +
-            `tools/convert_hf.py writes it next to the weights.`);
+    let tk;
+    if (isSource(path)) {
+        tk = await (await openSource(path)).tokenizer();
+    } else {
+        // Fetched with retries: it is several MB and every tab needs it.
+        const res = await fetchRetry(path);
+        if (!res.ok) {
+            throw new Error(`tokenizer.json not found at ${path} (status ${res.status}). ` +
+                `tools/convert_hf.py writes it next to the weights.`);
+        }
+        tk = await res.json();
     }
-    const tk = await res.json();
     if (!tk?.model?.vocab || !tk?.model?.merges) {
         throw new Error('tokenizer.json missing model.vocab or model.merges');
     }

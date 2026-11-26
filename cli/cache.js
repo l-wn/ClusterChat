@@ -206,7 +206,15 @@ export async function cacheSize() {
     const names = await readdir(DIR).catch(() => []);
     let bytes = 0;
     for (const n of names) bytes += (await stat(join(DIR, n)).catch(() => null))?.size ?? 0;
-    return { bytes, files: names.filter((n) => !/\.(json|etag)$/.test(n)).length };
+    // Models converted on the way in (hf-cache.js) are a directory each.
+    let models = 0;
+    for (const key of await readdir(join(DIR, 'hf')).catch(() => [])) {
+        models++;
+        for (const n of await readdir(join(DIR, 'hf', key)).catch(() => [])) {
+            bytes += (await stat(join(DIR, 'hf', key, n)).catch(() => null))?.size ?? 0;
+        }
+    }
+    return { bytes, files: names.filter((n) => n !== 'hf' && !/\.(json|etag)$/.test(n)).length, models };
 }
 
 export const clearCache = () => rm(DIR, { recursive: true, force: true });

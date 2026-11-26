@@ -9,7 +9,7 @@
 import {
     F32, makeStorage, makeReadback, uploadF32, uploadU32,
     matmulNobias, gatherEmbedNoPos, rmsnorm, reshapeHeads, storeKV, rope, pleGate,
-    qkScoresGQA, causalSoftmax, attnAVGQA, mergeHeads, addInplace, siluMul,
+    qkScoresGQA, kBiasScores, causalSoftmax, attnAVGQA, mergeHeads, addInplace, addBias, siluMul,
     sigmoidMul, causalConv1d, updateConvHistory, l2NormalizeHeads, gatedDeltaNetStep,
     copyF32, argmaxRows, roundF16,
     moeRoute, moeGus, moeDnc, sigmoidScaleAdd,
@@ -691,8 +691,12 @@ export function moeFfnExperts(device, pass, d, L, s, T_new,
 // `sel` is QSA's per-row selection list (an indexed_attention layer past its
 // budget, from qsaIndex below): the same kernels run their gather variants
 // over each row's list instead of the whole window.
+//
+// `kBias` is a k_proj bias (Qwen2). `k` comes in without it: the cache holds
+// the content alone, and the bias's share of each score is added exactly
+// (kernels.js k_bias_scores says why).
 function attend(device, pass, d, layer, cache, s, q, k, v, out, T_new, T_past,
-                sel = null) {
+                sel = null, kBias = null) {
     const D = d.head_dim, nH = d.n_heads, nKV = d.n_kv_heads;
     const stride = sel ? d.indexer.budget + d.indexer.ratio : 0;
     const T_act = sel ? stride - 1 : T_past + T_new;
@@ -704,9 +708,9 @@ function attend(device, pass, d, layer, cache, s, q, k, v, out, T_new, T_past,
 
     // Q is reshaped head-major. K/V are quantized into the cache at T_past,
     // K rotated first. V is not rotated.
+    const ropeOf = { theta: d.rope_theta, scaling: d.rope_scaling, rotDim: d.rot_dim ?? D };
     reshapeHeads(device, pass, q, s.qh, T_new, nH, D);
-    storeKV(device, pass, k, K, T_new, T_past, P, nKV, D,
-            { theta: d.rope_theta, scaling: d.rope_scaling, rotDim: d.rot_dim ?? D }, pages);
+    storeKV(device, pass, k, K, T_new, T_past, P, nKV, D, ropeOf, pages);
     storeKV(device, pass, v, V, T_new, T_past, P, nKV, D, null, pages);
 
     // RoPE on Q after projection, before the scores. Q is dense: one page of
@@ -721,6 +725,7 @@ function attend(device, pass, d, layer, cache, s, q, k, v, out, T_new, T_past,
         const R = Math.min(s.attnRows, T_new - r0);
         qkScoresGQA(device, pass, s.qh, K, s.scores, R, T_act, P, D, nH, d.group, pages,
                     r0, T_new, sel, stride);
+        if (kBias) kBiasScores(device, pass, s.qh, kBias, s.scores, R, T_act, D, nH, d.group, ropeOf, r0, T_new);
         causalSoftmax(device, pass, s.scores, R, T_act, sel ? r0 : T_past + r0, nH,
                       sel, stride);
         attnAVGQA(device, pass, s.scores, V, s.ctx, R, T_act, P, D, nH, d.group, pages,
@@ -797,6 +802,13 @@ function fullBlockSegs(device, pass, d, w, layer, segs, s, g) {
     matmulNobias(device, pass, s.h, L.k_proj, s.k, T_new, H, kvDim);
     matmulNobias(device, pass, s.h, L.v_proj, s.v, T_new, H, kvDim);
     if (L.attn_gate) matmulNobias(device, pass, s.h, L.attn_gate, s.gateRaw, T_new, H, qDim);
+    // Qwen2's projections have a bias (manifest attn_bias); it belongs to the
+    // projection, so it is added before QK-norm, RoPE and the KV store.
+    // k's is not added here: attend() keeps it out of the int8 cache.
+    if (L.q_bias) {
+        addBias(device, pass, s.q, L.q_bias, T_new, qDim);
+        addBias(device, pass, s.v, L.v_bias, T_new, kvDim);
+    }
 
     // q_norm/k_norm normalize over head_dim only. [T,heads,D] has the same
     // layout as [T*heads,D], so this is the rmsnorm kernel with T*heads rows.
@@ -818,7 +830,7 @@ function fullBlockSegs(device, pass, d, w, layer, segs, s, g) {
             ? qsaIndex(device, pass, d, L, layer, segs[0].cache, s, T_new, segs[0].T_past, 0)
             : null;
         attend(device, pass, d, layer, segs[0].cache, s, qBuf, kBuf, s.v, s.merged,
-               T_new, segs[0].T_past, sel);
+               T_new, segs[0].T_past, sel, L.k_bias ?? null);
     } else {
         for (const { cache, T_past, n, rowOff } of segs) {
             copyF32(device, pass, qBuf, g.q, n * qDim, rowOff * qDim, 0);
@@ -827,7 +839,7 @@ function fullBlockSegs(device, pass, d, w, layer, segs, s, g) {
             const sel = L.indexer_qk_proj
                 ? qsaIndex(device, pass, d, L, layer, cache, s, n, T_past, rowOff)
                 : null;
-            attend(device, pass, d, layer, cache, g, g.q, g.k, g.v, g.merged, n, T_past, sel);
+            attend(device, pass, d, layer, cache, g, g.q, g.k, g.v, g.merged, n, T_past, sel, L.k_bias ?? null);
             copyF32(device, pass, g.merged, s.merged, n * qDim, 0, rowOff * qDim);
         }
     }
@@ -949,7 +961,11 @@ function linearBlockSegs(device, pass, d, w, layer, segs, s, g) {
     }
 
     rmsnorm(device, pass, s.coreOut, L.gated_norm, s.gatedNorm, T_new * nV, Dv, d.rms_eps);
-    siluMul(device, pass, s.linZ, s.gatedNorm, s.gatedFinal, T_new * nV * Dv);
+    // The gated norm's gate: norm(x) * act(z). SiLU in every family but
+    // qwen4_exp, whose config chooses (output_gate_type), and whose published
+    // checkpoint chose sigmoid. The manifest's gated_norm_act says which.
+    if (d.gatedNormAct === 'sigmoid') sigmoidMul(device, pass, s.linZ, s.gatedNorm, s.gatedFinal, T_new * nV * Dv);
+    else siluMul(device, pass, s.linZ, s.gatedNorm, s.gatedFinal, T_new * nV * Dv);
     matmulNobias(device, pass, s.gatedFinal, L.out_proj, s.linAttnOut, T_new, valueDim, H);
     residualAdd(device, pass, d, s, s.linAttnOut, T_new);
 }

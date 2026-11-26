@@ -251,7 +251,10 @@ async function attach(browser, targetId, onConsole) {
         if (method === 'Runtime.consoleAPICalled') {
             onConsole(params.type, params.args.map(preview).join(' '));
         } else if (method === 'Log.entryAdded') {
-            onConsole(params.entry.level, params.entry.text);
+            // With the URL, when the entry has one: "Failed to load resource"
+            // alone does not say which.
+            onConsole(params.entry.level, params.entry.text
+                + (params.entry.url ? ` ${params.entry.url}` : ''));
         } else if (method === 'Runtime.exceptionThrown') {
             const d = params.exceptionDetails;
             onConsole('error', d.exception?.description ?? d.text);

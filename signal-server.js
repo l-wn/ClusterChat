@@ -20,7 +20,10 @@ import { costDims, floorBlocks, blockBytes, positions, headPos, SESSIONS, PROTOC
          CONTEXTS, runnerCtx, MAX_PRIVATE_SNAPS as DEFAULT_MAX_PRIVATE_SNAPS,
          SNAP_SLOTS } from './web/split.js';
 import { Room } from './signal-room.js';
-import { LEGACY_MODEL } from './web/room.js';
+import { LEGACY_MODEL, isModelRef } from './web/room.js';
+import { isSource } from './web/model/sources.js';
+import { setToken as setHubToken } from './web/hf/repo.js';
+import { makeModelStore, openModelRef } from './signal-models.js';
 
 const PORT = Number(process.env.PORT ?? 8080);
 
@@ -85,7 +88,8 @@ function checkpointUrl() {
 // The URL must be same-origin (`/weights/<dir>`) or absolute with a scheme. A
 // bare host is rejected: the browser would read it as a relative path.
 function checkUrl(url, where) {
-    if (url.startsWith('/') || /^https?:\/\//.test(url)) return url;
+    // A source reference (web/model/sources.js): `hf:<org>/<name>`, `raw:<url>`.
+    if (url.startsWith('/') || /^https?:\/\//.test(url) || isSource(url)) return url;
     console.warn(`${where}: "${url}" has no scheme and is not a rooted path. Use ` +
         `"/weights/<dir>" for a checkpoint in this repo, or "https://<host>/<prefix>" ` +
         `for a remote one. The browser reads a bare host as a relative path.`);
@@ -100,9 +104,26 @@ const WEIGHTS_URL = process.env.WEIGHTS_URL
 // The manifest for a checkpoint: read from disk for a same-origin
 // `/weights/<dir>`, fetched otherwise. MANIFEST overrides the global mesh's.
 const localManifest = (url) =>
-    url.startsWith('/') ? join(dirname(CHECKPOINT), `.${url}`, 'manifest.json') : null;
+    isSource(url) ? null : url.startsWith('/') ? join(dirname(CHECKPOINT), `.${url}`, 'manifest.json') : null;
+
+// A catalog entry that is a source reference is opened here (its config and
+// headers, no weights) and pinned: `pinned` maps what the file says to the
+// exact reference peers are handed, so they all load the same commit.
+const pinned = new Map();
+if (process.env.HF_TOKEN) setHubToken(process.env.HF_TOKEN);
 
 async function readManifest(url, file = localManifest(url)) {
+    if (isSource(url)) {
+        try {
+            const source = await openModelRef(url, { root: dirname(CHECKPOINT) });
+            pinned.set(url, source.ref);
+            if (source.notice) console.warn(`  ${source.notice}`);
+            return await source.manifest();
+        } catch (e) {
+            console.warn(`could not open ${url}: ${e.message}`);
+            return null;
+        }
+    }
     if (file) {
         try {
             return JSON.parse(readFileSync(file, 'utf8'));
@@ -158,7 +179,7 @@ const dims = manifest && costDims(manifest);
 // (LEGACY_MODEL): those are the same checkpoint, so the entry MODELS holds for
 // LEGACY_MODEL is built from this and not from the checkpoint file.
 const MESH_MODEL = Object.freeze({
-    id: null, name: manifest?.model ?? 'unknown model', url: WEIGHTS_URL,
+    id: null, name: manifest?.model ?? 'unknown model', url: pinned.get(WEIGHTS_URL) ?? WEIGHTS_URL,
     ...geometry(manifest, { nLayer: process.env.N_LAYER, minBlocks: process.env.MIN_BLOCKS }),
 });
 const { blocks: BLOCKS, positions: POSITIONS, minBlocks: MIN_BLOCKS } = MESH_MODEL;
@@ -204,15 +225,30 @@ for (const e of Array.isArray(checkpoint?.models) ? checkpoint.models : []) {
         continue;
     }
     MODELS.set(e.id, Object.freeze({
-        id: e.id, name: typeof e.name === 'string' ? e.name : e.id, url, ...geometry(m),
+        id: e.id, name: typeof e.name === 'string' ? e.name : e.id, url: pinned.get(url) ?? url, ...geometry(m),
     }));
 }
 
+// Models a visitor brings by reference in an invite link (signal-models.js).
+//   MODEL_SOURCES   the schemes allowed, comma-separated. Default `hf`;
+//                   empty turns the feature off.
+//   MODEL_ORIGINS   origins a raw: URL may be on, comma-separated. Default none.
+const list = (v, d) => (v ?? d).split(',').map((s) => s.trim()).filter(Boolean);
+const BROUGHT = makeModelStore({
+    sources: list(process.env.MODEL_SOURCES, 'hf'), origins: list(process.env.MODEL_ORIGINS, ''),
+    root: dirname(CHECKPOINT), geometry,
+});
+
 // The model a join asks for: its id from the invite link, or none for
 // LEGACY_MODEL. Null for a model this server does not offer.
-function modelFor(id) {
-    if (id == null || id === LEGACY_MODEL) return MODELS.get(LEGACY_MODEL) ?? MESH_MODEL;
-    return typeof id === 'string' ? MODELS.get(id) ?? null : null;
+//
+// Returns { model } or { refuse: <why> }. A catalog id answers at once; a
+// source reference may wait on the source the first time it is seen.
+async function modelFor(id) {
+    if (id == null || id === LEGACY_MODEL) return { model: MODELS.get(LEGACY_MODEL) ?? MESH_MODEL };
+    if (typeof id !== 'string') return { refuse: 'unknown model' };
+    if (MODELS.has(id)) return { model: MODELS.get(id) };
+    return isModelRef(id) ? BROUGHT.get(id) : { refuse: 'unknown model' };
 }
 
 // STUN gives a peer its public address. TURN relays when two NATs cannot
@@ -410,7 +446,7 @@ async function refreshStars() {
 refreshStars();
 setInterval(refreshStars, STARS_MS).unref?.();
 
-// Plain HTTP on the signaling port answers /stars.json; everything else
+// Plain HTTP on the signaling port answers /stars.json and /sources.json; everything else
 // here is the WebSocket upgrade.
 const http = createServer((req, res) => {
     if (req.method === 'GET' && req.url?.split('?')[0] === '/stars.json') {
@@ -419,6 +455,13 @@ const http = createServer((req, res) => {
             'cache-control': stars == null ? 'no-store' : 'public, max-age=300',
         });
         res.end(JSON.stringify({ stars }));
+        return;
+    }
+    // Which kinds of model a visitor may bring by link (MODEL_SOURCES), so
+    // the create page offers the field only where it will work.
+    if (req.method === 'GET' && req.url?.split('?')[0] === '/sources.json') {
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'public, max-age=300' });
+        res.end(JSON.stringify({ sources: BROUGHT.allowed }));
         return;
     }
     res.writeHead(426, { 'content-type': 'text/plain' });
@@ -447,6 +490,8 @@ for (const m of MODELS.values()) {
     console.log(`  private model ${m.id}: ${m.name}, ${m.blocks} blocks, min ${m.minBlocks} per peer, `
         + `${m.url}${m.id === LEGACY_MODEL ? ' (the global mesh\'s)' : ''}`);
 }
+console.log(`  models brought by link: ${BROUGHT.allowed.length ? BROUGHT.allowed.map((s) => `${s}:`).join(', ')
+    + ' (any these kernels can run; unverified families are marked; MODEL_SOURCES)' : 'off (MODEL_SOURCES is empty)'}`);
 console.log(`  a private link with no model runs ${MODELS.get(LEGACY_MODEL)?.name
     ?? "the global mesh's"}`);
 console.log(`  chats at once: ${Number.isFinite(MAX_CHATS) ? MAX_CHATS : 'no limit'} in the global mesh, `
@@ -474,14 +519,18 @@ if (!dims) console.warn('no manifest, falling back to a flat 10-block floor. '
 // by every join, so whoever arrives first after a restart recreates the room
 // with its model. It is also part of the join token (web/room.js), so a
 // mismatch here is a bug, refused all the same.
-function roomFor(token, chats, sessions, snaps, ctx, modelId) {
+async function roomFor(token, chats, sessions, snaps, ctx, modelId) {
     if (token == null) return { key: GLOBAL, room: rooms.get(GLOBAL) };
     if (typeof token !== 'string' || !TOKEN_RE.test(token)) return { refuse: CLOSE_BAD_JOIN };
-    const model = modelFor(modelId);
-    if (!model) return { refuse: CLOSE_MODEL, why: 'unknown model' };
+    const { model, refuse } = await modelFor(modelId);
+    if (!model) return { refuse: CLOSE_MODEL, why: refuse ?? 'unknown model' };
     const key = createHash('sha256').update(token).digest('hex');
     let room = rooms.get(key);
-    if (room && room.model !== model) return { refuse: CLOSE_MODEL, why: 'this cluster runs another model' };
+    // By what it runs, not by object: a brought model's entry can leave the
+    // cache and come back as a new one while its room lives on.
+    if (room && (room.model.id !== model.id || room.model.url !== model.url)) {
+        return { refuse: CLOSE_MODEL, why: 'this cluster runs another model' };
+    }
     if (!room) {
         if (rooms.size - 1 >= MAX_ROOMS) return { refuse: CLOSE_FULL, why: 'too many private meshes' };
         const asked = Number.isInteger(chats) && chats >= 1 ? chats : Infinity;
@@ -503,6 +552,7 @@ function roomFor(token, chats, sessions, snaps, ctx, modelId) {
         // id, so a room that names its model groups with the rooms that fall
         // back to the model on the `signaling on` boot line, which is a name
         // too.
+        if (model.unverified) room.log(`model ${model.name} is of a family not compared with its reference`);
         room.log(`opened, model ${model.name}, `
             + `${room.chatLimit === 1 ? '1 chat' : `${room.chatLimit ?? 'no limit on'} chats`} at once, `
             + `${kept} in memory per peer, ${prefixes} shared prefixes, `
@@ -519,6 +569,7 @@ function roomFor(token, chats, sessions, snaps, ctx, modelId) {
 // joining a private mesh should not see.
 wss.on('connection', (ws, req) => {
     let joined = null;            // { id, key, room } once joined
+    let joining = false;          // a join is being answered
     const timer = setTimeout(() => ws.close(CLOSE_BAD_JOIN, 'no join'), JOIN_TIMEOUT_MS);
     const ip = req.headers['cf-connecting-ip'];
     if (ip) conns.set(ip, (conns.get(ip) ?? 0) + 1);
@@ -530,10 +581,16 @@ wss.on('connection', (ws, req) => {
         if (joined) return joined.room.handle(joined.id, m);
 
         if (m.type !== 'join') return ws.close(CLOSE_BAD_JOIN, 'join first');
+        if (joining) return;                      // one join, even while it waits
+        joining = true;
         clearTimeout(timer);
         if (m.v !== PROTOCOL) return ws.close(CLOSE_BAD_JOIN, `protocol ${m.v}, not ${PROTOCOL}`);
-        const { key, room, refuse, why } = roomFor(m.room, m.chats, m.sessions, m.snaps, m.ctx,
-                                                   m.model);
+        // Awaited before anything is attached: a model named by reference may
+        // need the server to read its source first. Messages a peer sends
+        // meanwhile are dropped, and a peer sends none before its welcome.
+        const { key, room, refuse, why } = await roomFor(m.room, m.chats, m.sessions, m.snaps, m.ctx,
+                                                         m.model);
+        if (ws.readyState !== ws.OPEN) return;
         if (refuse) return ws.close(refuse, why ?? 'bad join');
         if (room.full) {
             if (!room.size) rooms.delete(key);

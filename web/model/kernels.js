@@ -1214,6 +1214,54 @@ ${sel ? `
 `);
 KERNEL.qk_scores_gqa = qkScoresSrc(0);
 
+// --- k_bias_scores ---
+// scores[h, t_n, t] += Q[h, t_n] . rope_t(b[kv head]) * (1/sqrt(D)): what a
+// bias on k_proj contributes to the attention scores (Qwen2).
+//
+// The bias is kept out of the int8 cache on purpose. Qwen2's key bias reaches
+// about 130 where the projected content is about 5, and one scale per block
+// of the two added together would leave the content a few levels. So store_kv
+// quantizes the content alone, and this kernel adds the bias's part exactly:
+// q . rope_t(k + b) = q . rope_t(k) + q . rope_t(b), the rotation being
+// linear. Same table and pairing as rope and store_kv; channels [rot, D) are
+// not rotated. Runs after qk_scores_gqa, before the softmax.
+// bindings: Q, bias, scores, u{T_new,T_act,D,n_heads,group,r0,T_q,rot}, tbl
+// dispatch: ceil(T_new/8), ceil(T_act/8), n_heads
+KERNEL.k_bias_scores = /* wgsl */ `
+struct U { T_new: u32, T_act: u32, D: u32, n_heads: u32, group: u32, r0: u32, T_q: u32, rot: u32 }
+@group(0) @binding(0) var<storage, read>       Q      : array<f32>;
+@group(0) @binding(1) var<storage, read>       bias   : array<f32>;
+@group(0) @binding(2) var<storage, read_write> scores : array<f32>;
+@group(0) @binding(3) var<uniform>             u      : U;
+@group(0) @binding(4) var<storage, read>       tbl    : array<f32>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let t_n = gid.x;
+    let t   = gid.y;
+    let h   = gid.z;
+    if (t_n >= u.T_new || t >= u.T_act || h >= u.n_heads) { return; }
+
+    let qb = h*u.T_q*u.D + (u.r0 + t_n)*u.D;
+    let bb = (h / u.group) * u.D;
+    let half = u.rot / 2u;
+
+    var sum = 0.0;
+    for (var i = 0u; i < half; i++) {
+        let k  = (t * half + i) * 2u;
+        let cs = tbl[k];
+        let sn = tbl[k + 1u];
+        let a  = bias[bb + i];
+        let o  = bias[bb + i + half];
+        sum += Q[qb + i] * (a*cs - o*sn) + Q[qb + i + half] * (o*cs + a*sn);
+    }
+    for (var c = u.rot; c < u.D; c++) { sum += Q[qb + c] * bias[bb + c]; }
+
+    let at = h*u.T_new*u.T_act + t_n*u.T_act + t;
+    scores[at] = scores[at] + sum * (1.0 / sqrt(f32(u.D)));
+}
+`;
+
 // --- causal_softmax ---
 // Row-wise softmax over scores[n_heads, T_new, T_act], masking j > T_past + i.
 // One workgroup per (row, head), three cooperative passes: max, exp+sum, scale.
@@ -1949,6 +1997,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
   if (i >= u.N) { return; }
   a[i] = a[i] + b[i];
+}
+`;
+
+// --- add_bias ---
+// y[t, j] += b[j] over y[T, N]: a Linear's bias, added after its matmul.
+// Qwen2's q, k and v projections have one; nothing else the kernels run does.
+// `b` is f32 in every build (the converters never quantize or halve it).
+// bindings: y, b, u{total = T*N, N}            dispatch: ceil(total/256)
+KERNEL.add_bias = /* wgsl */ `
+struct U { total: u32, N: u32 }
+@group(0) @binding(0) var<storage, read_write> y: array<f32>;
+@group(0) @binding(1) var<storage, read>       b: array<f32>;
+@group(0) @binding(2) var<uniform>             u: U;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= u.total) { return; }
+  y[i] = y[i] + b[i % u.N];
 }
 `;
 
@@ -3099,6 +3166,18 @@ export function qkScoresGQA(device, pass, Q, Kcache, scores,
     dispatch(pass, p, bg, Math.ceil(T_new / 8), Math.ceil(T_act / 8), nHeads, 'qk_scores');
 }
 
+// scores += what a k_proj bias contributes (see k_bias_scores). `rope` is
+// what storeKV takes: { theta, scaling, rotDim }.
+export function kBiasScores(device, pass, Q, bias, scores, T_new, T_act, D, nHeads, group,
+                            rope, r0 = 0, T_q = T_new) {
+    const p   = getPipeline(device, KERNEL.k_bias_scores);
+    const rot = rope.rotDim ?? D;
+    const u   = uniform(device, u8(T_new, T_act, D, nHeads, group, r0, T_q, rot));
+    const tbl = ropeTable(device, rot, rope.theta ?? DIMS.rope_theta, T_act, rope.scaling);
+    const bg  = bind(device, p, [Q, bias, scores, u, tbl]);
+    dispatch(pass, p, bg, Math.ceil(T_new / 8), Math.ceil(T_act / 8), nHeads, 'k_bias_scores');
+}
+
 // In-place causal softmax over scores[nHeads, T_new, T_act]. With `sel`, the
 // mask is each row's selection count and `T_past` carries r0 (the first
 // row's index into the list buffer) instead.
@@ -3237,6 +3316,14 @@ export function addInplace(device, pass, a, b, N) {
     const u  = uniform(device, u4(N));
     const bg = bind(device, p, [a, b, u]);
     dispatch(pass, p, bg, Math.ceil(N / 256), 1, 1, 'add_inplace');
+}
+
+// y[T, N] += b[N], row by row (see add_bias).
+export function addBias(device, pass, y, b, T, N) {
+    const p  = getPipeline(device, KERNEL.add_bias);
+    const u  = uniform(device, u4(T * N, N));
+    const bg = bind(device, p, [y, b, u]);
+    dispatch(pass, p, bg, Math.ceil(T * N / 256), 1, 1, 'add_bias');
 }
 
 // a[0, N) rounded in place to f16 values (see round_f16).

@@ -26,6 +26,7 @@
 // recomputed from the seed as a source of truth.
 
 import { toF16 } from './f16.js';
+import { isSource, openSource } from './model/sources.js';
 
 const MASK64 = (1n << 64n) - 1n;
 
@@ -161,6 +162,10 @@ export function rowLru(max) {
 // weights/ next to the manifest (it is never uploaded to a GPU). One request
 // per missed row — 16 small ranges per decoded token, amortized by the LRU
 // and by prompts' heavy n-gram repetition.
+//
+// For a model loaded from a source (web/model/sources.js) there is no
+// ple.bin anywhere: a row is asked of the source, which reads that row of the
+// checkpoint's table and converts it.
 export function httpPleReader(baseUrl, cfg, { cacheRows = 8192 } = {}) {
     const lru = rowLru(cacheRows);
     const url = `${baseUrl}/${cfg.file}`;
@@ -169,6 +174,12 @@ export function httpPleReader(baseUrl, cfg, { cacheRows = 8192 } = {}) {
             const hit = lru.get(row);
             if (hit) return hit;
             const at = row * cfg.rowBytes;
+            if (isSource(baseUrl)) {
+                const source = await openSource(baseUrl);
+                const rec = new Uint8Array(await source.buffer(cfg.file, null, { from: at, to: at + cfg.rowBytes }));
+                lru.set(row, rec);
+                return rec;
+            }
             const r = await fetch(url, { headers: { Range: `bytes=${at}-${at + cfg.rowBytes - 1}` } });
             if (!r.ok) throw new Error(`${url}: ${r.status} reading PLE row ${row}`);
             const buf = new Uint8Array(await r.arrayBuffer());

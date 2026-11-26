@@ -44,7 +44,7 @@ from dump_tiny_moe_oracle import (PROMPT, DECODE_STEPS, make_tokenizer,
 SEED = 11
 
 
-def make_model(variant, vocab, seed=0):
+def make_model(variant, vocab, seed=0, gate=None):
     from transformers.models.qwen4_exp import Qwen4ExpTextConfig
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
 
@@ -71,6 +71,7 @@ def make_model(variant, vocab, seed=0):
                          "partial_rotary_factor": 0.25,
                          "mrope_interleaved": True, "mrope_section": [1, 1, 0]},
         bos_token_id=256, eos_token_id=257,
+        **({"output_gate_type": gate} if gate else {}),
         **({"ple_layer_ids": [2], "ple_embed_dim": 64, "ngram_size": 3,
             "heads_per_ngram": 2, "ngram_vocab_size_base": 97,
             "make_ngram_vocab_size_divisible_by": 4, "split_ngram_parts": 2}
@@ -283,10 +284,13 @@ def indexer_margin(model, full_ids):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--variant", default="full", choices=("qsa", "full"))
+    # The published Flash-Next gates its DeltaNet output norm with a sigmoid
+    # (output_gate_type), where the family's default is its hidden_act, silu.
+    ap.add_argument("--gate", default=None, choices=("silu", "sigmoid"))
     ap.add_argument("--seed", type=int, default=SEED)
     args = ap.parse_args()
 
-    slug = "tiny-qwen4" if args.variant == "full" else "tiny-qwen4-qsa"
+    slug = ("tiny-qwen4" if args.variant == "full" else "tiny-qwen4-qsa") + ("-sig" if args.gate == "sigmoid" else "")
     src_dir = f"weights/.hf-{slug}"
     out_dir = f"weights/{slug}-hf"
     oracle = f"oracle/{slug}"
@@ -305,7 +309,7 @@ def main():
     MIN_MARGIN = 5e-3
     for seed in range(args.seed, args.seed + 120):
         torch.manual_seed(seed)
-        model = make_model(args.variant, vocab, seed).eval().float()
+        model = make_model(args.variant, vocab, seed, args.gate).eval().float()
         gen = model.generate(ids, attention_mask=torch.ones_like(ids),
                              max_new_tokens=DECODE_STEPS, do_sample=False,
                              pad_token_id=model.config.eos_token_id)

@@ -83,6 +83,23 @@ def make_model(family, vocab, seed=0):
         from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
         cfg = Qwen3MoeConfig(mlp_only_layers=[2], **common)   # one dense layer
         model = Qwen3MoeForCausalLM(cfg)
+    elif family == "qwen3_5_moe":
+        # The Qwen3.5 hybrid with routed FFNs (Qwen3.6-35B-A3B and its kin):
+        # separate Gated DeltaNet projections like qwen3_5, a gated shared
+        # expert like qwen3_next, and top-k weights that are always
+        # renormalised (the config has no norm_topk_prob).
+        from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
+        from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForCausalLM
+        kw = {k: v for k, v in common.items()
+              if k not in ("intermediate_size", "norm_topk_prob", "decoder_sparse_step")}
+        cfg = Qwen3_5MoeTextConfig(shared_expert_intermediate_size=32,
+                                   linear_num_key_heads=2, linear_num_value_heads=4,
+                                   linear_key_head_dim=16, linear_value_head_dim=16,
+                                   linear_conv_kernel_dim=4,
+                                   rope_parameters={"rope_type": "default", "rope_theta": 10000.0,
+                                                    "partial_rotary_factor": 0.25},
+                                   **kw)
+        model = Qwen3_5MoeForCausalLM(cfg)
     else:
         from transformers import Qwen3NextConfig, Qwen3NextForCausalLM
         cfg = Qwen3NextConfig(shared_expert_intermediate_size=32,
@@ -129,8 +146,14 @@ def shape_weights(model, seed=0):
             setw(attn.o_proj.weight, 0.3 * damp)
         lin = getattr(blk, "linear_attn", None)
         if lin is not None:
-            setw(lin.in_proj_qkvz.weight, 1.0)     # q/k are l2-normalized anyway
-            setw(lin.in_proj_ba.weight, 0.5)
+            if hasattr(lin, "in_proj_qkvz"):       # qwen3_next fuses these
+                setw(lin.in_proj_qkvz.weight, 1.0)  # q/k are l2-normalized anyway
+                setw(lin.in_proj_ba.weight, 0.5)
+            else:                                   # qwen3_5 / qwen3_5_moe: separate
+                setw(lin.in_proj_qkv.weight, 1.0)
+                setw(lin.in_proj_z.weight, 1.0)
+                setw(lin.in_proj_b.weight, 0.5)
+                setw(lin.in_proj_a.weight, 0.5)
             conv = lin.conv1d.weight                # [conv_dim, 1, K]: mostly
             conv.data.copy_(torch.randn(conv.shape, generator=g) * 0.1)
             conv.data[:, :, -1] = 1.0               # pass the current row through
@@ -186,11 +209,11 @@ def router_margin(model, full_ids):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--family", default="qwen3_moe", choices=("qwen3_moe", "qwen3_next"))
+    ap.add_argument("--family", default="qwen3_moe", choices=("qwen3_moe", "qwen3_next", "qwen3_5_moe"))
     ap.add_argument("--seed", type=int, default=SEED)
     args = ap.parse_args()
 
-    slug = "tiny-moe" if args.family == "qwen3_moe" else "tiny-next"
+    slug = {"qwen3_moe": "tiny-moe", "qwen3_next": "tiny-next", "qwen3_5_moe": "tiny-qwen35moe"}[args.family]
     src_dir = f"weights/.hf-{slug}"
     out_dir = f"weights/{slug}-hf"
     oracle = f"oracle/{slug}"
