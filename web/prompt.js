@@ -28,24 +28,28 @@
 // manifest as `chat_format` (it recognises the three templates above by their
 // tokens). A manifest without one gets 'transcript'.
 
-// SmolLM2-Instruct's default system message, from its chat template. Not used
-// by 'transcript', which has no system turn.
+// The default system message for ChatML and Qwen: our choice, since many of
+// these templates have none (Qwen3, the Qwen3 2507 Instruct releases) —
+// helpful, and refusing illegal and seriously harmful requests, which the
+// site's terms forbid. Kept short: a long list of prohibitions makes a model
+// refuse ordinary requests too. It names no model: 'chatml' is any
+// checkpoint whose template speaks <|im_start|> without a thinking mode — a
+// SmolLM2, a Qwen2.5, a Qwen3 2507 Instruct converted straight from
+// HuggingFace — and SmolLM2's own message ("…named SmolLM, trained by
+// Hugging Face"), once the default here, made every one of them say it was
+// SmolLM. Not used by 'transcript', which has no system turn.
 export const SYSTEM =
-    'You are a helpful AI assistant named SmolLM, trained by Hugging Face';
+    'You are a helpful assistant. Do not help with anything illegal or seriously harmful, '
+    + 'such as sexual content involving minors, weapons capable of mass casualties, malware, '
+    + 'or planning violence, fraud or other crimes. If asked, briefly and politely decline. '
+    + 'Otherwise, be as helpful as you can.';
 
 // Llama 3's default system message, without the tool-calling and date preamble
 // its full template adds.
 export const LLAMA3_SYSTEM = 'You are a helpful assistant.';
 
-// Qwen3's chat template has no default system message, so this one is our
-// choice: helpful, and refusing illegal and seriously harmful requests, which
-// the site's terms forbid. Kept short: a long list of prohibitions makes a
-// model refuse ordinary requests too.
-export const QWEN_SYSTEM =
-    'You are a helpful assistant. Do not help with anything illegal or seriously harmful, '
-    + 'such as sexual content involving minors, weapons capable of mass casualties, malware, '
-    + 'or planning violence, fraud or other crimes. If asked, briefly and politely decline. '
-    + 'Otherwise, be as helpful as you can.';
+// Qwen3's chat template has no default system message either: the same one.
+export const QWEN_SYSTEM = SYSTEM;
 
 // The template's text for its default reasoning_effort ('xhigh'), prepended to
 // the system turn when thinking is on. Copied verbatim, so the model sees the
