@@ -15,7 +15,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hfModel } from '../web/hf/source.js';
-import { costDims, modelBytes, expertCacheBytes, expertsTotalBytes, DEFAULT_CTX, SNAP_SLOTS } from '../web/split.js';
+import { costDims, modelBytes, expertsTotalBytes, positions, DEFAULT_CTX, SNAP_SLOTS } from '../web/split.js';
+import { dimsFromManifest } from '../web/model/loader.js';
+import { claimCost } from '../web/model/budget.js';
 import { familyOf } from '../web/hf/verdict.js';
 
 const SEEDS = [
@@ -35,6 +37,7 @@ const SEEDS = [
     'Qwen/Qwen3-Coder-30B-A3B-Instruct',
     'Qwen/Qwen3.5-35B-A3B',
     'Qwen/Qwen3-Next-80B-A3B-Instruct',
+    'Qwen/Qwen3.8-Flash-Next',
     'Qwen/Qwen3.5-122B-A10B',
     'Qwen/Qwen2.5-7B-Instruct',
     'Qwen/Qwen2.5-Coder-7B-Instruct',
@@ -60,8 +63,12 @@ for (const id of SEEDS) {
         const model = await hfModel(`hf:${id}:q8`);
         const man = model.manifest;
         const d = costDims(man);
-        const offloaded = d.moe ? expertsTotalBytes(d) - expertCacheBytes(d, 1) : 0;
-        const gib = (modelBytes(d, { nMax: Math.min(DEFAULT_CTX, man.n_pos ?? Infinity), snaps: SNAP_SLOTS }) - offloaded) / GIB;
+        // A MoE model as the create page prices it: what one computer must
+        // lend to hold it all with experts offloaded (budget.js claimCost).
+        const ctx = Math.min(DEFAULT_CTX, man.n_pos ?? Infinity);
+        const cost = d.moe ? claimCost(dimsFromManifest(man), { ctx, snaps: SNAP_SLOTS, offload: true }) : null;
+        const gib = (cost ? cost.fixed + positions(d.n_layer) * cost.per
+            : modelBytes(d, { nMax: ctx, snaps: SNAP_SLOTS })) / GIB;
         const info = await model.repo.info();
         const params = info.params ?? null;
         const config = await model.repo.json('config.json');

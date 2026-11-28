@@ -13,7 +13,7 @@
   "family": "Qwen3 MoE",
   "params": 30532122624,
   "active": 3000000000,
-  "gib": 3.8
+  "gib": 6.2
  },
  {
   "id": "Qwen/Qwen3.5-4B",
@@ -109,7 +109,7 @@
   "family": "Qwen3 MoE",
   "params": 30532122624,
   "active": 3000000000,
-  "gib": 3.8
+  "gib": 6.2
  },
  {
   "id": "Qwen/Qwen3-Next-80B-A3B-Instruct",
@@ -117,7 +117,15 @@
   "family": "Qwen3-Next",
   "params": 81324862720,
   "active": 3000000000,
-  "gib": 6.1
+  "gib": 7.8
+ },
+ {
+  "id": "Qwen/Qwen3.8-Flash-Next",
+  "name": "Qwen3.8-Flash-Next",
+  "family": "Qwen 4 (experimental)",
+  "params": 179999981459,
+  "active": 61563322259,
+  "gib": 14.3
  },
  {
   "id": "Qwen/Qwen2.5-7B-Instruct",
