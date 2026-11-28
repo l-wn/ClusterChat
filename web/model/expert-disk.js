@@ -401,7 +401,7 @@ export async function ingestExperts({ baseUrl, manifest, layers,
     const own = !store;
     store ??= opfsIngestStore(dir, url);
     source ??= (file, from, size, sink) =>
-        loadFileInto(baseUrl, file, sink, { bytes: size, from });
+        loadFileInto(baseUrl, file, sink, { bytes: size, from, keep: false });
 
     let m = await store.manifest();
     if (m?.version !== EXPERT_DISK_VERSION || m?.key !== key) {

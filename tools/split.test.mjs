@@ -7,7 +7,7 @@ import {
     blockBytes, blockWeightBytes, kvRowBytes, modelBytes, endBytes, kvShare, recurrentStateBytes, replayLayerBytes, floorBlocks, budgetBlocks, costDims, MIN_BYTES,
     positions, headPos, blockRange, served, filling, coverage, EMBED,
     SESSIONS, SLOTS, MAX_SESSIONS, SNAP_SLOTS, MAX_PRIVATE_SNAPS, poolSlots, runnerSessions,
-    runnerSnaps,
+    runnerSnaps, expertCacheBytes, expertsTotalBytes,
 } from '../web/split.js';
 
 // The floor depends on the model, so every call passes one. Ten is
@@ -827,6 +827,17 @@ console.log('\nmoe: a block is priced with its experts');
         blockWeightBytes(dimsFromManifest({ ...moeManifest, vocab: 49152,
             moe_layers: moeLayers, files, experts })),
         blockWeightBytes(stored));
+
+    // The offloaded store's floor: P = max(K, ceil(nExp / n)) slots per
+    // layer, each priced at a record (8 experts in 8 * 4096 bytes).
+    const rec = 4096;
+    eq('one layer held needs every expert a slot', expertCacheBytes(stored, 1), 8 * rec);
+    eq('3 layers need ceil(8 / 3) = 3 slots each', expertCacheBytes(stored, 3), 9 * rec);
+    eq('many layers need K slots each', expertCacheBytes(stored, 6), 2 * 6 * rec);
+    eq('no layers, no cache', expertCacheBytes(stored, 0), 0);
+    eq('a dense model has no cache', expertCacheBytes(costDims(SMOLLM2_135M), 1), 0);
+    eq('the experts kept off the GPU are every experts file',
+        expertsTotalBytes(stored), moeLayers.length * 8 * rec);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

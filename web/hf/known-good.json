@@ -1,0 +1,146 @@
+[
+ {
+  "id": "Qwen/Qwen3-4B-Instruct-2507",
+  "name": "Qwen3-4B-Instruct-2507",
+  "family": "Qwen3",
+  "params": 4022468096,
+  "active": null,
+  "gib": 6.9
+ },
+ {
+  "id": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+  "name": "Qwen3-30B-A3B-Instruct-2507",
+  "family": "Qwen3 MoE",
+  "params": 30532122624,
+  "active": 3000000000,
+  "gib": 3.8
+ },
+ {
+  "id": "Qwen/Qwen3.5-4B",
+  "name": "Qwen3.5-4B",
+  "family": "Qwen3.5",
+  "params": 4659865088,
+  "active": null,
+  "gib": 6.4
+ },
+ {
+  "id": "Qwen/Qwen3-0.6B",
+  "name": "Qwen3-0.6B",
+  "family": "Qwen3",
+  "params": 751632384,
+  "active": null,
+  "gib": 2.7
+ },
+ {
+  "id": "Qwen/Qwen3-1.7B",
+  "name": "Qwen3-1.7B",
+  "family": "Qwen3",
+  "params": 2031739904,
+  "active": null,
+  "gib": 4
+ },
+ {
+  "id": "Qwen/Qwen3.5-0.8B",
+  "name": "Qwen3.5-0.8B",
+  "family": "Qwen3.5",
+  "params": 873438784,
+  "active": null,
+  "gib": 1.6
+ },
+ {
+  "id": "Qwen/Qwen3.5-2B",
+  "name": "Qwen3.5-2B",
+  "family": "Qwen3.5",
+  "params": 2274069824,
+  "active": null,
+  "gib": 3
+ },
+ {
+  "id": "Qwen/Qwen3-4B",
+  "name": "Qwen3-4B",
+  "family": "Qwen3",
+  "params": 4022468096,
+  "active": null,
+  "gib": 6.9
+ },
+ {
+  "id": "Qwen/Qwen3-8B",
+  "name": "Qwen3-8B",
+  "family": "Qwen3",
+  "params": 8190735360,
+  "active": null,
+  "gib": 10.6
+ },
+ {
+  "id": "Qwen/Qwen3.5-9B",
+  "name": "Qwen3.5-9B",
+  "family": "Qwen3.5",
+  "params": 9653104368,
+  "active": null,
+  "gib": 10.5
+ },
+ {
+  "id": "Qwen/Qwen3-14B",
+  "name": "Qwen3-14B",
+  "family": "Qwen3",
+  "params": 14768307200,
+  "active": null,
+  "gib": 17.4
+ },
+ {
+  "id": "Qwen/Qwen3.5-27B",
+  "name": "Qwen3.5-27B",
+  "family": "Qwen3.5",
+  "params": 27781427952,
+  "active": null,
+  "gib": 31
+ },
+ {
+  "id": "Qwen/Qwen3-32B",
+  "name": "Qwen3-32B",
+  "family": "Qwen3",
+  "params": 32762123264,
+  "active": null,
+  "gib": 36.9
+ },
+ {
+  "id": "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+  "name": "Qwen3-Coder-30B-A3B-Instruct",
+  "family": "Qwen3 MoE",
+  "params": 30532122624,
+  "active": 3000000000,
+  "gib": 3.8
+ },
+ {
+  "id": "Qwen/Qwen3-Next-80B-A3B-Instruct",
+  "name": "Qwen3-Next-80B-A3B-Instruct",
+  "family": "Qwen3-Next",
+  "params": 81324862720,
+  "active": 3000000000,
+  "gib": 6.1
+ },
+ {
+  "id": "Qwen/Qwen2.5-7B-Instruct",
+  "name": "Qwen2.5-7B-Instruct",
+  "family": "Qwen2 / 2.5",
+  "params": 7615616512,
+  "active": null,
+  "gib": 8.5
+ },
+ {
+  "id": "Qwen/Qwen2.5-Coder-7B-Instruct",
+  "name": "Qwen2.5-Coder-7B-Instruct",
+  "family": "Qwen2 / 2.5",
+  "params": 7615616512,
+  "active": null,
+  "gib": 8.5
+ },
+ {
+  "id": "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+  "name": "SmolLM2-1.7B-Instruct",
+  "family": "Llama",
+  "params": 1711376384,
+  "active": null,
+  "gib": 3.5
+ }
+]

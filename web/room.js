@@ -2,7 +2,10 @@
 //
 // A tab joins the global mesh unless its URL carries an invite,
 // `#mesh=<secret>` (16 random bytes, base64url), optionally followed by
-// `&model=<id>`, the model the cluster runs. Three values are derived from
+// `&model=<id>`, the model the cluster runs, and `&experts=<mode>`, how a
+// MoE model's peers hold its routed experts (`auto`: in RAM or on disk,
+// web/engine.js). `experts` is a per-peer default, not part of any key: a
+// tab's own `?experts=` overrides it. Three values are derived from
 // the secret with HKDF-SHA-256:
 //
 //   joinToken   sent to the signaling server, which keys the room by its hash.
@@ -41,6 +44,8 @@ const isModel = (s) => MODEL_RE.test(s) || isModelRef(s);
 // In the hash a reference is percent-encoded (it holds `/`, `:` and `@`); a
 // catalog id is the same either way.
 const decodeModel = (s) => { try { return decodeURIComponent(s); } catch { return ''; } };
+// The expert modes a link may carry (engine.js offloadOpts).
+const EXPERTS_RE = /^(auto|ram|disk|resident)$/;
 
 // A version number included in every MAC, so MACs over a different set of
 // fields never verify.
@@ -70,12 +75,14 @@ export function newSecret() {
 // removed. The query (`?blocks=`, `?gb=`) holds this tab's own settings.
 // `from`, if given, is the inviter's name, shown to whoever opens the link.
 // It is not authenticated and plays no part in the keys. `model` is the
-// cluster's model id, left out for LEGACY_MODEL's links.
-export function inviteUrl(secret, base = globalThis.location, from = '', model = null) {
+// cluster's model id, left out for LEGACY_MODEL's links. `experts` is the
+// link's expert mode, kept from the link the cluster was made with.
+export function inviteUrl(secret, base = globalThis.location, from = '', model = null, experts = null) {
     const u = new URL(base.href);
     u.search = '';
     const name = cleanName(from);
     u.hash = `mesh=${secret}${model ? `&model=${isModelRef(model) ? encodeURIComponent(model) : model}` : ''}`
+        + `${experts && EXPERTS_RE.test(experts) ? `&experts=${experts}` : ''}`
         + `${name ? `&from=${encodeURIComponent(name)}` : ''}`;
     return u.href;
 }
@@ -93,7 +100,7 @@ export function cleanName(s) {
 // The inviter's name in a `location.hash`, or '' when there is none or the
 // hash is not an invite.
 export function inviteFrom(hash) {
-    const m = /^#?mesh=[A-Za-z0-9_-]{22}(?:&model=[^&]*)?&from=([^&]*)$/.exec(hash ?? '');
+    const m = /^#?mesh=[A-Za-z0-9_-]{22}(?:&model=[^&]*)?(?:&experts=[^&]*)?&from=([^&]*)$/.exec(hash ?? '');
     if (!m) return '';
     try { return cleanName(decodeURIComponent(m[1])); } catch { return ''; }
 }
@@ -101,8 +108,8 @@ export function inviteFrom(hash) {
 // The secret in a `location.hash`, or null for the global mesh.
 //
 // An empty hash is the global mesh. Anything else must be exactly
-// `#mesh=<22 base64url characters>`, optionally followed by `&model=<id>`
-// and then `&from=<name>`.
+// `#mesh=<22 base64url characters>`, optionally followed by `&model=<id>`,
+// `&experts=<mode>` and then `&from=<name>`.
 // A damaged or mistyped invite throws; it does not fall back to the public
 // mesh, where someone expecting a private chat would be exposed.
 export function readInvite(hash) {
@@ -117,10 +124,20 @@ export function readInvite(hash) {
     if (m[2] != null && !isModel(decodeModel(m[2]))) {
         throw new Error(`the model in this link ("${m[2].slice(0, 40)}") is damaged. Ask for the link again.`);
     }
+    if (m[3] != null && !EXPERTS_RE.test(m[3])) {
+        throw new Error(`the expert setting in this link ("${m[3].slice(0, 20)}") is damaged. Ask for the link again.`);
+    }
     return m[1];
 }
 
-const INVITE_RE = /^mesh=([^&]*)(?:&model=([^&]*))?(?:&from=[^&]*)?$/;
+const INVITE_RE = /^mesh=([^&]*)(?:&model=([^&]*))?(?:&experts=([^&]*))?(?:&from=[^&]*)?$/;
+
+// The expert mode in an invite `location.hash` (`auto`, …), or null for none.
+// Throws as readInvite() does for a bad link.
+export function inviteExperts(hash) {
+    if (readInvite(hash) == null) return null;
+    return INVITE_RE.exec((hash ?? '').replace(/^#/, ''))[3] ?? null;
+}
 
 // The model id in an invite `location.hash`, or null for none (LEGACY_MODEL's
 // links and the global mesh). Throws as readInvite() does for a bad link.

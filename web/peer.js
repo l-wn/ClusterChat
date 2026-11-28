@@ -22,7 +22,7 @@ import { setToken as setHubToken } from './hf/repo.js';
 import { runTurn } from './turn.js';
 import { makeMessage } from './message.js';
 import { summarize, formatLine, formatText } from './profile.js';
-import { readInvite, inviteModel, openRoom, inviteUrl, cleanName, NAME_MAX, nameKey, creatorKey, chatsKey, sessionsKey, snapsKey, ctxKey } from './room.js';
+import { readInvite, inviteModel, inviteExperts, openRoom, inviteUrl, cleanName, NAME_MAX, nameKey, creatorKey, chatsKey, sessionsKey, snapsKey, ctxKey } from './room.js';
 import { saveChoice } from './welcome.js';
 import { lendSlider, limitGb, MAX_GB, DEFAULT_GB } from './lend.js';
 import { PROBLEMS, classify, report, ContextFullError } from './errors.js';
@@ -454,8 +454,11 @@ const escapeHtml = (s) => s.replace(/[<&]/g, (c) => ({ '<': '&lt;', '&': '&amp;'
 const missingBytes = (cov) => splitMissingBytes(cov, posBytes);
 
 // GPU bytes per position, at this cluster's context window (split.js).
+// A MoE model whose peers offload (the link's &experts=, or ?experts=) is
+// priced without its experts, as those peers claim it.
 const positionBytes = (manifest) => splitPositionBytes(manifest, { nMax: engine.ctxMax,
-    sessions: engine.net?.sessions, snaps: engine.net?.snaps });
+    sessions: engine.net?.sessions, snaps: engine.net?.snaps,
+    offload: (expertsParam()?.mode ?? 'resident') !== 'resident' });
 
 function positionWeights(manifest) {
     const s = storedBytes(manifest);
@@ -1046,9 +1049,12 @@ function vramParam() {
 // `?experts=ram|disk` with `?expertRam=GiB` / `?expertVram=GiB`: offload a MoE
 // model's routed experts out of VRAM (experts.js). A per-peer resource knob
 // like `?gb=`, read here and handed to engine.serve; null when absent.
+// Without `?experts=`, the invite's `&experts=` (web/room.js) is the
+// default: the create page puts `auto` in a MoE cluster's links, so a
+// joiner's GPU holds only the experts in use. `?experts=resident` opts out.
 function expertsParam() {
     const q = new URLSearchParams(location.search);
-    const mode = q.get('experts');
+    const mode = q.get('experts') ?? linkExperts();
     if (!mode) return null;
     const gib = (k) => q.has(k) ? Number(q.get(k)) * 2 ** 30 : undefined;
     return { mode, ramBytes: gib('expertRam') ?? gib('expertram'),
@@ -1136,7 +1142,10 @@ const creatorCtx = (s) => creatorNumber(s, ctxKey);
 
 // The invite link, with this person's name if they gave one.
 const myName = () => { try { return cleanName(sessionStorage.getItem(nameKey(secret))); } catch { return ''; } };
-const shareUrl = () => inviteUrl(secret, location, myName(), room?.model);
+// The link's expert mode is passed on, so whoever joins through this one
+// holds a MoE model's experts as the cluster's creator chose.
+function linkExperts() { try { return inviteExperts(location.hash); } catch { return null; } }
+const shareUrl = () => inviteUrl(secret, location, myName(), room?.model, linkExperts());
 
 async function copyText(text, button, label,
                         ask = 'Copy this invite link and send it only to people you trust:') {

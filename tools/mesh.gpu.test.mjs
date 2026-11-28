@@ -125,6 +125,11 @@ const SCENARIOS = [
     // ≈ 268 KiB does it for any worker holding 2-5 MoE layers.
     { name: 'offloadshared', workers: chain(3), askers: 1,
       experts: { mode: 'ram', vram: 0.00025, ram: 0.01, shared: true } },
+    // What a MoE cluster's invite link asks for (&experts=auto, web/room.js):
+    // no expertvram, so the engine sizes the store to the claim itself, and
+    // picks ram (each worker's experts fit the RAM pledge here).
+    { name: 'offloadauto', workers: chain(3), askers: 1,
+      experts: { mode: 'auto', ram: 0.01 } },
 
     // Eight peers and three askers. Admission control refuses the turns there
     // is no room for and does not evict a live chat, so these are `refusals`
@@ -592,7 +597,8 @@ async function runScenario(browser, base, scenario, reference) {
             + (scenario.snapEvery ? `&snapevery=${scenario.snapEvery}` : '')
             + (scenario.snapSlots ? `&snapslots=${scenario.snapSlots}` : '')
             + (scenario.experts ? `&experts=${scenario.experts.mode}`
-                + `&expertvram=${scenario.experts.vram}&expertram=${scenario.experts.ram}` : '')
+                + (scenario.experts.vram != null ? `&expertvram=${scenario.experts.vram}` : '')
+                + `&expertram=${scenario.experts.ram}` : '')
             + (NO_BATCH ? '&batch=0' : '');
 
         const peers = [];

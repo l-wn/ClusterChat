@@ -7,7 +7,7 @@
 import { webcrypto } from 'node:crypto';
 globalThis.crypto ??= webcrypto;
 
-import { newSecret, inviteUrl, readInvite, inviteFrom, inviteModel, cleanName, NAME_MAX, openRoom,
+import { newSecret, inviteUrl, readInvite, inviteFrom, inviteModel, inviteExperts, cleanName, NAME_MAX, openRoom,
          roomKey, GLOBAL, SECRET_BYTES, unb64url, LEGACY_MODEL } from '../web/room.js';
 
 let pass = 0, fail = 0;
@@ -202,6 +202,26 @@ console.log('\nthe model in an invite link');
     let refused = false;
     try { await openRoom(s, { model: 'Bad Id' }); } catch { refused = true; }
     ok('openRoom rejects a model id that is not one', refused);
+}
+
+console.log('\nthe expert mode in a link');
+{
+    const s = newSecret();
+    const base = { href: 'https://chat.example/chat' };
+    const url = inviteUrl(s, base, 'Ana', 'qwen3.5-4b', 'auto');
+    eq('it sits between the model and the name', url,
+        `https://chat.example/chat#mesh=${s}&model=qwen3.5-4b&experts=auto&from=Ana`);
+    const h = new URL(url).hash;
+    eq('the secret reads back', readInvite(h), s);
+    eq('the model reads back', inviteModel(h), 'qwen3.5-4b');
+    eq('the mode reads back', inviteExperts(h), 'auto');
+    eq('the name reads back', inviteFrom(h), 'Ana');
+    eq('a link without one has none', inviteExperts(`#mesh=${s}&model=qwen3.5-4b`), null);
+    eq('it works without a model', inviteExperts(`#mesh=${s}&experts=disk`), 'disk');
+    eq('an unknown mode is left out of a new link', inviteUrl(s, base, '', null, 'gpu'),
+        `https://chat.example/chat#mesh=${s}`);
+    throws('an unknown mode in a link throws', () => readInvite(`#mesh=${s}&experts=gpu`));
+    throws('so does one out of order', () => readInvite(`#mesh=${s}&experts=auto&model=qwen3.5-4b`));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

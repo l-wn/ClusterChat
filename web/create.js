@@ -5,14 +5,25 @@
 // saves the choices, makes the invite and opens the chat in it, past the
 // pre-join screen.
 //
+// A MoE model is priced as its peers serve it: offloaded. Its routed experts
+// (most of its bytes, few used per token) wait in RAM or on disk, and each
+// person's GPU keeps a cache of the ones in use (split.js expertCacheBytes),
+// so the card shows the graphics card memory apart from what is kept off it,
+// and the invite asks every joiner to offload (`&experts=auto`, web/room.js).
+//
 // The models on offer are checkpoint.json's `models`. The chosen one goes in
 // the invite link (`&model=<id>`, web/room.js), so the cluster keeps it even
 // after the signaling server restarts.
 
 import { newSecret, cleanName, nameKey, creatorKey, chatsKey, ctxKey, snapsKey, LEGACY_MODEL, isModelRef } from './room.js';
-import { parseModelRef, setToken } from './hf/repo.js';
+import { parseModelRef, setToken, baseModels } from './hf/repo.js';
+import { quickCheck } from './hf/source.js';
+import { suggest, paramsLabel, isMoe, FAMILIES, browseUrl, badge, matchKnown, countLabel } from './hf/verdict.js';
+// Models that pass the full check, to offer instead of one that cannot run
+// (written by tools/known-good.mjs).
+import KNOWN_GOOD from './hf/known-good.json' with { type: 'json' };
 import { openSource } from './model/sources.js';
-import { storedBytes, costDims, modelBytes, CONTEXTS, DEFAULT_CTX, SNAP_SLOTS, MAX_PRIVATE_SNAPS } from './split.js';
+import { storedBytes, costDims, modelBytes, expertCacheBytes, expertsTotalBytes, CONTEXTS, DEFAULT_CTX, SNAP_SLOTS, MAX_PRIVATE_SNAPS } from './split.js';
 import { saveChoice, joinedKey } from './welcome.js';
 import { MAX_GB } from './lend.js';
 
@@ -29,6 +40,13 @@ const SIZES = {
     'qwen3.8-27b': { '4096_4': 29, '4096_12': 30.1, '4096_24': 31.9, '4096_48': 35.4, '8192_4': 29.3, '8192_12': 30.4, '8192_24': 32.2, '8192_48': 35.7, '16384_4': 29.8, '16384_12': 31, '16384_24': 32.7, '16384_48': 36.3, '32768_4': 30.9, '32768_12': 32.1, '32768_24': 33.9, '32768_48': 37.4 },
     'qwen3.5-4b': { '4096_4': 5.6, '4096_12': 6, '4096_24': 6.6, '4096_48': 7.8, '8192_4': 5.8, '8192_12': 6.2, '8192_24': 6.8, '8192_48': 7.9, '16384_4': 6.1, '16384_12': 6.4, '16384_24': 7, '16384_48': 8.2, '32768_4': 6.6, '32768_12': 7, '32768_24': 7.6, '32768_48': 8.8 },
 };
+// MoE models' expert figures, in GiB, by id: `cache`, the least each person
+// holding any of its MoE layers keeps on their GPU for experts in use (the
+// SIZES above include one person's), and `off`, the experts kept in RAM or
+// on disk across the group. A dense model has no entry.
+const MOE = {};
+const cacheOf = (id) => MOE[id]?.cache ?? 0;
+
 // The words on each model's tile. A model checkpoint.json adds without an
 // entry here gets its name only.
 const BLURBS = {
@@ -135,6 +153,20 @@ function priceCards() {
     });
 }
 
+// The model's name in the box: a break allowed after each hyphen or
+// underscore (repo names are long runs of them), and a smaller size the
+// longer it is. The mini bar's copy is cut with an ellipsis instead (CSS).
+function showName(name) {
+    const el = $('boxModel');
+    if (el.dataset.full === name) return;
+    el.dataset.full = name;
+    el.replaceChildren(...name.split(/(?<=[-_])/).flatMap((part, i) =>
+        i ? [document.createElement('wbr'), part] : [part]));
+    el.dataset.size = name.length > 26 ? 's' : name.length > 16 ? 'm' : '';
+    el.title = $('miniModel').title = name;
+    $('miniModel').textContent = name;
+}
+
 // Count the big number from where it was to where it is going.
 let shown = size(state), raf = 0;
 function tweenTo(target) {
@@ -153,17 +185,24 @@ function tweenTo(target) {
 let last = size(state);
 function render() {
     const total = size(state), low = ctxsOf(state.model)[0];
-    const base = gb(state.model, low, SNAPS[0]);
+    const moe = MOE[state.model], cache = cacheOf(state.model);
+    const withBase = gb(state.model, low, SNAPS[0]), base = withBase - cache;
     const withCtx = gb(state.model, state.ctx, SNAPS[0]);
-    const ctxAdd = withCtx - base, snapAdd = total - withCtx;
+    const ctxAdd = withCtx - withBase, snapAdd = total - withCtx;
     const name = models.find((m) => m.id === state.model)?.name ?? state.model;
 
-    $('boxModel').textContent = $('miniModel').textContent = name;
+    showName(name);
     $('stack').style.width = `${(total / fullGb()) * 100}%`;
     $('segBase').style.flexGrow = base;
     $('segCtx').style.flexGrow = ctxAdd;
     $('segSnap').style.flexGrow = snapAdd;
+    $('segCache').style.flexGrow = cache;
     $('lnBase').textContent = `${base.toFixed(1)} GB`;
+    $('liCache').hidden = $('liExp').hidden = !moe;
+    if (moe) {
+        $('lnCache').textContent = `+ ${cache.toFixed(1)} GB`;
+        $('lnExp').textContent = `${moe.off.toFixed(1)} GB`;
+    }
     $('lnCtx').textContent = ctxAdd < 0.05 ? 'included' : `+ ${ctxAdd.toFixed(1)} GB`;
     $('lnSnap').textContent = snapAdd < 0.05 ? 'included' : `+ ${snapAdd.toFixed(1)} GB`;
     $('lnCtxL').textContent = k(state.ctx);
@@ -202,15 +241,26 @@ function drawCrowd(lend, others) {
     $('crowd').innerHTML = you + them + (others > max ? `<span class="more">+${others - max}</span>` : '');
     drawn = n;
 }
+// On a MoE model everyone who serves also keeps an expert cache, so what a
+// card covers of the rest is what is left of it after its own cache.
 function renderLend() {
-    const total = size(state), lend = Number($('lend').value);
+    const cache = cacheOf(state.model), shared = size(state) - cache;
+    const lend = Number($('lend').value);
     $('lendOut').textContent = lend ? `${lend} GB` : 'Nothing';
-    const rest = Math.max(0, total - lend);
-    const people = Math.ceil(rest / PER_PERSON_GB);
+    const each = PER_PERSON_GB - cache;
+    const rest = Math.max(0, shared - Math.max(0, lend - cache));
+    if (rest > 0 && each <= 0) {
+        drawCrowd(lend, 0);
+        $('cover').innerHTML = `<b>Each person needs a card over ${cache.toFixed(1)} GB</b>, `
+            + 'to hold their part of the model beside its expert cache.';
+        return;
+    }
+    const people = Math.ceil(rest / each);
     drawCrowd(lend, people);
     $('cover').innerHTML = rest === 0
         ? '<b>You can run it all yourself.</b> Invite people to make it faster.'
-        : `<b>You${lend ? '' : ' (not lending)'} + ${people} ${people === 1 ? 'person' : 'people'}</b> with ${PER_PERSON_GB} GB cards to cover the other ${rest.toFixed(1)} GB.`;
+        : `<b>You${lend ? '' : ' (not lending)'} + ${people} ${people === 1 ? 'person' : 'people'}</b> with ${PER_PERSON_GB} GB cards to cover the other ${rest.toFixed(1)} GB`
+          + (cache ? `, after the ${cache.toFixed(1)} GB expert cache each keeps.` : '.');
 }
 $('lend').max = String(MAX_GB);
 $('lend').addEventListener('input', renderLend);
@@ -218,13 +268,19 @@ $('name').addEventListener('input', render);
 render();
 
 // GiB for every chat length and prefix count a model can have, from its
-// manifest, or null when the manifest lists no files to price.
-function sizesOf(man) {
+// manifest, or null when the manifest lists no files to price. On a MoE
+// model this is the graphics card memory with experts offloaded: the
+// routed experts out, one person's expert cache in; MOE[id] gets the rest.
+function sizesOf(man, id) {
     if (!storedBytes(man)) return null;
     const dims = costDims(man), t = {};
+    const off = dims.moe ? expertsTotalBytes(dims) : 0;
+    const cache = dims.moe ? expertCacheBytes(dims, 1) : 0;
     for (const n of CONTEXTS.filter((c) => !man.n_pos || c <= man.n_pos)) {
-        for (const s of SNAPS) t[`${n}_${s}`] = modelBytes(dims, { nMax: n, snaps: s }) / GIB;
+        for (const s of SNAPS) t[`${n}_${s}`] = (modelBytes(dims, { nMax: n, snaps: s }) - off + cache) / GIB;
     }
+    if (off) MOE[id] = { cache: cache / GIB, off: off / GIB };
+    else delete MOE[id];
     return t;
 }
 
@@ -258,7 +314,7 @@ async function bring() {
     try {
         const source = await openSource(`hf:${id}:q8`);
         const man = await source.manifest();
-        const t = sizesOf(man);
+        const t = sizesOf(man, source.ref);
         if (!t) throw new Error('its files could not be sized');
         SIZES[source.ref] = t;
         const name = man.model.split('/').pop();
@@ -275,14 +331,152 @@ async function bring() {
             + 'Everyone who joins downloads their part of it from HuggingFace.'
             + (unverified ? `<p class="warn"><b>⚠ Not verified.</b> ${esc(UNVERIFIED)}</p>` : ''));
     } catch (err) {
-        const reasons = err.reasons ?? [err.message];
-        out(`<b>${esc(id)} cannot run here yet.</b><ul>${reasons.slice(0, 6).map((r) => `<li>${esc(r)}</li>`).join('')}</ul>`, true);
+        out(await refusal(id, err), true);
     } finally {
         $('check').disabled = false;
     }
 }
+// A model that cannot run: why, in one line (web/hf/verdict.js headline),
+// every reason folded away, and models that do run instead. Models this one
+// names as its base are offered first if a cheap check passes; then the
+// known-good ones closest in size.
+const RELATED_MS = 5000;
+async function refusal(id, err) {
+    const reasons = err.reasons ?? [err.message];
+    const v = err.verdict ?? { title: reasons[0] ?? err.message, detail: null };
+    const bases = baseModels(err.info?.tags).map((b) => b.id)
+        .filter((b, i, all) => b !== id && all.indexOf(b) === i).slice(0, 2);
+    const checked = await Promise.all(bases.map((b) => Promise.race([quickCheck(b),
+        new Promise((r) => setTimeout(() => r({ ok: false }), RELATED_MS))])));
+    const related = bases.map((b, i) => ({ b, r: checked[i] })).filter(({ r }) => r.ok)
+        .map(({ b, r }) => ({ id: b, name: b.split('/').pop(), params: r.info?.params ?? null }));
+    const picks = suggest({ id, params: err.info?.params ?? null, moe: isMoe(err.config), related }, KNOWN_GOOD, KNOWN_GOOD.length + 2);
+    const meta = (p) => [p.by === 'related' ? 'its base model' : p.by === 'named' ? 'named in its id' : '', paramsLabel(p), p.gib ? `${p.gib} GB` : '']
+        .filter(Boolean).join(' · ');
+    // "X can't run here yet (only published in FP8, …; architecture … not
+    // supported by the kernels)": the reasons in brackets, as one sentence.
+    const why = [v.title, v.also].filter(Boolean)
+        .map((t, i) => (i ? t : t.charAt(0).toLowerCase() + t.slice(1)).replace(/\.$/, '')).join('; ');
+    // The heading is the toggle: why on the left, "All N reasons ⌄" on the
+    // right, the full list opening underneath.
+    return `<details class="r-reasons"><summary><span class="r-head">`
+        + `<span class="r-title"><b>${esc(id.split('/').pop())} can't run here yet</b> <span class="r-why">(${esc(why)})</span></span>`
+        + (v.detail ? `<span class="r-detail">${esc(v.detail)}</span>` : '')
+        + `</span><span class="r-toggle">${reasons.length === 1 ? 'The reason' : `All ${reasons.length} reasons`}<i class="r-chev"></i></span></summary>`
+        + `<ul>${reasons.map((r) => `<li>${esc(r)}</li>`).join('')}</ul></details>`
+        + (picks.length ? `<p class="r-sub">Similar ones that run:</p><ul class="picks">${picks.map((p) =>
+            `<li><span class="p-name">${esc(p.name)}</span><span class="p-meta">${esc(meta(p))}</span>`
+            + `<button type="button" class="use" data-use="${esc(p.id)}">Use</button></li>`).join('')}</ul>` : '');
+}
+// Use: load that one instead.
+$('linkOut').addEventListener('click', (e) => {
+    const use = e.target.closest('[data-use]');
+    if (use) { $('link').value = use.dataset.use; bring(); }
+});
+
+// HuggingFace's own model list, one link per family these kernels run, so
+// people find a link to paste there (the list filters on model_type tags).
+$('browseChips').replaceChildren(...FAMILIES.filter((f) => !/experimental/.test(f.name)).map((f) =>
+    Object.assign(document.createElement('a'), { className: 'chip', textContent: f.name,
+        title: `Browse ${f.name} models on HuggingFace`,
+        href: browseUrl(f.types[0]), target: '_blank', rel: 'noopener noreferrer' })));
+
 $('check').addEventListener('click', bring);
-$('link').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); bring(); } });
+
+// Search as you type: a dropdown under the field, the known-good models
+// that match first (instant), then HuggingFace's own search by downloads.
+// Each result is badged from its listing's tags alone (verdict.js badge),
+// so a keystroke costs one request; picking one runs the full check. A
+// pasted link is checked at once.
+const SEARCH_MS = 200, SEARCH_MAX = 8;
+const KNOWN = new Set(KNOWN_GOOD.map((e) => e.id));
+const list = $('linkList');
+let searchTimer = 0, searchAbort = null, results = [], active = -1;
+
+const looksLikeLink = (text) => /huggingface\.co\//i.test(text) || /^hf:/.test(text);
+function closeList() {
+    list.hidden = true;
+    $('link').setAttribute('aria-expanded', 'false');
+    $('link').removeAttribute('aria-activedescendant');
+    active = -1;
+}
+function pick(i) {
+    const r = results[i];
+    if (!r) return;
+    $('link').value = r.id;
+    closeList();
+    bring();
+}
+function mark(i) {
+    active = i;
+    list.querySelectorAll('[role="option"]').forEach((el, j) => el.setAttribute('aria-selected', String(j === i)));
+    const el = list.children[i];
+    if (el) { $('link').setAttribute('aria-activedescendant', el.id); el.scrollIntoView({ block: 'nearest' }); }
+}
+function showList() {
+    if (!results.length) { closeList(); return; }
+    list.innerHTML = results.map((r, i) => {
+        const [owner, name] = r.id.split('/');
+        return `<li role="option" id="opt${i}" aria-selected="false" data-i="${i}">`
+            + `<span class="o-name"><span class="o-owner">${esc(owner)}/</span>${esc(name)}</span>`
+            + (r.meta ? `<span class="o-meta">${esc(r.meta)}</span>` : '')
+            + `<span class="badge ${r.badge.kind}"${r.badge.original ? ` title="Loads ${esc(r.badge.original)}"` : ''}>${esc(r.badge.label)}</span></li>`;
+    }).join('');
+    list.hidden = false;
+    $('link').setAttribute('aria-expanded', 'true');
+    active = -1;
+}
+async function search(q) {
+    searchAbort?.abort();
+    const local = matchKnown(q, KNOWN_GOOD).slice(0, 4).map((e) => ({ id: e.id, badge: badge(e, KNOWN),
+        meta: [paramsLabel(e), e.gib ? `${e.gib} GB` : ''].filter(Boolean).join(' · ') }));
+    results = local;
+    showList();
+    const ctl = searchAbort = new AbortController();
+    try {
+        const u = new URL('https://huggingface.co/api/models');
+        for (const [k, v] of [['search', q], ['pipeline_tag', 'text-generation'], ['sort', 'downloads'], ['limit', '20']])
+            u.searchParams.set(k, v);
+        const found = await (await fetch(u, { signal: ctl.signal })).json();
+        if (ctl !== searchAbort || $('link').value.trim() !== q) return;
+        const seen = new Set(local.map((r) => r.id));
+        const rank = { runs: 0, likely: 1, original: 2, no: 3 };
+        const more = (Array.isArray(found) ? found : []).filter((m) => m?.id && !seen.has(m.id))
+            .map((m) => ({ id: m.id, badge: badge({ id: m.id, tags: m.tags ?? [] }, KNOWN),
+                           meta: m.downloads ? `${countLabel(m.downloads)} downloads` : '' }))
+            // Ones that should run first, HuggingFace's order within each.
+            .map((r, i) => ({ r, i })).sort((a, b) => rank[a.r.badge.kind] - rank[b.r.badge.kind] || a.i - b.i)
+            .map(({ r }) => r);
+        results = [...local, ...more].slice(0, SEARCH_MAX);
+        showList();
+    } catch (e) {
+        if (e.name !== 'AbortError') console.info('create: search failed', e);
+    }
+}
+$('link').addEventListener('input', (e) => {
+    clearTimeout(searchTimer);
+    const q = $('link').value.trim();
+    if (e.inputType === 'insertFromPaste' && looksLikeLink(q)) { closeList(); bring(); return; }
+    if (q.length < 2 || looksLikeLink(q)) { searchAbort?.abort(); closeList(); return; }
+    searchTimer = setTimeout(() => search(q), SEARCH_MS);
+});
+$('link').addEventListener('keydown', (e) => {
+    const open = !list.hidden && results.length;
+    if (e.key === 'ArrowDown' && open) { e.preventDefault(); mark(Math.min(active + 1, results.length - 1)); }
+    else if (e.key === 'ArrowUp' && open) { e.preventDefault(); mark(Math.max(active - 1, 0)); }
+    else if (e.key === 'Escape' && open) { e.preventDefault(); closeList(); }
+    else if (e.key === 'Enter') {
+        e.preventDefault();
+        if (open && active >= 0) pick(active);
+        else { closeList(); bring(); }
+    }
+});
+// mousedown, not click: it lands before the field's blur closes the list.
+list.addEventListener('mousedown', (e) => {
+    const li = e.target.closest('[data-i]');
+    if (li) { e.preventDefault(); pick(Number(li.dataset.i)); }
+});
+$('link').addEventListener('blur', () => setTimeout(closeList, 0));
 // Offered only where the server takes it (MODEL_SOURCES). A server that does
 // not answer is an older one, or a dev setup with no route: not offered.
 (async () => {
@@ -309,7 +503,7 @@ $('link').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preven
     await Promise.all(offered.map(async (m) => {
         try {
             const man = await (await fetch(`${m.url.replace(/\/$/, '')}/manifest.json`)).json();
-            const t = sizesOf(man);
+            const t = sizesOf(man, m.id);
             if (t) SIZES[m.id] = t;
         } catch (err) {
             console.info(`create: no manifest for ${m.id}`, err);
@@ -345,7 +539,9 @@ function create() {
     // was a choice (web/room.js).
     // A model brought by link is named by its reference, percent-encoded.
     const model = isModelRef(state.model) ? encodeURIComponent(state.model) : state.model;
-    location.href = `/chat#mesh=${secret}${state.model !== LEGACY_MODEL ? `&model=${model}` : ''}`;
+    // A MoE model's joiners offload its experts (engine.js 'auto' mode).
+    location.href = `/chat#mesh=${secret}${state.model !== LEGACY_MODEL ? `&model=${model}` : ''}`
+        + (MOE[state.model] ? '&experts=auto' : '');
 }
 $('create').addEventListener('click', create);
 $('createMini').addEventListener('click', create);

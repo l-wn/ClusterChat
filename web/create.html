@@ -22,7 +22,7 @@
 -->
   <style>
     :root {
-      --seg-base: var(--ink); --seg-ctx: var(--signal); --seg-snap: #b48cf0;
+      --seg-base: var(--ink); --seg-ctx: var(--signal); --seg-snap: #b48cf0; --seg-cache: #1f8a7a;
       --r-lg: 14px;
     }
     * { box-sizing: border-box; }
@@ -76,7 +76,21 @@
     .choice:hover { border-color: var(--faint); }
     .bring { margin-top: 18px; display: flex; flex-direction: column; gap: 8px; }
     .bring label { font-weight: 600; font-size: 14px; }
-    .bring-row { display: flex; gap: 8px; }
+    .bring-row { display: flex; gap: 8px; position: relative; }
+    /* The search dropdown: under the field, over the page. */
+    .combo { position: absolute; z-index: 6; top: calc(100% + 4px); left: 0; right: 0; margin: 0; padding: 4px; list-style: none;
+      background: #fff; border: 1px solid var(--rule-strong); border-radius: 10px; box-shadow: 0 8px 24px rgba(11, 11, 12, .08);
+      max-height: 320px; overflow-y: auto; }
+    .combo li { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 7px; cursor: pointer; font-size: 13px; }
+    .combo li[aria-selected="true"], .combo li:hover { background: var(--signal-soft); }
+    .combo .o-name { flex: 1; min-width: 0; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .combo .o-owner { color: var(--muted); }
+    .combo .o-meta { color: var(--faint); font-size: 11px; white-space: nowrap; }
+    .combo .badge { flex: none; font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; white-space: nowrap; }
+    .combo .badge.runs { color: var(--ok); }
+    .combo .badge.likely { color: var(--signal-ink); }
+    .combo .badge.original { color: var(--muted); }
+    .combo .badge.no { color: var(--faint); }
     .bring-row input { flex: 1; min-width: 0; padding: 10px 12px; border: 1px solid var(--rule-strong); border-radius: 10px;
         background: #fff; color: inherit; font: inherit; font-size: 14px; }
     .bring-row input:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
@@ -84,14 +98,51 @@
         color: inherit; font: inherit; font-weight: 600; font-size: 14px; cursor: pointer; }
     .bring-row button:disabled { opacity: .6; cursor: default; }
     .bring-out { font-size: 13px; line-height: 1.45; color: var(--muted); }
-    .bring-out.bad { color: var(--err, #b42318); }
+    /* A model that cannot run: a plain outlined card, in the page's own lines. */
+    .bring-out.bad { --line: color-mix(in srgb, var(--signal) 32%, #fff); color: var(--ink-2);
+      border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+    .bring-out .r-title { display: block; }
+    .bring-out .r-title b { color: var(--signal-ink); font-weight: 500; }
+    .bring-out .r-why { font-size: 12px; color: var(--muted); }
+    .bring-out .r-detail { display: block; margin: 4px 0 0; color: var(--muted); }
+    .bring-out .r-reasons { margin: 0; }
+    .bring-out .r-reasons summary { list-style: none; cursor: pointer; display: flex; align-items: flex-start; gap: 12px; }
+    .bring-out .r-reasons summary::-webkit-details-marker { display: none; }
+    .bring-out .r-head { flex: 1; min-width: 0; }
+    .bring-out .r-toggle { flex: none; display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); white-space: nowrap; padding-top: 1px; }
+    .bring-out .r-reasons summary:hover .r-toggle { color: var(--signal-ink); }
+    .bring-out .r-chev { width: 6px; height: 6px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+      transform: translateY(-2px) rotate(45deg); transition: transform .2s var(--ease); }
+    .bring-out .r-reasons[open] .r-chev { transform: translateY(1px) rotate(-135deg); }
+    .bring-out .r-reasons ul { max-height: 220px; overflow: auto; overflow-wrap: anywhere; }
+    .bring-out .r-sub { margin: 12px 0 6px; font-weight: 500; color: var(--ink-2); }
+    /* One outlined list, rows split by a rule. */
+    /* Every model that runs, best match first; about three and a half rows
+       show, so the cut-off one says there is more to scroll. */
+    .bring-out .picks { list-style: none; padding: 0; margin: 0; border: 1px solid var(--line); border-radius: 8px;
+      max-height: 158px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+    .bring-out .picks li { display: flex; align-items: center; gap: 10px; padding: 8px 10px; }
+    .bring-out .picks li + li { border-top: 1px solid var(--line); }
+    .bring-out .p-name { font-weight: 500; color: var(--ink); min-width: 0; overflow-wrap: anywhere; }
+    .bring-out .p-meta { flex: 1; color: var(--muted); font-size: 12px; text-align: right; }
+    .bring-out .use { font: inherit; cursor: pointer; }
+    .bring-out .use { padding: 3px 12px; border: 1px solid var(--line); border-radius: 999px; background: transparent;
+      color: var(--signal-ink); font-weight: 500; }
+    .bring-out .use:hover { background: var(--signal-soft); border-color: var(--signal); }
+    /* Extra, not the main path: smaller and quieter than the input above. */
+    .browse { font-size: 11px; color: var(--muted); }
+    .browse .chips { display: flex; flex-wrap: wrap; gap: 4px; }
+    .browse .chip { padding: 1px 8px; border: 1px solid var(--rule); border-radius: 999px; background: transparent; line-height: 1.6;
+      color: var(--muted); text-decoration: none; }
+    .browse .chip:hover { border-color: var(--signal); color: var(--signal-ink); }
+    .browse .chip::after { content: " ↗"; color: var(--faint); }
     .bring-out ul { margin: 4px 0 0; padding-left: 18px; }
     .bring-out .warn { margin: 8px 0 0; padding: 8px 10px; border-radius: 8px; background: #fff7e6; color: #8a5a00;
         border: 1px solid #f0d28a; }
     .choice input { position: absolute; opacity: 0; pointer-events: none; }
     .choice:has(input:checked) { border-color: var(--signal); box-shadow: 0 0 0 3px var(--signal-soft); }
     .choice:has(input:focus-visible) { outline: 2px solid var(--signal); outline-offset: 3px; }
-    .choice .name { font-weight: 600; font-size: 17px; }
+    .choice .name { font-weight: 600; font-size: 17px; overflow-wrap: anywhere; }
     .choice .sub { color: var(--muted); font-size: 13px; line-height: 1.35; }
     .choice .info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
     .choice .price { margin-top: auto; font-family: var(--mono); font-size: 13px; color: var(--ink-2); text-align: right;
@@ -120,12 +171,19 @@
     .box .go { margin-top: auto; }
     .box .lend { margin-bottom: 32px; }
     .box .stack { height: 14px; }
-    .headline { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 6px; }
-    .box-name { white-space: nowrap; font-size: 26px; font-weight: 600; letter-spacing: -.01em; line-height: 1.1; }
+    /* The model's name on its own line, the number under it. A long name
+       (a HuggingFace repo's) wraps after its hyphens, shrinks a step or two
+       (create.js sets data-size by length), and breaks anywhere before it
+       would leave the box. */
+    .headline { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-bottom: 6px; }
+    .box-name { --name-scale: 1; display: block; max-width: 100%; font-size: max(15px, calc(var(--name-size, 26px) * var(--name-scale)));
+      font-weight: 600; letter-spacing: -.01em; line-height: 1.15; overflow-wrap: anywhere; text-wrap: balance; }
+    .box-name[data-size="m"] { --name-scale: .8; }
+    .box-name[data-size="s"] { --name-scale: .66; }
     .total { position: relative; display: flex; align-items: baseline; gap: 5px; flex: none; }
     .total .num { font-size: 52px; font-weight: 600; letter-spacing: -.03em; line-height: 1; font-variant-numeric: tabular-nums; display: inline-block; }
     .total .unit { font-size: 24px; font-weight: 600; color: var(--ink-2); }
-    .total .delta { position: absolute; right: 0; top: -26px; white-space: nowrap; font-family: var(--mono); font-size: 14px; font-weight: 500;
+    .total .delta { position: absolute; left: 100%; margin-left: 10px; top: 50%; translate: 0 -50%; white-space: nowrap; font-family: var(--mono); font-size: 14px; font-weight: 500;
       padding: 3px 9px; border-radius: 999px; background: var(--signal); color: #fff; opacity: 0; transform: translateY(6px); }
     .total .delta.down { background: var(--ok); }
     .total .delta.show { animation: pop 1.4s var(--ease); }
@@ -141,6 +199,10 @@
     .lines { list-style: none; padding: 0; margin: 14px 0 0; font-size: 14px; }
     .lines li { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-bottom: 1px solid var(--rule); }
     .lines li:last-child { border-bottom: 0; }
+    .lines li[hidden] { display: none; }
+    .seg-cache { background: var(--seg-cache); }
+    .lines li.off-gpu { color: var(--muted); border-top: 1px dashed var(--rule-strong); }
+    .lines li.off-gpu .dot { background: transparent; border: 1.5px dashed var(--faint); }
     .lines .dot { width: 9px; height: 9px; border-radius: 50%; flex: none; }
     .lines .what { flex: 1; color: var(--ink-2); }
     .lines .what small { color: var(--faint); margin-left: 4px; }
@@ -188,21 +250,23 @@
 
     /* Narrow: the box becomes a bar pinned to the bottom with the number. */
     .mini { display: none; }
-    @media (max-width: 1100px) { .box { padding: 30px 26px 24px; } .box-name { font-size: 21px; } .total .num { font-size: 40px; } .total .unit { font-size: 19px; } .layout { grid-template-columns: 340px minmax(0, 1fr); gap: 32px; } .choices.four { grid-template-columns: 1fr 1fr; } }
+    @media (max-width: 1100px) { .box { padding: 30px 26px 24px; } .box-name { --name-size: 21px; } .total .num { font-size: 40px; } .total .unit { font-size: 19px; } .layout { grid-template-columns: 340px minmax(0, 1fr); gap: 32px; } .choices.four { grid-template-columns: 1fr 1fr; } }
     @media (max-width: 820px) {
         .choices.two, .choices.four { grid-template-columns: 1fr; }
       .box { padding: 20px 18px; }
-      .box-name { font-size: 19px; }
+      .box-name { --name-size: 19px; }
       .total .num { font-size: 32px; }
       .total .unit { font-size: 16px; }
     }
     @media (max-width: 540px) {
-        .box { position: static; height: auto; border-right: 0; order: 2; } .page { padding-top: 24px; }
+        .layout { grid-template-columns: minmax(0, 1fr); }
+        .box { position: static; height: auto; min-height: 0; border-right: 0; order: 2; } .page { padding-top: 24px; }
       .choices.four { grid-template-columns: 1fr 1fr; }
       .mini { display: flex; position: fixed; left: 0; right: 0; bottom: 0; padding: 12px 20px; background: rgba(255,255,255,.92);
         backdrop-filter: blur(12px); border-top: 1px solid var(--rule); justify-content: space-between; align-items: center; z-index: 5; }
       .mini b { font-size: 22px; font-variant-numeric: tabular-nums; }
-      .mini span { color: var(--muted); font-size: 13px; display: block; }
+      .mini > div { min-width: 0; margin-right: 12px; }
+      .mini span { color: var(--muted); font-size: 13px; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     }
     @media (max-width: 560px) { .choices.two { grid-template-columns: 1fr; } }
     @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
@@ -230,11 +294,16 @@
         <span id="segBase" style="background: var(--seg-base)"></span>
         <span id="segCtx" style="background: var(--seg-ctx)"></span>
         <span id="segSnap" style="background: var(--seg-snap)"></span>
+        <span id="segCache" class="seg-cache"></span>
       </div></div>
       <ul class="lines" id="bdLines">
         <li><span class="dot" style="background: var(--seg-base)"></span><span class="what">Model</span><span class="gb" id="lnBase"></span></li>
         <li><span class="dot" style="background: var(--seg-ctx)"></span><span class="what">Chat length <small id="lnCtxL"></small></span><span class="gb" id="lnCtx"></span></li>
         <li><span class="dot" style="background: var(--seg-snap)"></span><span class="what">Shared prefixes <small id="lnSnapL"></small></span><span class="gb" id="lnSnap"></span></li>
+        <!-- A MoE model's routed experts: each person's GPU keeps a cache of
+             the ones in use, and the experts themselves wait in RAM or on disk. -->
+        <li id="liCache" hidden><span class="dot seg-cache"></span><span class="what">Expert cache <small>each person</small></span><span class="gb" id="lnCache"></span></li>
+        <li id="liExp" class="off-gpu" hidden><span class="dot"></span><span class="what">Experts, in RAM or on disk <small>shared out, not on graphics cards</small></span><span class="gb" id="lnExp"></span></li>
       </ul>
 
       <div class="lend">
@@ -259,9 +328,16 @@
             <label for="link">Or bring one from HuggingFace</label>
             <div class="bring-row">
               <input id="link" type="text" inputmode="url" spellcheck="false" autocomplete="off" autocapitalize="off"
-                     placeholder="huggingface.co/Qwen/Qwen2.5-7B-Instruct">
+                     placeholder="Search, or paste a link: Qwen3-30B…" role="combobox" aria-autocomplete="list"
+                     aria-expanded="false" aria-controls="linkList">
               <button id="check" type="button">Check</button>
+              <ul class="combo" id="linkList" role="listbox" aria-label="Models on HuggingFace" hidden></ul>
             </div>
+            <!-- The families these kernels run, each a link to its models on
+                 HuggingFace: a place to find a link to paste. -->
+            <nav class="browse" aria-label="Browse models that run, on HuggingFace">
+              <div class="chips" id="browseChips"></div>
+            </nav>
             <div class="bring-out" id="linkOut" aria-live="polite" hidden></div>
           </div>
         </div>

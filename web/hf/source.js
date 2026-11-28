@@ -10,6 +10,8 @@ import { Shards } from './safetensors.js';
 import { describe, textConfig, PLE_HASH } from './ingest.js';
 import { fileBytes } from './convert.js';
 import { tokenizerFacts, parseModelRef, httpRepo, reupload, modelRef } from './repo.js';
+import { checkConfig } from './config.js';
+import { headline, notChat, familyOf } from './verdict.js';
 
 // Bumped whenever a converted file's bytes would change for the same
 // checkpoint and dtype, so cached copies from an older converter are ignored.
@@ -101,7 +103,10 @@ export async function openModel(repo, { dtype = 'q8', model = repo.id, tokenizer
             await held.close?.();
             return;
         }
-        if (!cache || from !== 0 || to !== file.size) {
+        // `keep: false`: the caller stores the bytes itself (the OPFS expert
+        // store), and a second copy would double the disk an offloading
+        // peer needs (two 612 MiB files per Qwen3-30B block).
+        if (!cache || from !== 0 || to !== file.size || range.keep === false) {
             yield* fileBytes(shards, file, dtype, { from, to });
             return;
         }
@@ -147,11 +152,18 @@ export async function resolveModel(ref, { fetch: fetcher, token } = {}) {
         const hasWeights = info.files.some((f) => /^model[\w.-]*\.safetensors$/.test(f));
         const config = hasWeights && info.files.includes('config.json') ? await repo.json('config.json') : null;
         const copy = reupload({ id, files: info.files, tags: info.tags, library: info.library, config });
-        if (!copy) return { id, repo, dtype, redirect };
+        if (!copy) return { id, repo, dtype, redirect, info };
+        // A copy that leads nowhere is refused with everything else its
+        // config says too: "already quantized" alone hid that DeepSeek V4.1
+        // and Inkling 2 are new architectures. The quantization line itself
+        // is the copy's own reason, said once.
         const refuse = (why) => {
             const err = new Error(`${id} cannot be loaded: ${copy.why}, and ${why}`);
             err.permanent = true;
-            err.reasons = [err.message];
+            const more = config ? checkConfig(config).filter((r) => !r.startsWith('quantization_config')) : [];
+            err.reasons = [err.message, ...more];
+            Object.assign(err, { config, info,
+                verdict: headline({ id, config, copy, reasons: err.reasons, files: info.files }) });
             return err;
         };
         if (hop >= HOPS) throw refuse(`following its originals did not reach a readable model in ${HOPS} steps`);
@@ -179,6 +191,27 @@ export async function resolveModel(ref, { fetch: fetcher, token } = {}) {
     }
 }
 
+// Whether a repo looks runnable from its listing and config alone: safetensors
+// weights, not a copy, a chat model of a family these kernels run, and no
+// config reason against it. Two requests, no shard headers: cheap enough to
+// vet a suggestion (create.js). The full check (hfModel) still decides when
+// the person picks it.
+export async function quickCheck(id, { fetch: fetcher, token } = {}) {
+    try {
+        const info = await httpRepo(id, { fetch: fetcher, token }).info();
+        if (info.gated || info.private) return { ok: false, info };
+        if (!info.files.some((f) => /^model[\w.-]*\.safetensors$/.test(f)) || !info.files.includes('config.json'))
+            return { ok: false, info };
+        const config = await httpRepo(id, { revision: info.sha, fetch: fetcher, token, files: info.files }).json('config.json');
+        const type = config?.text_config?.model_type ?? config?.model_type;
+        const ok = Boolean(config) && !reupload({ id, files: info.files, tags: info.tags, library: info.library, config })
+            && !notChat({ config, files: info.files }) && familyOf(type) != null && checkConfig(config).length === 0;
+        return { ok, info, config };
+    } catch {
+        return { ok: false };
+    }
+}
+
 // The opened model behind an hf: weights reference, one per reference for the
 // life of the page. A reference without a revision is pinned to the commit
 // `main` names when it is first opened, so every file read afterwards is from
@@ -189,7 +222,7 @@ const opened = new Map();
 export function hfModel(ref, opts = {}) {
     if (!opened.has(ref)) {
         const p = (async () => {
-            const { id, repo, dtype, redirect } = await resolveModel(ref, opts);
+            const { id, repo, dtype, redirect, info } = await resolveModel(ref, opts);
             const model = await openModel(repo, { dtype, model: id });
             // The reference every peer of a mesh should be handed: the
             // original, at the commit that was opened.
@@ -198,6 +231,11 @@ export function hfModel(ref, opts = {}) {
                 const err = new Error(`${id} cannot run on these kernels: ${model.errors.join('; ')}`);
                 err.reasons = model.errors;
                 err.permanent = true;
+                // openModel read the config already (repo.json memoizes).
+                const config = await repo.json('config.json').catch(() => null);
+                Object.assign(err, { config, info,
+                    verdict: headline({ id, config, reasons: model.errors, files: info.files,
+                                        gated: false }) });
                 throw err;
             }
             return model;

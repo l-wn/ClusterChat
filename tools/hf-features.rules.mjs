@@ -15,6 +15,8 @@
 // The first rule that matches a reason claims it. Reasons no rule claims fall
 // to the repo's family (below) or are reported as unmapped.
 
+import { FAR, notChat } from '../web/hf/verdict.js';
+
 export const FEATURES = {
     // --- product: reaching the weights at all ---
     'resolve-base': { kind: 'product', effort: 'S', basis: 'dossier',
@@ -114,32 +116,9 @@ export const NEAR = new Set(['llama', 'qwen3', 'qwen3_moe', 'qwen3_next', 'qwen3
 // of (from their settings and tensor names; the reference code was read only
 // for the families in NEAR). One feature each; the notes say
 // which pieces are shared, which is where a kernel pays twice.
-export const FAR = {
-    gpt2: 'GPT-2: learned absolute positions, LayerNorm, GELU, biases everywhere, Conv1D weights stored transposed. Most of its downloads are automated tests.',
-    deepseek_v3: 'DeepSeek V3: multi-head latent attention (low-rank q and kv, a RoPE part and a no-position part), MoE with sigmoid scoring, grouped top-k and shared experts, YaRN.',
-    deepseek_v32: 'DeepSeek V3.2: V3 plus sparse attention selected by an indexer (index_topk), the idea the qwen4 QSA kernels implement.',
-    deepseek_v4: 'DeepSeek V4: the V3.2 design with a clamped SwiGLU (swiglu_limit).',
-    deepseek_v2: 'DeepSeek V2: latent attention and grouped MoE, the V3 kernels\' ancestor.',
-    glm_moe_dsa: 'GLM (MoE + sparse attention): the DeepSeek V3.2 design under another name.',
-    glm4_moe: 'GLM-4 MoE: grouped MoE with shared experts, QK-norm, partial RoPE.',
-    glm4_moe_lite: 'GLM-4 MoE Lite: latent attention and grouped MoE.',
-    gpt_oss: 'gpt-oss: MoE with top-4 routing and expert biases, attention sinks, alternating sliding-window layers, YaRN, a clamped SwiGLU.',
-    nemotron_h: 'Nemotron-H: Mamba state-space layers mixed with attention and MoE layers.',
-    gemma2: 'Gemma 2: (1 + weight) norms, scaled embeddings, logit soft-capping, alternating sliding-window layers, GELU.',
-    gemma3_text: 'Gemma 3: Gemma 2 with QK-norm in place of soft-capping and two RoPE bases.',
-    gemma4_text: 'Gemma 4: Gemma 3 plus optional MoE blocks and tied key/value projections.',
-    gemma4_unified_text: 'Gemma 4 (unified): as Gemma 4.',
-    phi3: 'Phi-3 / Phi-4: a Llama block with fused qkv and gate/up projections (a converter split), a SentencePiece-style tokenizer, and on some sizes a long-context RoPE variant.',
-    gpt_neox: 'GPT-NeoX (Pythia, StableLM): LayerNorm, GELU, fused qkv with biases, RoPE on a fraction of each head.',
-    opt: 'OPT: learned positions, LayerNorm, ReLU, biases. Mostly test traffic.',
-    bloom: 'BLOOM: ALiBi position biases, LayerNorm, GELU.',
-    mixtral: 'Mixtral: a Mistral block with the Mixtral MoE.',
-    falcon: 'Falcon: parallel attention and MLP, LayerNorm, fused qkv.',
-    olmo3: 'OLMo 3: alternating sliding-window layers with YaRN.',
-    ernie5_5_moe: 'ERNIE 5.5: latent attention, grouped MoE, attention sinks.',
-    mimo_v2: 'MiMo v2: grouped MoE with attention sinks.',
-    qwen4_exp_text: 'Qwen 4 (experimental): hyper-connections, the QSA indexer and the PLE table. The kernels exist on this branch; what is missing is converting it straight from HuggingFace (web/hf/ingest.js refuses it for now).',
-};
+// The far families' dossier lives with the page's verdicts (web/hf/verdict.js),
+// which show it under an `architecture` headline.
+export { FAR };
 
 // Families whose feature is smaller than "weeks of kernels".
 export const FAMILY_EFFORT = { qwen4_exp_text: 'M' };
@@ -156,14 +135,11 @@ export const isQuantized = (repo) =>
 // Not chat models, or not models: nothing to build for them.
 const TEST_RE = /tiny-random|tiny_random|-testing\/|internal-testing|\/tiny-|dummy|test-model/i;
 export function outOfScope(repo) {
-    const cfg = repo.config?.text_config ?? repo.config ?? {};
     if (TEST_RE.test(repo.id)) return 'a test fixture';
-    if (cfg.num_target_layers != null || cfg.dflash_config || cfg.draft_vocab_size != null) return 'a drafting head, not a model';
-    if (cfg.is_causal === false || /diffusion|llada|dream/i.test(repo.type)) return 'a diffusion language model';
-    if (['t5', 'bart', 'mt5', 'pegasus', 'marian', 'm2m_100', 'mbart', 'encoder-decoder', 'blenderbot'].includes(repo.type)
-        || cfg.is_encoder_decoder) return 'an encoder-decoder model';
     if (repo.detail === 'an adapter, not a model') return 'an adapter';
-    return null;
+    // The rest is the page's own rule (web/hf/verdict.js notChat), so the
+    // survey and the create page agree on what is not a chat model.
+    return notChat({ config: repo.config ?? { model_type: repo.type } });
 }
 
 const TABLE_KEYS = ['eos_token_id', 'hidden_size', 'qkv_bias', 'use_qk_norm', 'use_mrope', 'max_sequence_length', 'seq_length',

@@ -128,7 +128,9 @@ export function httpRepo(id, { revision = 'main', fetch: fetcher = globalThis.fe
             const j = await r.json();
             return { sha: j.sha, gated: Boolean(j.gated), private: Boolean(j.private),
                      files: (j.siblings ?? []).map((s) => s.rfilename),
-                     tags: j.tags ?? [], library: j.library_name ?? null };
+                     tags: j.tags ?? [], library: j.library_name ?? null,
+                     // Parameter count, for sizing suggestions (verdict.js).
+                     params: j.safetensors?.total ?? j.gguf?.total ?? null };
         },
 
         // Each small file is fetched once: the config and the tokenizer are

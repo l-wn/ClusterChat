@@ -558,13 +558,15 @@ export async function loadFile(baseUrl, filename, onBytes,
 // the manifest — is required: this path never buffers, so it cannot fall back
 // to a whole-body GET.
 export async function loadFileInto(baseUrl, filename, sink,
-                                   { bytes, from = 0, onBytes, stallMs, retries } = {}) {
+                                   { bytes, from = 0, onBytes, stallMs, retries, keep = true } = {}) {
     const url = `${baseUrl}/${filename}`;
     if (!(bytes > 0)) throw new Error(`${filename}: loadFileInto needs the manifest size`);
     let done = from;
     if (isSource(baseUrl)) {
         const source = await openSource(baseUrl);
-        for await (const chunk of source.file(filename, { from, to: bytes })) {
+        // `keep: false`: the caller keeps its own copy (the OPFS expert
+        // store), so a converting source need not cache the file too.
+        for await (const chunk of source.file(filename, { from, to: bytes, keep })) {
             const n = chunk.byteLength;
             await sink(done, chunk);
             done += n;

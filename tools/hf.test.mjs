@@ -22,7 +22,8 @@ import { createServer } from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { parseModelRef, setHub, setToken, httpRepo } from '../web/hf/repo.js';
 import * as tokenizer from '../web/model/tokenizer.js';
-import { openModel, hfModel, CONVERT_VERSION } from '../web/hf/source.js';
+import { openModel, hfModel, quickCheck, CONVERT_VERSION } from '../web/hf/source.js';
+import { headline, suggest, notChat, formatOf, paramsLabel, badge, matchKnown, countLabel } from '../web/hf/verdict.js';
 import { diskCache } from '../cli/hf-cache.js';
 import { evictions } from '../web/hf/cache-policy.js';
 import { quantizeQ8 } from '../web/hf/convert.js';
@@ -427,8 +428,16 @@ console.log('over HTTP');
     fs.cpSync(fixtures.llama, copies.mlx, { recursive: true });
     fs.writeFileSync(path.join(copies.mlx, 'config.json'), JSON.stringify({
         ...JSON.parse(fs.readFileSync(path.join(fixtures.llama, 'config.json'), 'utf8')), quantization: { bits: 4, group_size: 64 } }));
+    // Inkling-like: quantized safetensors of an architecture the kernels do
+    // not have, published with no original to follow.
+    copies.newArch = path.join(tmp, 'new-arch');
+    fs.cpSync(fixtures.llama, copies.newArch, { recursive: true });
+    fs.writeFileSync(path.join(copies.newArch, 'config.json'), JSON.stringify({
+        ...JSON.parse(fs.readFileSync(path.join(fixtures.llama, 'config.json'), 'utf8')),
+        model_type: 'inkling2_loop', loop_passes: 3, quantization_config: { quant_method: 'modelopt', quant_algo: 'NVFP4' } }));
     const h = await hub({
         'test/llama': { dir: fixtures.llama },
+        'test/new-arch-NVFP4': { dir: copies.newArch },
         'test/moe': { dir: fixtures['qwen3-moe'] },
         'test/gated': { dir: fixtures.llama, gated: true },
         'test/bad': { dir: path.join(tmp, 'biased') },
@@ -542,6 +551,29 @@ console.log('over HTTP');
         await refuse('hf:test/tuned-GGUF', /only GGUF.*does not exist|names no original/, 'a fine-tune is not followed to the model it was tuned from');
         await refuse('hf:test/orphan', /only GGUF.*names no original/, 'a copy with no original is refused');
         await refuse('hf:test/a-GGUF', /did not reach a readable model in 3 steps/, 'a chain of copies ends');
+
+        console.log('refusals carry a verdict');
+        const caught = (ref) => hfModel(ref).then(() => null, (e) => e);
+        const orphanArch = await caught('hf:test/new-arch-NVFP4');
+        ok('a copy with no original still lists what its config says',
+            orphanArch.reasons.length > 1 && /names no original|does not exist/.test(orphanArch.reasons[0])
+            && orphanArch.reasons.some((r) => /loop_passes/.test(r))
+            && !orphanArch.reasons.slice(1).some((r) => /quantization_config/.test(r)), orphanArch.reasons.join(' | '));
+        ok('and its headline names the format, and that the architecture is new too',
+            orphanArch.verdict.kind === 'format' && /in NVFP4/.test(orphanArch.verdict.title)
+            && /inkling2_loop.*not supported/.test(orphanArch.verdict.also), JSON.stringify(orphanArch.verdict));
+        const gguf = await caught('hf:test/orphan');
+        ok('a GGUF-only copy with no original reads as a format', gguf.verdict.kind === 'format'
+            && /as GGUF/.test(gguf.verdict.title), JSON.stringify(gguf.verdict));
+        const bad = await caught('hf:test/bad');
+        ok('a known family with a setting the kernels lack is a variant', bad.verdict.kind === 'variant'
+            && /Llama/.test(bad.verdict.title) && bad.info?.files?.length > 0, JSON.stringify(bad.verdict));
+        ok('the cheap check passes a model that runs', (await quickCheck('test/llama')).ok === true);
+        const qc = {};
+        for (const r of ['test/llama-GGUF', 'test/new-arch-NVFP4', 'test/missing']) qc[r] = (await quickCheck(r)).ok;
+        ok('and not a copy, a model the config refuses, or one that is not there', !Object.values(qc).some(Boolean), JSON.stringify(qc));
+        ok('it cannot see the tensors: a bad bias passes it, and Use runs the full check',
+            (await quickCheck('test/bad')).ok === true);
         await refuse('hf:test/gated-GGUF', /access token/, 'a copy of a gated model says the original needs a token');
 
         console.log('access tokens');
@@ -570,6 +602,19 @@ console.log('over HTTP');
             { dtype: 'q8' });
         ok('a token passed to one repo opens it without the global one', gated.errors.length === 0
             && sha(await gated.buffer('block_00.bin')) === want.files['block_00.bin']);
+
+        // A caller that stores the bytes itself (the OPFS expert store) asks
+        // for no cached copy: one file on disk, not two.
+        const made = [];
+        const spy = { open: async () => null, create: async (key, name) => { made.push(name);
+            return { write: async () => {}, close: async () => {}, abort: async () => {} }; } };
+        const li = await httpRepo('test/llama').info();
+        const cached = await openModel(httpRepo('test/llama', { revision: li.sha, files: li.files }), { cache: spy });
+        const size = cached.files['block_00.bin'].size;
+        for await (const _ of cached.stream('block_00.bin', { from: 0, to: size, keep: false })) { /* drain */ }
+        ok('keep: false streams a whole file without caching it', made.length === 0, made.join(','));
+        for await (const _ of cached.stream('block_00.bin', { from: 0, to: size })) { /* drain */ }
+        ok('and by default a whole file is cached', made.length === 1 && made[0] === 'block_00.bin', made.join(','));
 
         // One block costs that block's tensors, not the checkpoint.
         const fresh = await openModel(httpRepo('test/llama', { revision: 'c0ffee' }), { dtype: 'q8' });
@@ -633,6 +678,61 @@ console.log('over HTTP');
         setHub(null);
         await h.close();
     }
+}
+
+console.log('verdicts: what a refusal says, and what to offer instead');
+{
+    const eq = (name, got, want) => ok(name, JSON.stringify(got) === JSON.stringify(want),
+        `got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
+    const llama = { model_type: 'llama' };
+    eq('gated comes first', headline({ config: llama, reasons: ['the repository is gated or private; reading it needs a HuggingFace access token'] }).kind, 'access');
+    const drafter = headline({ config: { model_type: 'qwen3', num_hidden_layers: 5, num_target_layers: 36, block_size: 7 },
+                               reasons: ['config sets block_size (7)'] });
+    ok('a drafting head that calls itself qwen3 is not a chat model', drafter.kind === 'not-chat'
+        && /drafting head/.test(drafter.title) && /model it was made for/.test(drafter.detail), JSON.stringify(drafter));
+    const arch = headline({ config: { model_type: 'deepseek_v4' }, reasons: ['x'] });
+    ok('an unknown family is a new architecture, with its dossier', arch.kind === 'architecture'
+        && /deepseek_v4/.test(arch.title) && /clamped SwiGLU/.test(arch.detail), JSON.stringify(arch));
+    const composite = headline({ config: { model_type: 'x_vl', text_config: { model_type: 'mystery_text' } }, reasons: ['x'] });
+    ok('a composite config is judged by its text model', composite.kind === 'architecture' && /mystery_text/.test(composite.title));
+    eq('an adapter repo has no config, only adapter_config.json', notChat({ files: ['adapter_config.json'] }), 'an adapter (LoRA) for another model');
+    eq('encoder-decoders are not chat models', notChat({ config: { model_type: 't5' } }), 'an encoder-decoder model');
+    eq('MLX quantization reads as bits', formatOf({ quantization: { bits: 4 } }), '4-bit MLX');
+    eq('quant_algo before quant_method', formatOf({ quantization_config: { quant_method: 'modelopt', quant_algo: 'nvfp4' } }), 'NVFP4');
+
+    const list = [
+        { id: 'a/small', name: 'small', params: 0.6e9 },
+        { id: 'a/mid', name: 'mid', params: 4e9 },
+        { id: 'a/moe', name: 'moe', params: 30e9, active: 3e9 },
+        { id: 'a/big', name: 'big', params: 32e9 },
+        { id: 'a/huge', name: 'huge', params: 80e9, active: 3e9 },
+    ];
+    eq('the closest sizes, on a log scale', suggest({ id: 'x/y', params: 5e9 }, list).map((p) => p.id), ['a/mid', 'a/big', 'a/small']);
+    eq('a MoE model is offered MoE models first', suggest({ id: 'x/y', params: 35e9, moe: true }, list, 2).map((p) => p.id), ['a/moe', 'a/huge']);
+    eq('the failed model itself is never offered', suggest({ id: 'a/mid', params: 4e9 }, list, 1).map((p) => p.id), ['a/small']);
+    const withRel = suggest({ id: 'x/y', params: 4e9, related: [{ id: 'org/base', name: 'base' }] }, list);
+    ok('related models come first, marked, and the list stays at 3',
+        withRel.length === 3 && withRel[0].id === 'org/base' && withRel[0].by === 'related' && withRel[1].by === 'size');
+    eq('with no size known, the list\'s own order', suggest({ id: 'x/y' }, list, 2).map((p) => p.id), ['a/small', 'a/mid']);
+    const kg = [{ id: 'Q/Qwen3-4B', name: 'Qwen3-4B', params: 4e9 }, { id: 'Q/Qwen3-4B-Instruct-2507', name: 'Qwen3-4B-Instruct-2507', params: 4e9 },
+                { id: 'Q/Qwen3-1.7B', name: 'Qwen3-1.7B', params: 1.7e9 }];
+    const drafted = suggest({ id: 'deepseek-ai/dspark_qwen3_4b_block7', params: 1.7e9 }, kg);
+    ok('a model the id names comes before sizes: a drafter gets the model it was made for',
+        drafted[0].id === 'Q/Qwen3-4B' && drafted[0].by === 'named' && drafted[1].id === 'Q/Qwen3-1.7B', JSON.stringify(drafted));
+    eq('the longest name it spells out wins', suggest({ id: 'x/Qwen3-4B-Instruct-2507-AWQ' }, kg, 1).map((p) => p.id), ['Q/Qwen3-4B-Instruct-2507']);
+    const known = new Set(['Q/Qwen3-4B']);
+    eq('search badges, from tags alone', [
+        badge({ id: 'Q/Qwen3-4B' }, known).kind,
+        badge({ id: 'Q/Qwen3-30B-A3B', tags: ['safetensors', 'qwen3_moe'] }, known).kind,
+        badge({ id: 'Q/X-FP8', tags: ['safetensors', 'qwen3_moe', 'fp8', 'base_model:quantized:Q/X'] }, known).original,
+        badge({ id: 'u/X-GGUF', tags: ['gguf', 'qwen3'] }, known).kind,
+        badge({ id: 'd/V3', tags: ['safetensors', 'deepseek_v3'] }, known).kind,
+        badge({ id: 'd/V3-FP8', tags: ['safetensors', 'deepseek_v3', 'fp8', 'base_model:quantized:d/V3'] }, known).kind,
+    ], ['runs', 'likely', 'Q/X', 'no', 'no', 'no']);
+    eq('typed words match known-good ids, any case or separator',
+        matchKnown('qwen3 30b', [{ id: 'Q/Qwen3-30B-A3B' }, { id: 'Q/Qwen3-4B' }, { id: 'Q/Qwen2.5-30B' }]).map((e) => e.id), ['Q/Qwen3-30B-A3B']);
+    eq('download counts', [countLabel(1_120_000), countLabel(90_400), countLabel(980), countLabel(0)], ['1.1M', '90K', '980', '']);
+    eq('labels', [paramsLabel(list[0]), paramsLabel(list[2]), paramsLabel({ params: 15e9 })], ['0.6B', '30B · 3B active', '15B']);
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

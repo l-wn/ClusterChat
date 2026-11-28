@@ -492,6 +492,30 @@ export function offloadBlockBytes(d, opts = {}) {
     return blockBytes(d, opts) - expertFileBytes(d, opts.index ?? null);
 }
 
+// The least VRAM an offloading peer's expert store can work with when it
+// holds `nLayers` MoE layers (experts.js build(), shared layout): P slots per
+// layer with P >= K (one decode row's experts) and P * nLayers >= nExp (the
+// region aliases the pools), so P = max(K, ceil(nExp / nLayers)), each slot
+// one expert. A slot is priced at the
+// expert file's bytes per expert, which its 4 KiB-aligned records make a
+// little over the GPU slice: an upper bound. 0 on a dense model.
+export function expertCacheBytes(d, nLayers = 1) {
+    const m = d.moe;
+    if (!m || nLayers <= 0) return 0;
+    let file = 0;
+    for (let i = 0; i < d.n_layer; i++) file = Math.max(file, expertFileBytes(d, i));
+    const perExpert = file / m.nExp;
+    return Math.max(m.K, Math.ceil(m.nExp / nLayers)) * nLayers * perExpert;
+}
+
+// The routed experts' share of the whole model: what an offloading cluster
+// keeps in RAM or on disk instead of on its graphics cards.
+export function expertsTotalBytes(d) {
+    let n = 0;
+    for (let i = 0; i < d.n_layer; i++) n += expertFileBytes(d, i);
+    return n;
+}
+
 // What holding the MTP draft head costs, apart from its scratch: its file,
 // and its layer's K and V laid out as one more KV pool layer.
 export function mtpBytes(d, { nMax = DEFAULT_CTX, slots = SLOTS } = {}) {
@@ -522,12 +546,20 @@ export function endBytes(d, end) {
 // plus each block's chat memory at the cluster's context window `nMax`,
 // priced as the create page prices the whole model (modelBytes()). Null when
 // the manifest has no stored sizes.
-export function positionBytes(manifest, { nMax, sessions, snaps } = {}) {
+//
+// `offload`: the cluster's peers keep a MoE model's routed experts in RAM or
+// on disk (an `&experts=` link), so a MoE block is priced as the engine
+// claims it: without its experts file, plus K slots of expert cache (the
+// share engine.js #capacity reserves per block). Dense models are unchanged.
+export function positionBytes(manifest, { nMax, sessions, snaps, offload = false } = {}) {
     if (!storedBytes(manifest)) return null;
     const d = { ...costDims(manifest), n_pos: manifest.n_pos };
     const opts = { nMax, ...(sessions && { sessions }), ...(snaps && { snaps }) };
+    const slots = offload && d.moe ? expertCacheBytes(d, 1) * d.moe.K / d.moe.nExp : 0;
+    const block = (i) => (slots && d.moe.layers.has(i)
+        ? offloadBlockBytes(d, { ...opts, index: i }) + slots : blockBytes(d, { ...opts, index: i }));
     return [endBytes(d, 'embed'),
-        ...Array.from({ length: d.n_layer }, (_, i) => blockBytes(d, { ...opts, index: i })),
+        ...Array.from({ length: d.n_layer }, (_, i) => block(i)),
         endBytes(d, 'head') + mtpBytes(d, opts)];
 }
 

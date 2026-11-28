@@ -24,7 +24,7 @@ import { smokeForward } from './dev/smoke.js';
 import { ContextFullError } from './errors.js';
 import { Mesh } from './net.js';
 import { makeRouter, makeConversation, T_MAX } from './route.js';
-import { blockBytes, offloadBlockBytes, endBytes, mtpBytes, floorBlocks, positions, blockRange,
+import { blockBytes, offloadBlockBytes, expertCacheBytes, expertFileBytes, endBytes, mtpBytes, floorBlocks, positions, blockRange,
          describeRange, DEFAULT_CTX, SLOTS,
          SESSIONS, SNAP_SLOTS, runnerSessions, runnerSnaps, runnerCtx } from './split.js';
 
@@ -69,14 +69,27 @@ const keepChunk = (samples, a) => samples.push({ kind: 'prefill', n: a.n, rt: a.
 // the only choice on a dense model), or the offload mode with its two budgets
 // in bytes. `ramBytes` is a pledge: mode 'ram' refuses to park past it
 // (experts.js), and in mode 'disk' it funds the T1 cache instead.
+//
+// Mode 'auto' (what a MoE cluster's invite links ask for, web/room.js) is
+// resolved per claim in #fill: 'ram' when the claimed layers' expert files
+// fit the RAM pledge, else 'disk'. A null `vramBytes` means "size it to the
+// claim": at least EXPERT_VRAM, and never under the store's floor for the
+// layers held (split.js expertCacheBytes), which a fixed default can miss —
+// Flash-Next's floor is ~2.5 GiB.
+const EXPERT_VRAM = 2 ** 30;
+
+// What an offloading tab with no VRAM limit set claims for. It cannot grow
+// afterwards (#growClaim), so its first claim is its whole holding; a limit
+// on the page or ?gb= replaces this.
+const OFFLOAD_DEFAULT_BYTES = 4 * 2 ** 30;
 function offloadOpts(experts) {
     if (!experts || !experts.mode || experts.mode === 'resident') return null;
-    if (experts.mode !== 'ram' && experts.mode !== 'disk') {
-        throw new Error(`experts mode '${experts.mode}': resident, ram or disk`);
+    if (!['ram', 'disk', 'auto'].includes(experts.mode)) {
+        throw new Error(`experts mode '${experts.mode}': resident, ram, disk or auto`);
     }
-    return { mode: experts.mode,
+    return { mode: experts.mode, want: experts.mode,
              ramBytes: experts.ramBytes ?? 4 * 2 ** 30,
-             vramBytes: experts.vramBytes ?? 2 ** 30,
+             vramBytes: experts.vramBytes ?? null,
              readers: experts.readers };
 }
 
@@ -327,8 +340,14 @@ export class Engine {
             await this.#selfCheck(device);
 
             this.#emit('progress', { text: 'asking for a range of blocks…' });
+            // An offloading tab never grows (#growClaim), so without ?gb= or
+            // ?blocks= its first claim must already be its whole budget: the
+            // page's VRAM limit, else OFFLOAD_DEFAULT_BYTES. Without this it
+            // claimed the minimum, one block, and stayed there.
+            const budget = vram ?? (this.#offload && blocks == null
+                ? (Number.isFinite(this.#vramLimit) ? this.#vramLimit : OFFLOAD_DEFAULT_BYTES) : undefined);
             const cap = at ? at[1] - at[0]
-                : this.#capacity(d, net, { blocks, vram, floor, sessions, slots,
+                : this.#capacity(d, net, { blocks, vram: budget, floor, sessions, slots,
                                            snaps: snapSlots, ctx: this.ctxMax });
             const range = await net.claim(cap, at);
             if (!range) {
@@ -444,12 +463,19 @@ export class Engine {
             // An offloading peer reserves the store's pools and region once
             // (plus a coalescing-wide scratch), and each MoE block then costs
             // its resident price minus the experts file the store parks.
+            // A store sized to the claim (no ?expertVram=) is priced as
+            // its one-layer floor (nExp slots) up front plus K slots per MoE
+            // block: nExp + K * n >= max(K, ceil(nExp / n)) * n, the slots
+            // the store takes, whatever n turns out to be.
             const off = this.#offload;
+            const auto = off && off.vramBytes == null;
+            const cache1 = auto ? expertCacheBytes(d, 1) : 0;
             const fixed = scratchBytes(d, off ? COALESCE_WINDOW * T_MAX : T_MAX, ctx)
                 + (this.#batch ? segScratchBytes(d, GEMV_ROWS_MAX) : 0)
                 + Math.max(endBytes(d, 'embed'), endBytes(d, 'head'))
-                + (off ? off.vramBytes : 0);
-            const per = (off ? offloadBlockBytes : blockBytes)(d, { nMax: ctx, sessions, slots, snaps });
+                + (off ? off.vramBytes ?? Math.max(EXPERT_VRAM, cache1) : 0);
+            const per = (off ? offloadBlockBytes : blockBytes)(d, { nMax: ctx, sessions, slots, snaps })
+                + (auto ? cache1 * d.moe.K / d.moe.nExp * d.moe.layers.size / d.n_layer : 0);
             return clamp((vram - fixed) / per);
         }
         return clamp(floor ?? floorBlocks(d, N));
@@ -503,8 +529,16 @@ export class Engine {
             }
             if (layers.length) {
                 const o = this.#offload;
+                if (o.want === 'auto') {
+                    const parked = layers.reduce((n, l) => n + expertFileBytes(d, l + blockLo), 0);
+                    o.mode = parked <= o.ramBytes ? 'ram' : 'disk';
+                }
+                // Sized to the claim unless the URL set it; the selection
+                // buffer (rows × K ids) comes out of the same budget.
+                const vramBytes = o.vramBytes ?? Math.max(EXPERT_VRAM,
+                    expertCacheBytes(d, layers.length)) + tMax * d.moe.K * 4;
                 store = makeExpertStore(device, d, {
-                    layers, descs, mode: o.mode, vramBytes: o.vramBytes,
+                    layers, descs, mode: o.mode, vramBytes,
                     ramBytes: o.ramBytes, rows: tMax,
                     // In disk mode the RAM pledge funds the T1 cache; the
                     // reader arrives after the first layer's ingest.
@@ -525,13 +559,18 @@ export class Engine {
             const what = describeRange(p, p + 1, L);
             // This piece's own share, like a growth step's (#loadForGrowth),
             // so the percentage and the MiB beside it describe the same file.
-            const step = (b, t) => {
+            // A MoE block under offload is two files: the block's own
+            // (attention, router, shared parts), then its routed experts
+            // into the store, labelled apart so it does not read as the
+            // same block downloading twice.
+            const progress = (label) => (b, t) => {
                 this.#emit('progress', {
-                    text: t ? `${what}: ${(b / 2 ** 20).toFixed(0)}/${(t / 2 ** 20).toFixed(0)} MiB`
-                            : `fetching ${what}…`,
+                    text: t ? `${label}: ${(b / 2 ** 20).toFixed(0)}/${(t / 2 ** 20).toFixed(0)} MiB`
+                            : `fetching ${label}…`,
                     fraction: t ? b / t : 0,
                 });
             };
+            const step = progress(what);
             step(0, 0);
 
             const weights = await this.#load(device, d, p, step);
@@ -540,7 +579,7 @@ export class Engine {
             // An offloaded block's expert records go to the store, not the
             // GPU (#load fetched the block with `experts: false`).
             if (store?.held(p - 1 - blockLo)) {
-                await this.#takeExperts(store, p - 1, p - 1 - blockLo, step);
+                await this.#takeExperts(store, p - 1, p - 1 - blockLo, progress(`${what} · experts`));
                 if (this.#runner !== runner) throw new Error('the GPU was lost while downloading');
             }
             runner.append(weights);
