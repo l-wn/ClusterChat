@@ -86,6 +86,9 @@ function capacityTable(engine, cache) {
     try { out[UNLIMITED] = engine.capacityFor(Infinity); } catch { out[UNLIMITED] = 0; }
     cache.at = now;
     cache.table = out;
+    // Priced with the table and as rarely: it does not move at all while the
+    // cluster's settings stand.
+    try { cache.offload = engine.offloadCosts(); } catch { cache.offload = null; }
     return out;
 }
 
@@ -158,6 +161,9 @@ function snapshot(engine, convIds, cache) {
         congestion: engine.congestion,
         share: engine.share,
         capacity: capacityTable(engine, cache),
+        // What a claim costs a tab that offloads a MoE model's experts,
+        // which the table above cannot say: it is priced resident.
+        offloadCost: engine.manifest ? cache.offload ?? null : null,
     };
 }
 

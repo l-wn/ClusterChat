@@ -216,6 +216,8 @@
         </div>
         <div class="lend-scale"><span>1 GB</span><span>No limit</span></div>
         <input id="vramlimit" type="text" hidden autocomplete="off">
+        <!-- A MoE cluster's per-person rows (moe-settings.js), for a tab that lends. -->
+        <div class="moe-rows drawer-moe" id="moeDrawer" hidden></div>
 
         <div class="lend-actions">
           <button id="lendApply" class="primary" hidden disabled>Apply &middot; reloads the tab</button>
@@ -364,6 +366,12 @@
           </div>
         </div>
         <p class="setup-caption" id="previewCaption"></p>
+        <!-- A MoE cluster only (welcome.js): its per-person settings, as rows
+             built by moe-settings.js. Closed until asked for. -->
+        <details class="setup-adv" id="moeAdv" hidden>
+          <summary>Advanced</summary>
+          <div class="moe-rows" id="moeRows"></div>
+        </details>
       </section>
 
       <button id="welcomeYes" class="primary setup-go" autocomplete="off">Join and chat</button>

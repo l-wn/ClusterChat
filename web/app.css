@@ -677,6 +677,35 @@ body.chats-docked { padding-left: var(--side); }
 .setup-caption { margin: 14px 0 0; min-height: 1.4em; font-size: var(--t-xs); color: var(--muted); }
 .preview-bar + .lend-row { margin-top: 20px; }
 
+/* A MoE cluster's per-person settings (moe-settings.js): a list of rows,
+   name, control, value. On the join screen they sit under Advanced. */
+.setup-adv { margin-top: 14px; border-top: 1px solid var(--rule); padding-top: 12px; }
+.setup-adv summary { cursor: pointer; list-style: none; display: inline-flex; align-items: center; gap: 7px;
+  font-size: var(--t-xs); font-weight: 500; color: var(--muted); }
+.setup-adv summary::-webkit-details-marker { display: none; }
+.setup-adv summary::before { content: ""; width: 6px; height: 6px; border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor; transform: translateY(-1px) rotate(-45deg); transition: transform .15s var(--ease); }
+.setup-adv[open] summary::before { transform: translateY(-2px) rotate(45deg); }
+.setup-adv summary:hover { color: var(--ink); }
+.setup-adv .moe-rows { margin-top: 6px; }
+.moe-row { display: grid; grid-template-columns: 96px minmax(0, 1fr) 104px; align-items: center; gap: 12px;
+  padding: 10px 0; font-size: var(--t-xs); color: var(--ink-2); }
+.moe-row + .moe-row { border-top: 1px solid var(--rule); }
+.moe-row input[type=range] { width: 100%; accent-color: var(--signal); }
+.moe-val { font: 500 var(--t-xs)/1.2 var(--mono); color: var(--ink); text-align: right; white-space: nowrap; }
+.moe-note { grid-column: 1 / -1; margin: -4px 0 0; text-align: right; font-size: 11px; color: var(--faint); white-space: nowrap; }
+/* On the join screen the note sits inside the row, under a figure moved up
+   to make room, so the card keeps its size whichever is picked. */
+.setup-adv .moe-row { position: relative; }
+.setup-adv .moe-note { position: absolute; right: 0; bottom: 9px; margin: 0; font-size: 10px; line-height: 1; }
+.setup-adv .moe-row.noted .moe-val { transform: translateY(-7px); }
+.moe-seg { display: inline-flex; justify-self: start; border: 1px solid var(--rule-strong); border-radius: 8px; overflow: hidden; }
+.moe-seg button { font: inherit; font-weight: 500; padding: 5px 10px; border: 0; background: none; color: var(--ink-2); cursor: pointer; }
+.moe-seg button + button { border-left: 1px solid var(--rule-strong); }
+.moe-seg button.on { background: var(--ink); color: #fff; }
+.moe-seg button:focus-visible { outline: 2px solid var(--signal); outline-offset: -2px; }
+.drawer-moe { margin-top: 18px; border-top: 1px solid var(--rule); }
+
 /* The lending slider. */
 .lend-bar {
   position: relative;

@@ -25,6 +25,7 @@
 import { makeBufferedArray, unpackError } from './serve-protocol.js';
 import { installRtcHost } from './rtc-host.js';
 import { source as tokenizerSource } from './model/tokenizer.js';
+import { OFFLOAD_DEFAULT_BYTES } from './split.js';
 
 // A snapshot before the worker has sent one. Every field reads as "nothing
 // yet", which is what the page showed before connect() resolved anyway.
@@ -293,12 +294,37 @@ export class EngineClient {
     // past them meaning no limit (web/lend.js, whose `value` reads Infinity
     // there), which is every value this is ever asked for; the last entry is
     // that stop.
-    capacityFor(bytes) {
+    //
+    // `experts` is what serve() will be given. A tab that offloads a MoE
+    // model's experts claims once, for its whole limit, by another sum than
+    // the table's (which prices the experts on the GPU), so that case is
+    // worked out here from the two sums the worker sent (engine.js
+    // offloadCosts), as engine.js #capacity does.
+    capacityFor(bytes, experts = undefined) {
+        const cost = this.claimCostFor(experts);
+        if (cost) {
+            const net = this.snap.net;
+            if (!net?.positions || !(bytes > 0)) return 0;
+            const budget = Number.isFinite(bytes) ? bytes : OFFLOAD_DEFAULT_BYTES;
+            const n = Math.max(0, Math.min(Math.floor((budget - cost.fixed) / cost.per) || 0, net.positions));
+            return n >= Math.max(1, net.minBlocks || 1) ? n : 0;
+        }
         const table = this.snap.capacity;
         if (!table) return 0;
         if (!Number.isFinite(bytes)) return table[table.length - 1] ?? 0;
         const gb = Math.round(bytes / 2 ** 30);
         return table[Math.min(Math.max(gb, 0), table.length - 2)] ?? 0;
+    }
+
+    // What a claim costs a tab given `experts`: `fixed` bytes whatever it
+    // holds plus `per` bytes a position. Null when the tab would not offload
+    // (a dense model, no `experts`, 'resident') or before the manifest: the
+    // capacity table covers those.
+    claimCostFor(experts = undefined) {
+        const c = this.snap.offloadCost;
+        if (!c || !experts?.mode || experts.mode === 'resident') return null;
+        return experts.vramBytes != null
+            ? { fixed: c.set.fixed + experts.vramBytes, per: c.set.per } : c.auto;
     }
 
     // The worker's own state, for web/dev/harness.js. Includes `lag`, the

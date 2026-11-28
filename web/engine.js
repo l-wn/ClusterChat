@@ -9,8 +9,10 @@
 //
 // One Engine is one mesh identity and one active generation at a time.
 
-import { adapterLabel, GEMV_ROWS_MAX } from './model/kernels.js';
-import { checkDims, scratchBytes, segScratchBytes } from './model/model.js';
+import { adapterLabel } from './model/kernels.js';
+import { checkDims, scratchBytes } from './model/model.js';
+import { claimCost, EXPERT_VRAM } from './model/budget.js';
+import { autoMode } from './moe-settings.js';
 import { loadManifest, loadBlock, loadEmbed, loadHead, loadMtp, dimsFromManifest,
          expertsDesc, loadFileInto, activeWeights } from './model/loader.js';
 import { makePle, httpPleReader } from './ple.js';
@@ -24,8 +26,8 @@ import { smokeForward } from './dev/smoke.js';
 import { ContextFullError } from './errors.js';
 import { Mesh } from './net.js';
 import { makeRouter, makeConversation, T_MAX } from './route.js';
-import { blockBytes, offloadBlockBytes, expertCacheBytes, expertFileBytes, endBytes, mtpBytes, floorBlocks, positions, blockRange,
-         describeRange, DEFAULT_CTX, SLOTS,
+import { blockBytes, expertCacheBytes, expertFileBytes, endBytes, mtpBytes, floorBlocks, positions, blockRange,
+         describeRange, DEFAULT_CTX, SLOTS, OFFLOAD_DEFAULT_BYTES,
          SESSIONS, SNAP_SLOTS, runnerSessions, runnerSnaps, runnerCtx } from './split.js';
 
 // How long a Runner must be idle before #growClaim() takes another step, so
@@ -80,13 +82,8 @@ const keepChunk = (samples, a) => samples.push({ kind: 'prefill', n: a.n, rt: a.
 // at UPLOAD_COST, fit the RAM pledge, else 'disk'. A null `vramBytes` means "size it to the
 // claim": at least EXPERT_VRAM, and never under the store's floor for the
 // layers held (split.js expertCacheBytes), which a fixed default can miss —
-// Flash-Next's floor is ~2.5 GiB.
-const EXPERT_VRAM = 2 ** 30;
+// Flash-Next's floor is ~2.5 GiB. EXPERT_VRAM is budget.js's.
 
-// What an offloading tab with no VRAM limit set claims for. It cannot grow
-// afterwards (#growClaim), so its first claim is its whole holding; a limit
-// on the page or ?gb= replaces this.
-const OFFLOAD_DEFAULT_BYTES = 4 * 2 ** 30;
 function offloadOpts(experts) {
     if (!experts || !experts.mode || experts.mode === 'resident') return null;
     if (!['ram', 'disk', 'auto'].includes(experts.mode)) {
@@ -442,46 +439,72 @@ export class Engine {
     // How many positions this tab would end up holding with a limit of
     // `bytes`: the claim serve() would make for that budget, after the
     // server's minimum. 0 before connect() or below the minimum. The setup
-    // screen uses it to preview where a new tab would be placed.
-    capacityFor(bytes) {
+    // screen uses it to preview where a new tab would be placed. `experts`
+    // is what serve() will be given (the link's &experts=): before serve()
+    // the engine does not know the tab will offload, and pricing a MoE model
+    // resident previews a fraction of what the tab then claims.
+    capacityFor(bytes, experts = undefined) {
         const net = this.net;
         if (!this.#manifest || !net?.positions || !(bytes > 0)) return 0;
         const d = dimsFromManifest(this.#manifest);
         const { sessions, slots } = runnerSessions(null, net.sessions);
         const n = this.#capacity(d, net, { vram: bytes, sessions, slots,
-                                           snaps: runnerSnaps(null, net.snaps), ctx: this.ctxMax });
+                                           snaps: runnerSnaps(null, net.snaps), ctx: this.ctxMax,
+                                           off: this.#offloadFor(d, experts) });
         return n >= Math.max(1, net.minBlocks || 1) ? n : 0;
+    }
+
+    // The other way round: what a claim costs this tab, as `fixed` bytes it
+    // pays whatever it holds plus `per` bytes a position, so the least limit
+    // that holds n positions is fixed + n * per. Null before connect(). The
+    // pages quote the whole model's price from it, so the figure they show
+    // is one that claims the whole model.
+    claimCostFor(experts = undefined) {
+        const net = this.net;
+        if (!this.#manifest || !net?.positions) return null;
+        const d = dimsFromManifest(this.#manifest);
+        const { sessions, slots } = runnerSessions(null, net.sessions);
+        const off = this.#offloadFor(d, experts);
+        return claimCost(d, { ctx: this.ctxMax, sessions, slots, snaps: runnerSnaps(null, net.snaps),
+                              offload: !!off, expertVram: off?.vramBytes ?? null, batch: this.#batch });
+    }
+
+    // The two sums an offloading tab's claim is priced by, for a page that
+    // cannot call in and ask (serve-host.js sends them with each snapshot,
+    // and serve-client.js answers capacityFor()/claimCostFor() from them):
+    // `auto`, a cache sized to the claim, and `set`, a cache of a stated
+    // size, whose `fixed` leaves the cache itself out. Null on a dense model
+    // and before connect().
+    offloadCosts() {
+        const net = this.net;
+        if (!this.#manifest || !net?.positions) return null;
+        const d = dimsFromManifest(this.#manifest);
+        if (!d.moe) return null;
+        const { sessions, slots } = runnerSessions(null, net.sessions);
+        const o = { ctx: this.ctxMax, sessions, slots, snaps: runnerSnaps(null, net.snaps),
+                    offload: true, batch: this.#batch };
+        return { auto: claimCost(d, o), set: claimCost(d, { ...o, expertVram: 0 }) };
+    }
+
+    // The offload a tab given `experts` would run with: serve()'s own once it
+    // has been called, else what that option would normalize to.
+    #offloadFor(d, experts) {
+        if (this.#offload || experts === undefined || !d.moe) return this.#offload;
+        try { return offloadOpts(experts); } catch { return null; }
     }
 
     // How many positions to claim: an explicit block count, a VRAM budget in
     // bytes, or by default the network's minimum, which background growth then
-    // extends.
+    // extends. The budget's sum is budget.js's claimCost().
     #capacity(d, net, { blocks, vram, floor = null, sessions = SESSIONS, slots = SLOTS,
                         snaps = SNAP_SLOTS,
-                        ctx = DEFAULT_CTX }) {
+                        ctx = DEFAULT_CTX, off = this.#offload }) {
         const N = net.positions || positions(d.n_layer);
         const clamp = (n) => Math.max(0, Math.min(Math.floor(n) || 0, N));
         if (blocks != null) return clamp(blocks);
         if (vram != null) {
-            // The range is not known yet, so blocks are priced at their mean
-            // cost and one end is assumed (a claim short of the whole model
-            // holds at most one). The scratch is needed whatever is held.
-            // An offloading peer reserves the store's pools and region once
-            // (plus a coalescing-wide scratch), and each MoE block then costs
-            // its resident price minus the experts file the store parks.
-            // A store sized to the claim (no ?expertVram=) is priced as
-            // its one-layer floor (nExp slots) up front plus K slots per MoE
-            // block: nExp + K * n >= max(K, ceil(nExp / n)) * n, the slots
-            // the store takes, whatever n turns out to be.
-            const off = this.#offload;
-            const auto = off && off.vramBytes == null;
-            const cache1 = auto ? expertCacheBytes(d, 1) : 0;
-            const fixed = scratchBytes(d, off ? COALESCE_WINDOW * T_MAX : T_MAX, ctx)
-                + (this.#batch ? segScratchBytes(d, GEMV_ROWS_MAX) : 0)
-                + Math.max(endBytes(d, 'embed'), endBytes(d, 'head'))
-                + (off ? off.vramBytes ?? Math.max(EXPERT_VRAM, cache1) : 0);
-            const per = (off ? offloadBlockBytes : blockBytes)(d, { nMax: ctx, sessions, slots, snaps })
-                + (auto ? cache1 * d.moe.K / d.moe.nExp * d.moe.layers.size / d.n_layer : 0);
+            const { fixed, per } = claimCost(d, { ctx, sessions, slots, snaps, offload: !!off,
+                                                  expertVram: off?.vramBytes ?? null, batch: this.#batch });
             return clamp((vram - fixed) / per);
         }
         return clamp(floor ?? floorBlocks(d, N));
@@ -537,7 +560,7 @@ export class Engine {
                 const o = this.#offload;
                 if (o.want === 'auto') {
                     const parked = layers.reduce((n, l) => n + expertFileBytes(d, l + blockLo), 0);
-                    o.mode = parked * UPLOAD_COST <= o.ramBytes ? 'ram' : 'disk';
+                    o.mode = autoMode(parked, o.ramBytes, UPLOAD_COST);
                 }
                 // Sized to the claim unless the URL set it; the selection
                 // buffer (rows × K ids) comes out of the same budget.

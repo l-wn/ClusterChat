@@ -508,6 +508,20 @@ export function expertCacheBytes(d, nLayers = 1) {
     return Math.max(m.K, Math.ceil(m.nExp / nLayers)) * nLayers * perExpert;
 }
 
+// The least an expert store's cache can be whatever number of layers a tab
+// ends up holding: expertCacheBytes() at its worst. A cache set by hand (the
+// create page's floor, the join screen's slider) must be at least this.
+export function expertCacheFloor(d) {
+    let floor = 0;
+    for (let n = 1; n <= d.n_layer; n++) floor = Math.max(floor, expertCacheBytes(d, n));
+    return floor;
+}
+
+// What an offloading tab with no VRAM limit set claims for. It cannot grow
+// afterwards (engine.js #growClaim), so its first claim is its whole
+// holding; a limit on the page or ?gb= replaces this.
+export const OFFLOAD_DEFAULT_BYTES = 4 * 2 ** 30;
+
 // The routed experts' share of the whole model: what an offloading cluster
 // keeps in RAM or on disk instead of on its graphics cards.
 export function expertsTotalBytes(d) {

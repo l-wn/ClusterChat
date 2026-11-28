@@ -458,10 +458,13 @@ const http = createServer((req, res) => {
         return;
     }
     // Which kinds of model a visitor may bring by link (MODEL_SOURCES), so
-    // the create page offers the field only where it will work.
+    // the create page offers the field only where it will work. `sessions`
+    // is the chats in memory a new private cluster gets, which the create
+    // page prices the model at.
     if (req.method === 'GET' && req.url?.split('?')[0] === '/sources.json') {
         res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'public, max-age=300' });
-        res.end(JSON.stringify({ sources: BROUGHT.allowed }));
+        res.end(JSON.stringify({ sources: BROUGHT.allowed,
+            sessions: Math.min(MESH_SESSIONS, MAX_PRIVATE_SESSIONS) }));
         return;
     }
     res.writeHead(426, { 'content-type': 'text/plain' });

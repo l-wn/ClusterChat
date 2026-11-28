@@ -32,6 +32,13 @@
       -webkit-mask-image: radial-gradient(ellipse 48% 62% at 50% 52%, transparent 55%, #000 100%);
       mask-image: radial-gradient(ellipse 48% 62% at 50% 52%, transparent 55%, #000 100%); }
     .brand, .page, .mini { position: relative; z-index: 1; }
+    /* The way back to the home page, above the eyebrow. */
+    .back { display: inline-flex; margin: 0 0 14px -32px; padding: 6px; border-radius: 999px; color: var(--faint); transition: color .15s, background .15s; }
+    .back svg { width: 30px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; transition: transform .15s var(--ease); }
+    .back:hover { color: var(--ink); }
+    /* It hangs in the margin left of the text; where the margin is too narrow for that, it lines up with it. */
+    @media (max-width: 900px) { .back { margin-left: -6px; } }
+    .back:hover svg { transform: translateX(-3px); }
     body { margin: 0; font-family: var(--sans); color: var(--ink); background: var(--bg); -webkit-font-smoothing: antialiased; }
     /* The logo, as on the front page (site.css). */
     .brand { display: inline-flex; align-items: baseline; gap: .45em; padding: 20px clamp(20px, 4vw, 48px);
@@ -148,6 +155,7 @@
     .choice .price { margin-top: auto; font-family: var(--mono); font-size: 13px; color: var(--ink-2); text-align: right;
       white-space: nowrap; display: flex; flex-wrap: wrap; align-items: baseline; justify-content: flex-end; column-gap: 5px; font-size: 13px; font-family: var(--sans); font-weight: 500; font-variant-numeric: tabular-nums; }
     .choice .price .abs:empty { display: none; }
+    .choice .price .disk { flex-basis: 100%; font-size: 11px; font-weight: 400; color: var(--faint); }
     .choices.four .choice { padding: 16px 12px 14px; }
     .choice .price .abs { color: var(--ink-2); }
     .choice .price .rel { font-size: 11px; color: var(--faint); }
@@ -241,6 +249,12 @@
     input[type=range] { width: 100%; accent-color: var(--signal); }
     .cover { margin: 12px 0 0; font-size: 14px; color: var(--muted); line-height: 1.45; }
     .cover b { color: var(--ink); font-weight: 600; }
+    .settings { margin-top: 6px; }
+    .setting { display: grid; grid-template-columns: 170px minmax(0, 1fr) 76px; align-items: center; gap: 18px;
+      padding: 14px 0; font-size: 15px; color: var(--ink-2); }
+    .setting + .setting { border-top: 1px solid var(--rule); }
+    .setting output { font-family: var(--mono); font-size: 14px; font-weight: 500; color: var(--ink); text-align: right; white-space: nowrap; }
+    @media (max-width: 540px) { .setting { grid-template-columns: minmax(0, 1fr) auto; } .setting input { grid-column: 1 / -1; grid-row: 2; } }
 
     .go { margin-top: 22px; width: 100%; font: inherit; font-weight: 600; font-size: 16px; padding: 15px 18px;
       border: 0; border-radius: 999px; background: var(--signal); color: #fff; cursor: pointer; transition: background .15s; }
@@ -277,6 +291,7 @@
 <a class="brand" href="/"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span><span>ClusterChat</span></a>
 
 <main class="page">
+  <a class="back" href="/" aria-label="Back to the home page"><svg viewBox="0 0 26 12" aria-hidden="true"><path d="M6.5 2.5 3 6l3.5 3.5M3 6h20"/></svg></a>
   <p class="eyebrow">New private cluster</p>
   <h1>Build your cluster.</h1>
   <p class="intro">Only people with the link can join, and only their computers run your chats.</p>
@@ -302,7 +317,7 @@
         <li><span class="dot" style="background: var(--seg-snap)"></span><span class="what">Shared prefixes <small id="lnSnapL"></small></span><span class="gb" id="lnSnap"></span></li>
         <!-- A MoE model's routed experts: each person's GPU keeps a cache of
              the ones in use, and the experts themselves wait in RAM or on disk. -->
-        <li id="liCache" hidden><span class="dot seg-cache"></span><span class="what">Expert cache <small>each person</small></span><span class="gb" id="lnCache"></span></li>
+        <li id="liCache" hidden><span class="dot seg-cache"></span><span class="what">Expert cache and working memory <small>each person</small></span><span class="gb" id="lnCache"></span></li>
         <li id="liExp" class="off-gpu" hidden><span class="dot"></span><span class="what">Experts, in RAM or on disk <small>shared out, not on graphics cards</small></span><span class="gb" id="lnExp"></span></li>
       </ul>
 
@@ -365,6 +380,20 @@
           <p class="why">How many chats the cluster answers at the same time. A lower limit keeps each reply fast, since fewer chats share the cluster. Doesn't change the memory needed.</p>
           <div class="choices four" id="cap"></div>
         </div>
+        </details>
+
+        <!-- Shown for a MoE model only (create.js showMoe). One home for its
+             tuning: a list, one .setting row per setting (name, control,
+             value). What a setting does is its row's title, not a paragraph. -->
+        <details class="group" data-key="moe" id="moe" hidden>
+          <summary><h2>MoE settings. <span class="q">For models with experts.</span></h2><span class="cur" data-cur="moe"></span><span class="chev" aria-hidden="true"></span></summary>
+          <div class="group-body settings">
+            <div class="setting" title="The least each graphics card keeps for experts in use. Everyone who lends pays it, and can raise their own when they join. Auto sizes it to what each computer holds.">
+              <label for="expert">Expert cache, at least</label>
+              <input type="range" id="expert" min="0" max="15" step="1" value="0">
+              <output id="expertOut" for="expert">Auto</output>
+            </div>
+          </div>
         </details>
 
         <details class="group" data-key="name">

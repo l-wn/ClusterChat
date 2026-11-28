@@ -23,9 +23,10 @@
 // last answer is kept in localStorage (KEY) as the slider's starting point,
 // and the Contribute drawer changes it with saveChoice().
 
-import { readInvite, inviteFrom } from './room.js';
+import { readInvite, inviteFrom, inviteExperts, inviteExpertVram } from './room.js';
 import { depths, holding } from './split.js';
 import { lendSlider, previewRange, cellsFor, limitGb, DEFAULT_GB } from './lend.js';
+import { moeRows } from './moe-settings.js';
 
 const KEY = 'chattorrent.welcome.v1';
 
@@ -56,9 +57,15 @@ export const joinedKey = (secret) => `chattorrent:joined:${secret ? label(secret
 
 // Save a GPU choice: the Contribute drawer's, or the create page's.
 // `limit` is a value for the "Lend up to" field ("4gb"; "" means no limit).
-export function saveChoice({ contribute, limit }) {
+//
+// `experts` and `expertGb` are a MoE cluster's per-person settings
+// (moe-settings.js), null for "as the cluster has it". Left out, the last
+// answer stands.
+export function saveChoice({ contribute, limit, experts, expertGb }) {
     const v = load() ?? {};
-    save({ ...v, v: 1, agreed: true, contribute, limit: limit ?? v.limit ?? '' });
+    save({ ...v, v: 1, agreed: true, contribute, limit: limit ?? v.limit ?? '',
+           experts: experts !== undefined ? experts : v.experts ?? null,
+           expertGb: expertGb !== undefined ? expertGb : v.expertGb ?? null });
 }
 
 // Whether this browser can lend its GPU. Asking for an adapter does not open
@@ -73,14 +80,15 @@ async function canLend() {
     }
 }
 
-// Resolves with { contribute: boolean, limit: string }.
+// Resolves with { contribute: boolean, limit: string, experts, expertGb }.
 export function askWelcome() {
     let secret = null;
     try { secret = readInvite(location.hash); } catch { /* peer.js reports a bad link */ }
     const saved = load();
     const joined = (() => { try { return sessionStorage.getItem(joinedKey(secret)) === '1'; } catch { return false; } })();
     if (saved && joined) {
-        return Promise.resolve({ contribute: !!saved.contribute, limit: saved.limit ?? '' });
+        return Promise.resolve({ contribute: !!saved.contribute, limit: saved.limit ?? '',
+                                 experts: saved.experts ?? null, expertGb: saved.expertGb ?? null });
     }
 
     const $ = (id) => document.getElementById(id);
@@ -91,6 +99,27 @@ export function askWelcome() {
     // the server's minimum claim `floor`, and `capacity(gb)`, how many pieces
     // this tab would hold at `gb`.
     let info = null;
+
+    // A MoE cluster's own settings, under Advanced: how much of what is lent
+    // is expert cache, and where the experts wait. They start at the last
+    // answer, and the rows clamp a remembered cache up to this cluster's
+    // floor. Shown once the cluster is known to be one.
+    let choice = { experts: saved?.experts ?? null, expertGb: saved?.expertGb ?? null };
+    const rows = moeRows($('moeRows'), { onChange: (v) => { choice = v; render(); } });
+    rows.set(choice);
+    // The link already says whether this is such a cluster (the create page
+    // puts &experts= in a MoE cluster's links), so Advanced shows at once
+    // and does not pop in when the model's manifest arrives. peer.js's word
+    // (info.moe) replaces the guess once the sizes are known.
+    const linkMoe = (() => {
+        try {
+            const mode = inviteExperts(location.hash);
+            if (!mode || mode === 'resident' || new URLSearchParams(location.search).has('experts')) return false;
+            rows.preset(inviteExpertVram(location.hash));
+            return true;
+        } catch { return false; }
+    })();
+    $('moeAdv').hidden = !linkMoe;
 
     // The lobby: the cluster's name, who invited this person (named in the
     // link), and how many are connected.
@@ -139,8 +168,18 @@ export function askWelcome() {
 
         // What runs now (downloaded pieces) and what is reserved (claims).
         const held = depths(peers.map((p) => ({ lo: p.lo, hi: p.have ?? p.hi })).filter(holding), L);
-        const range = gb ? previewRange(peers.filter(holding), held, L, info.floor, info.capacity(gb)) : null;
+        const moe = noGpu ? null : info.moe ?? null;
+        $('moeAdv').hidden = noGpu || !(moe || (linkMoe && info.modelGb == null));
+        const range = gb ? previewRange(peers.filter(holding), held, L, info.floor,
+                                        info.capacity(gb, moe ? choice : undefined)) : null;
         const [lo, hi] = range ?? [0, 0];
+        if (moe) {
+            // The experts of the pieces previewed: what the second row prices.
+            let bytes = 0;
+            for (let x = lo; x < hi; x++) bytes += moe.expertBytes[x] ?? 0;
+            rows.update({ moe, expertBytes: bytes });
+            choice = rows.value;
+        }
 
         let now = 0, withYou = 0;
         for (let x = 0; x < L; x++) {
@@ -193,6 +232,7 @@ export function askWelcome() {
     canLend().then((ok) => {
         if (ok) return;
         noGpu = true;
+        $('moeAdv').hidden = true;
         slider.lock();
         $('lendOut').textContent = "Can't lend";
         render();
@@ -213,12 +253,16 @@ export function askWelcome() {
     return new Promise((resolve) => {
         $('welcomeYes').addEventListener('click', () => {
             const gb = slider.value;
-            const choice = gb ? { contribute: true, limit: `${gb}gb` } : { contribute: false, limit: '' };
+            const answer = {
+                ...(gb ? { contribute: true, limit: `${gb}gb` } : { contribute: false, limit: '' }),
+                // Asked only in a MoE cluster; elsewhere the last answer stands.
+                ...(info?.moe && !noGpu ? choice : {}),
+            };
             answered = true;
-            saveChoice(choice);
+            saveChoice(answer);
             try { sessionStorage.setItem(joinedKey(secret), '1'); } catch { /* shown again on reload */ }
             dlg.close();
-            resolve(choice);
+            resolve({ experts: null, expertGb: null, ...answer });
         });
         dlg.showModal();
     });

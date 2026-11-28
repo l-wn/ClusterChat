@@ -15,14 +15,17 @@ import { dimsFromManifest } from './model/loader.js';
 import { EngineClient } from './serve-client.js';
 import { positions, coverage, holders, holding, filling, describeRange, storedBytes, costDims,
          blockBytes, blockWeightBytes, endBytes, mtpBytes,
+         expertFileBytes, expertCacheFloor,
          positionBytes as splitPositionBytes, missingBytes as splitMissingBytes } from './split.js';
+import { resolveExperts, moeRows } from './moe-settings.js';
+import { defaultExpertRam, UPLOAD_COST } from './model/experts.js';
 import { chatFormat, stopRe, hasThinking, chatNotice } from './prompt.js';
 import { isSource, openSource } from './model/sources.js';
 import { setToken as setHubToken } from './hf/repo.js';
 import { runTurn } from './turn.js';
 import { makeMessage } from './message.js';
 import { summarize, formatLine, formatText } from './profile.js';
-import { readInvite, inviteModel, inviteExperts, openRoom, inviteUrl, cleanName, NAME_MAX, nameKey, creatorKey, chatsKey, sessionsKey, snapsKey, ctxKey } from './room.js';
+import { readInvite, inviteModel, inviteExperts, inviteExpertVram, openRoom, inviteUrl, cleanName, NAME_MAX, nameKey, creatorKey, chatsKey, sessionsKey, snapsKey, ctxKey } from './room.js';
 import { saveChoice } from './welcome.js';
 import { lendSlider, limitGb, MAX_GB, DEFAULT_GB } from './lend.js';
 import { PROBLEMS, classify, report, ContextFullError } from './errors.js';
@@ -372,7 +375,10 @@ function refresh() {
             // Null until the manifest gives the sizes.
             modelGb: posBytes ? posBytes.reduce((x, y) => x + y, 0) / 2 ** 30 : null,
             pieceGb: posBytes ? posBytes.map((b) => b / 2 ** 30) : null,
-            capacity: (gb) => engine.capacityFor(gb * 2 ** 30),
+            // A MoE cluster's per-person settings, and how many pieces this
+            // tab would hold at a limit with a given answer to them.
+            moe: moeInfo,
+            capacity: (gb, choice = personal) => engine.capacityFor(gb * 2 ** 30, expertsParam(choice)),
         },
     }));
 
@@ -463,6 +469,24 @@ const missingBytes = (cov) => splitMissingBytes(cov, posBytes);
 const positionBytes = (manifest) => splitPositionBytes(manifest, { nMax: engine.ctxMax,
     sessions: engine.net?.sessions, snaps: engine.net?.snaps,
     offload: (expertsParam()?.mode ?? 'resident') !== 'resident' });
+
+// What one computer must lend to hold the whole model, and how much of that
+// is its own overhead, which every further computer pays again. Null until
+// the manifest gives the sizes.
+//
+// A tab that offloads experts claims once, for its whole limit, by the
+// engine's own sum (budget.js claimCost), and that sum is more than the
+// pieces add up to: it reserves the expert store and a wider scratch up
+// front. Quoting the pieces' total told people to lend 6 GB for a model the
+// engine needed 8.4 GB to claim. A tab that does not offload grows piece by
+// piece at each piece's own cost, so the pieces' total is its price.
+function wholeModel() {
+    if (!posBytes) return null;
+    const offload = (expertsParam()?.mode ?? 'resident') !== 'resident';
+    const cost = offload ? engine.claimCostFor(expertsParam()) : null;
+    if (!cost || !engine.net?.positions) return { total: posBytes.reduce((a, b) => a + b, 0), each: 0 };
+    return { total: cost.fixed + engine.net.positions * cost.per, each: cost.fixed };
+}
 
 function positionWeights(manifest) {
     const s = storedBytes(manifest);
@@ -899,6 +923,7 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
     CHAT = chatFormat(manifest);
     TURN_RE = stopRe(CHAT);
     running = { model: manifest.model ?? null, weights: engine.net.weightsUrl ?? null };
+    moeInfo = moeInfoOf(manifest);
     posBytes = positionBytes(manifest);
     posWeights = positionWeights(manifest);
     showSide();
@@ -966,7 +991,8 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
     // and only up to the amount they chose.
     downloadWhat('Waiting');
     ui.dlDetail.textContent = 'for your answer about lending your GPU';
-    const { contribute, limit } = await gpuConsent;
+    const { contribute, limit, experts = null, expertGb = null } = await gpuConsent;
+    personal = { experts, expertGb };
     // Take a spot among the people chatting. Two people can press Join for
     // the last one at once; the one turned away is told here, and gets a spot
     // with their next message if one has freed.
@@ -1056,14 +1082,54 @@ function vramParam() {
 // Without `?experts=`, the invite's `&experts=` (web/room.js) is the
 // default: the create page puts `auto` in a MoE cluster's links, so a
 // joiner's GPU holds only the experts in use. `?experts=resident` opts out.
-function expertsParam() {
+//
+// In a cluster whose link asks for offloading, the person's own answer on the
+// join screen (`personal`: where their experts live, and an expert cache no
+// smaller than the creator's floor) comes between the two: moe-settings.js
+// resolveExperts() has the order. `choice` is an answer being tried out, for
+// the join screen's preview.
+function expertsParam(choice = personal) {
     const q = new URLSearchParams(location.search);
-    const mode = q.get('experts') ?? linkExperts();
-    if (!mode) return null;
     const gib = (k) => q.has(k) ? Number(q.get(k)) * 2 ** 30 : undefined;
-    return { mode, ramBytes: gib('expertRam') ?? gib('expertram'),
-             vramBytes: gib('expertVram') ?? gib('expertvram') };
+    const sources = {
+        url: { mode: q.get('experts'), ramBytes: gib('expertRam') ?? gib('expertram'),
+               vramBytes: gib('expertVram') ?? gib('expertvram') },
+        personal: choice, link: { mode: linkExperts(), floorGb: linkExpertVram() },
+    };
+    const r = resolveExperts(sources);
+    if (r?.mode !== 'ram' || r.ramBytes != null || choice?.experts !== 'ram' || !moeInfo) return r;
+    // RAM by the person's own choice: lend what their share needs, since the
+    // default allowance is for a tab that keeps its experts on disk, and the
+    // store refuses to hold more than it was lent (experts.js parkWriter).
+    // The share is not placed yet, so each piece counts as the largest.
+    const n = engine?.capacityFor(parseByteLimit(ui.vramlimit.value) ?? Infinity, r) ?? 0;
+    const pledge = n * Math.max(...moeInfo.expertBytes) * moeInfo.uploadCost * 1.02;
+    return resolveExperts({ ...sources, ramPledge: Math.max(pledge, moeInfo.ramAutoBytes) });
 }
+
+// What the join screen and the Your GPU drawer need to offer a MoE cluster's
+// per-person settings (moe-settings.js), or null: a dense model, a cluster
+// whose link does not ask for offloading, or a tab whose own address sets
+// the experts (a development override the rows could not change).
+function moeInfoOf(manifest) {
+    const d = costDims(manifest);
+    const mode = linkExperts();
+    if (!d.moe || !mode || mode === 'resident') return null;
+    if (new URLSearchParams(location.search).has('experts')) return null;
+    const GIB = 2 ** 30;
+    return {
+        floorGb: linkExpertVram(),
+        // With room for the store's selection buffer, as the create page has it.
+        minGb: Math.ceil(expertCacheFloor(d) * 1.05 / GIB), maxGb: 16,
+        // By position: the ends hold no experts.
+        expertBytes: [0, ...Array.from({ length: d.n_layer }, (_, i) => expertFileBytes(d, i)), 0],
+        ramAutoBytes: defaultExpertRam(globalThis.navigator?.deviceMemory), uploadCost: UPLOAD_COST,
+    };
+}
+let moeInfo = null;
+// The person's answer about this cluster's experts (welcome.js), each null
+// for "as the cluster has it".
+let personal = { experts: null, expertGb: null };
 
 // `?at=lo-hi`: take exactly this range, not the server's placement. A
 // development option for reproducing specific overlaps (see also `?slow=`).
@@ -1149,7 +1215,8 @@ const myName = () => { try { return cleanName(sessionStorage.getItem(nameKey(sec
 // The link's expert mode is passed on, so whoever joins through this one
 // holds a MoE model's experts as the cluster's creator chose.
 function linkExperts() { try { return inviteExperts(location.hash); } catch { return null; } }
-const shareUrl = () => inviteUrl(secret, location, myName(), room?.model, linkExperts());
+function linkExpertVram() { try { return inviteExpertVram(location.hash); } catch { return null; } }
+const shareUrl = () => inviteUrl(secret, location, myName(), room?.model, linkExperts(), linkExpertVram());
 
 async function copyText(text, button, label,
                         ask = 'Copy this invite link and send it only to people you trust:') {
@@ -1287,7 +1354,7 @@ function wireSettings() {
     // screen comes back.
     const relend = (contribute) => {
         if (state.busy && !confirm('A reply is still being written. Stop it and reload?')) return;
-        saveChoice({ contribute, limit: ui.vramlimit.value.trim() });
+        saveChoice({ contribute, limit: ui.vramlimit.value.trim(), ...(drawerRows && moeInfo ? drawerRows.value : {}) });
         location.reload();
     };
     ui.lendStart.addEventListener('click', () => relend(true));
@@ -1308,17 +1375,30 @@ function wireLimit() {
         lo: 1, open: true, value: from(ui.vramlimit.value),
         onChange: (gb) => {
             ui.vramlimit.value = gb > MAX_GB ? '' : `${gb}gb`;
-            ui.lendApply.disabled = ui.vramlimit.value.trim() === appliedLimit;
+            offerApply();
             showLending();
         },
     });
     ui.vramlimit.addEventListener('input', () => limitSlider.set(from(ui.vramlimit.value)));
+    // A MoE cluster's own two rows, under the slider (moe-settings.js). They
+    // start at what this tab is running with, and like the amount they take
+    // effect with Apply, which reloads.
+    drawerRows = moeRows(ui.moeDrawer, { onChange: offerApply });
+    drawerRows.set(personal);
     ui.vramlimit.addEventListener('change', () => {
         if (parseByteLimit(ui.vramlimit.value) != null) saveChoice({ contribute: lending, limit: ui.vramlimit.value.trim() });
     });
 }
 
 let limitSlider = null;
+let drawerRows = null;
+// Apply is offered once the amount or a MoE row differs from what this tab
+// started with.
+function offerApply() {
+    const v = drawerRows && moeInfo ? drawerRows.value : personal;
+    ui.lendApply.disabled = ui.vramlimit.value.trim() === appliedLimit
+        && v.experts === personal.experts && v.expertGb === personal.expertGb;
+}
 // The limit this tab actually started with. Apply is offered only once the
 // slider has moved away from it, because applying means a reload.
 let appliedLimit = '';
@@ -1337,6 +1417,17 @@ function showLending() {
     // Lit from the moment this tab commits its GPU, not once the first token
     // has run: holding the pieces is the contribution.
     const on = lending;
+    // The MoE rows, for a tab that lends in a MoE cluster. The second row's
+    // figure is for the pieces this tab has claimed.
+    if (drawerRows) {
+        ui.moeDrawer.hidden = !(moeInfo && on);
+        if (moeInfo) {
+            const me = engine?.net?.me;
+            let bytes = 0;
+            if (holding(me)) for (let x = me.lo; x < me.hi; x++) bytes += moeInfo.expertBytes[x] ?? 0;
+            drawerRows.update({ moe: moeInfo, expertBytes: bytes });
+        }
+    }
     ui.contribBtn.classList.toggle('off', !on);
     if (on && !wasLending) ui.contribBtn.classList.add('lit');
     wasLending = on;
@@ -1659,8 +1750,10 @@ function shareCard() {
     const card = document.createElement('section');
     card.className = 'share';
     const creator = (() => { try { return sessionStorage.getItem(creatorKey(secret)) === '1'; } catch { return false; } })();
-    const total = posBytes ? posBytes.reduce((a, b) => a + b, 0) : 0;
-    const gb = total ? Math.round(total / 2 ** 30) : null;
+    // Rounded up: a limit of this many GB has to claim all of it.
+    const whole = wholeModel();
+    const gb = whole ? Math.ceil(whole.total / 2 ** 30) : null;
+    const each = whole && whole.each >= 2 ** 29 ? (whole.each / 2 ** 30).toFixed(1) : null;
     card.innerHTML = `<h2></h2><p>Anyone with this link can join, lend their GPU and chat. Send it only to people you trust.</p>
         <div class="share-link"><input type="text" readonly aria-label="Invite link"><button type="button" class="primary">Copy link</button></div>
         <label class="share-name">Your name, so they see "… invited you" <input type="text" placeholder="e.g. Ana (optional)" autocomplete="off"></label>
@@ -1670,7 +1763,8 @@ function shareCard() {
         <div class="share-link"><input type="text" readonly aria-label="Coding agent command"><button type="button" class="primary">Copy command</button></div></div>`;
     card.querySelector('h2').textContent = creator ? 'Your private cluster is ready. Invite your group.' : 'Invite people to this cluster';
     card.querySelector('.small').textContent = (gb
-        ? `It runs once the group lends about ${gb} GB of GPU memory in total. `
+        ? `It runs once the group lends about ${gb} GB of GPU memory in total`
+            + (each ? `, plus about ${each} GB for each computer after the first. ` : '. ')
         : 'It runs once the group lends enough GPU memory to hold the whole model. ') +
         'A little extra lets people leave without stopping the chats.';
     const link = card.querySelector('.share-link input');

@@ -23,7 +23,9 @@ import { suggest, paramsLabel, isMoe, FAMILIES, browseUrl, badge, matchKnown, co
 // (written by tools/known-good.mjs).
 import KNOWN_GOOD from './hf/known-good.json' with { type: 'json' };
 import { openSource } from './model/sources.js';
-import { storedBytes, costDims, modelBytes, expertCacheBytes, expertsTotalBytes, CONTEXTS, DEFAULT_CTX, SNAP_SLOTS, MAX_PRIVATE_SNAPS } from './split.js';
+import { storedBytes, costDims, modelBytes, expertsTotalBytes, expertCacheFloor, positions, poolSlots, CONTEXTS, DEFAULT_CTX, SNAP_SLOTS, SESSIONS, MAX_PRIVATE_SNAPS } from './split.js';
+import { dimsFromManifest } from './model/loader.js';
+import { claimCost } from './model/budget.js';
 import { saveChoice, joinedKey } from './welcome.js';
 import { MAX_GB } from './lend.js';
 
@@ -40,12 +42,35 @@ const SIZES = {
     'qwen3.8-27b': { '4096_4': 29, '4096_12': 30.1, '4096_24': 31.9, '4096_48': 35.4, '8192_4': 29.3, '8192_12': 30.4, '8192_24': 32.2, '8192_48': 35.7, '16384_4': 29.8, '16384_12': 31, '16384_24': 32.7, '16384_48': 36.3, '32768_4': 30.9, '32768_12': 32.1, '32768_24': 33.9, '32768_48': 37.4 },
     'qwen3.5-4b': { '4096_4': 5.6, '4096_12': 6, '4096_24': 6.6, '4096_48': 7.8, '8192_4': 5.8, '8192_12': 6.2, '8192_24': 6.8, '8192_48': 7.9, '16384_4': 6.1, '16384_12': 6.4, '16384_24': 7, '16384_48': 8.2, '32768_4': 6.6, '32768_12': 7, '32768_24': 7.6, '32768_48': 8.8 },
 };
-// MoE models' expert figures, in GiB, by id: `cache`, the least each person
-// holding any of its MoE layers keeps on their GPU for experts in use (the
-// SIZES above include one person's), and `off`, the experts kept in RAM or
-// on disk across the group. A dense model has no entry.
+// MoE models' expert figures, in GiB, by id: `cache`, what each person
+// lending keeps on their GPU before any of the model's pieces (the expert
+// cache, the working memory and an end table: budget.js's `fixed`; the SIZES
+// above include one person's), and `off`, the experts kept in RAM or on disk
+// across the group. A dense model has no entry.
 const MOE = {};
-const cacheOf = (id) => MOE[id]?.cache ?? 0;
+
+// What the signaling server says (/sources.json): which models may be brought
+// by link, and how many chats each computer keeps in memory in a new private
+// cluster (MESH_SESSIONS), which the chat memory is priced at. Without it the
+// figure was for 8 chats on a server that gives 16.
+const server = (async () => {
+    try { return await (await fetch('/sources.json')).json(); } catch { return {}; }
+})();
+let sessions = SESSIONS;
+const serverSessions = server.then((s) => {
+    if (Number.isInteger(s.sessions) && s.sessions >= 1) sessions = s.sessions;
+});
+// The expert cache the creator set for the chosen MoE model (state.expert,
+// GiB each computer), or 0: each computer sizes its own ("Auto"), and for
+// every other model.
+const expertSet = (id) => (id === state.model && MOE[id] && state.expert ? state.expert : 0);
+// What each person keeps before any of the model's pieces. With a set cache
+// that is the cache itself and the working memory (`fixed0`).
+const cacheOf = (id) => {
+    const m = MOE[id];
+    if (!m) return 0;
+    return expertSet(id) ? m.fixed0 + expertSet(id) : m.cache;
+};
 
 // The words on each model's tile. A model checkpoint.json adds without an
 // entry here gets its name only.
@@ -66,7 +91,7 @@ let models = [
     { id: 'qwen3.8-27b', name: 'Qwen3.8-27B', ...BLURBS['qwen3.8-27b'] },
     { id: 'qwen3.5-4b', name: 'Qwen3.5-4B', ...BLURBS['qwen3.5-4b'] },
 ];
-const state = { model: LEGACY_MODEL, ctx: DEFAULT_CTX, snaps: SNAP_SLOTS, cap: '' };
+const state = { model: LEGACY_MODEL, ctx: DEFAULT_CTX, snaps: SNAP_SLOTS, cap: '', expert: 0 };
 
 const k = (n) => `${n / 1024}K`;
 // The chat lengths model `id` can have: the longest is its own limit.
@@ -77,7 +102,9 @@ function gb(id, ctx, snaps) {
     const fit = ctxsOf(id).filter((n) => n <= ctx).at(-1) ?? ctxsOf(id)[0];
     return t[`${fit}_${snaps}`];
 }
-const size = (s) => gb(s.model, s.ctx, s.snaps);
+// A set expert cache replaces what Auto reserves for experts (`auto`).
+const size = (s) => gb(s.model, s.ctx, s.snaps)
+    + (expertSet(s.model) ? expertSet(s.model) - MOE[s.model].auto : 0);
 // A full bar: the biggest setup on offer.
 const fullGb = () => Math.max(...models.flatMap((m) => Object.values(SIZES[m.id])));
 
@@ -150,6 +177,12 @@ function priceCards() {
         p.replaceChildren(
             Object.assign(document.createElement('span'), { className: 'rel', textContent: rel }),
             Object.assign(document.createElement('span'), { className: 'abs', textContent: o >= 0.05 ? `${o.toFixed(1)} GB` : '' }));
+        // A MoE model's experts wait in RAM or on disk across the group: as
+        // much a requirement as the graphics card memory above it, which
+        // stays the headline.
+        const moe = g === 'model' ? MOE[v] : null;
+        if (moe) p.append(Object.assign(document.createElement('span'),
+            { className: 'disk', textContent: `+ ${moe.off.toFixed(1)} GB on disk` }));
     });
 }
 
@@ -184,15 +217,19 @@ function tweenTo(target) {
 
 let last = size(state);
 function render() {
+    showMoe();
     const total = size(state), low = ctxsOf(state.model)[0];
     const moe = MOE[state.model], cache = cacheOf(state.model);
-    const withBase = gb(state.model, low, SNAPS[0]), base = withBase - cache;
+    // Auto prices some expert cache into each piece (`pieces`); a set cache
+    // is all in the per-person line.
+    const withBase = gb(state.model, low, SNAPS[0]);
+    const base = withBase - (moe?.cache ?? 0) - (expertSet(state.model) ? moe.pieces : 0);
     const withCtx = gb(state.model, state.ctx, SNAPS[0]);
-    const ctxAdd = withCtx - withBase, snapAdd = total - withCtx;
+    const ctxAdd = withCtx - withBase, snapAdd = gb(state.model, state.ctx, state.snaps) - withCtx;
     const name = models.find((m) => m.id === state.model)?.name ?? state.model;
 
     showName(name);
-    $('stack').style.width = `${(total / fullGb()) * 100}%`;
+    $('stack').style.width = `${Math.min(100, (total / fullGb()) * 100)}%`;
     $('segBase').style.flexGrow = base;
     $('segCtx').style.flexGrow = ctxAdd;
     $('segSnap').style.flexGrow = snapAdd;
@@ -226,6 +263,7 @@ function render() {
     cur('ctx', `${k(state.ctx)} tokens`);
     cur('snaps', `${state.snaps} prefixes`);
     cur('cap', state.cap ? `${state.cap} chats` : 'No limit');
+    cur('moe', state.expert ? `At least ${state.expert} GB expert cache` : 'Auto');
     cur('name', $('name').value.trim() || 'Not set');
 }
 
@@ -252,7 +290,7 @@ function renderLend() {
     if (rest > 0 && each <= 0) {
         drawCrowd(lend, 0);
         $('cover').innerHTML = `<b>Each person needs a card over ${cache.toFixed(1)} GB</b>, `
-            + 'to hold their part of the model beside its expert cache.';
+            + 'to hold their part of the model beside its expert cache and working memory.';
         return;
     }
     const people = Math.ceil(rest / each);
@@ -260,26 +298,78 @@ function renderLend() {
     $('cover').innerHTML = rest === 0
         ? '<b>You can run it all yourself.</b> Invite people to make it faster.'
         : `<b>You${lend ? '' : ' (not lending)'} + ${people} ${people === 1 ? 'person' : 'people'}</b> with ${PER_PERSON_GB} GB cards to cover the other ${rest.toFixed(1)} GB`
-          + (cache ? `, after the ${cache.toFixed(1)} GB expert cache each keeps.` : '.');
+          + (cache ? `, after the ${cache.toFixed(1)} GB each keeps for its expert cache and working memory.` : '.');
 }
+// MoE settings: shown for a MoE model only. The expert cache slider's first
+// stop is Auto (each computer sizes its own, as before there was a choice);
+// the rest are GiB from the least the model's expert store can work with
+// (`minGb`) up to EXPERT_MAX_GB. A model change goes back to Auto, since the
+// least differs by model.
+const EXPERT_MAX_GB = 16;
+let moeFor = null;
+function showMoe() {
+    const moe = MOE[state.model];
+    $('moe').hidden = !moe;
+    if (moeFor !== state.model || !moe) {
+        moeFor = state.model;
+        state.expert = 0;
+        $('expert').value = '0';
+    }
+    if (moe) $('expert').max = String(Math.max(1, EXPERT_MAX_GB - moe.minGb + 1));
+    $('expertOut').textContent = state.expert ? `${state.expert} GB` : 'Auto';
+}
+$('expert').addEventListener('input', () => {
+    const v = Number($('expert').value), moe = MOE[state.model];
+    state.expert = v && moe ? moe.minGb + v - 1 : 0;
+    render();
+});
 $('lend').max = String(MAX_GB);
 $('lend').addEventListener('input', renderLend);
 $('name').addEventListener('input', render);
 render();
 
 // GiB for every chat length and prefix count a model can have, from its
-// manifest, or null when the manifest lists no files to price. On a MoE
-// model this is the graphics card memory with experts offloaded: the
-// routed experts out, one person's expert cache in; MOE[id] gets the rest.
+// manifest, or null when the manifest lists no files to price. Await
+// serverSessions first: the chat memory is priced at the server's count.
+//
+// On a MoE model this is what one person must lend to hold all of it with
+// experts offloaded, by the sum the engine sizes a claim with (budget.js
+// claimCost), so lending the figure shown claims the whole model. It was the
+// pieces' total before, which left out what the engine reserves up front.
+// MOE[id] gets that reservation, which every further person pays again.
 function sizesOf(man, id) {
     if (!storedBytes(man)) return null;
     const dims = costDims(man), t = {};
+    const slots = poolSlots(sessions);
     const off = dims.moe ? expertsTotalBytes(dims) : 0;
-    const cache = dims.moe ? expertCacheBytes(dims, 1) : 0;
+    const full = off ? dimsFromManifest(man) : null;
+    const N = positions(dims.n_layer);
+    let each = 0, fixed0 = 0, pieces = 0;
     for (const n of CONTEXTS.filter((c) => !man.n_pos || c <= man.n_pos)) {
-        for (const s of SNAPS) t[`${n}_${s}`] = (modelBytes(dims, { nMax: n, snaps: s }) - off + cache) / GIB;
+        for (const s of SNAPS) {
+            if (full) {
+                const c = claimCost(full, { ctx: n, sessions, slots, snaps: s, offload: true });
+                t[`${n}_${s}`] = (c.fixed + N * c.per) / GIB;
+                each = Math.max(each, c.fixed);
+                // The same claim with the cache set by the creator: `fixed0`
+                // is what a person keeps beside it, `pieces` the cache Auto
+                // prices into the pieces instead.
+                const c0 = claimCost(full, { ctx: n, sessions, slots, snaps: s, offload: true, expertVram: 0 });
+                fixed0 = Math.max(fixed0, c0.fixed);
+                pieces = N * (c.per - c0.per);
+            } else {
+                t[`${n}_${s}`] = modelBytes(dims, { nMax: n, snaps: s, sessions, slots }) / GIB;
+            }
+        }
     }
-    if (off) MOE[id] = { cache: cache / GIB, off: off / GIB };
+    if (off) {
+        // The least a set cache may be: the store's floor for any number of
+        // layers a computer might hold (split.js expertCacheBytes), with room
+        // for its selection buffer.
+        const floor = expertCacheFloor(full);
+        MOE[id] = { cache: each / GIB, off: off / GIB, fixed0: fixed0 / GIB, pieces: pieces / GIB,
+                    auto: (each - fixed0 + pieces) / GIB, minGb: Math.ceil(floor * 1.05 / GIB) };
+    }
     else delete MOE[id];
     return t;
 }
@@ -314,6 +404,7 @@ async function bring() {
     try {
         const source = await openSource(`hf:${id}:q8`);
         const man = await source.manifest();
+        await serverSessions;
         const t = sizesOf(man, source.ref);
         if (!t) throw new Error('its files could not be sized');
         SIZES[source.ref] = t;
@@ -426,6 +517,7 @@ function showList() {
     $('link').setAttribute('aria-expanded', 'true');
     active = -1;
 }
+const SEARCH_TAGS = ['text-generation', 'image-text-to-text'];
 async function search(q) {
     searchAbort?.abort();
     const local = matchKnown(q, KNOWN_GOOD).slice(0, 4).map((e) => ({ id: e.id, badge: badge(e, KNOWN),
@@ -434,14 +526,29 @@ async function search(q) {
     showList();
     const ctl = searchAbort = new AbortController();
     try {
-        const u = new URL('https://huggingface.co/api/models');
-        for (const [k, v] of [['search', q], ['pipeline_tag', 'text-generation'], ['sort', 'downloads'], ['limit', '20']])
-            u.searchParams.set(k, v);
-        const found = await (await fetch(u, { signal: ctl.signal })).json();
+        // Both tags: a model that also reads images is listed under
+        // image-text-to-text only, and searching text-generation alone hid
+        // Qwen3.8-Flash-Next behind twenty re-uploads of it. A tag that
+        // fails to answer leaves the other's results.
+        const lists = await Promise.all(SEARCH_TAGS.map(async (tag) => {
+            const u = new URL('https://huggingface.co/api/models');
+            for (const [k, v] of [['search', q], ['pipeline_tag', tag], ['sort', 'downloads'], ['limit', '20']])
+                u.searchParams.set(k, v);
+            try {
+                const got = await (await fetch(u, { signal: ctl.signal })).json();
+                return Array.isArray(got) ? got : [];
+            } catch (e) {
+                if (e.name === 'AbortError') throw e;
+                console.info(`create: search for ${tag} failed`, e);
+                return [];
+            }
+        }));
         if (ctl !== searchAbort || $('link').value.trim() !== q) return;
+        // One list, most downloaded first, as each tag's own list is.
+        const found = lists.flat().sort((a, b) => (b?.downloads ?? 0) - (a?.downloads ?? 0));
         const seen = new Set(local.map((r) => r.id));
         const rank = { runs: 0, likely: 1, original: 2, no: 3 };
-        const more = (Array.isArray(found) ? found : []).filter((m) => m?.id && !seen.has(m.id))
+        const more = found.filter((m) => m?.id && !seen.has(m.id) && seen.add(m.id))
             .map((m) => ({ id: m.id, badge: badge({ id: m.id, tags: m.tags ?? [] }, KNOWN),
                            meta: m.downloads ? `${countLabel(m.downloads)} downloads` : '' }))
             // Ones that should run first, HuggingFace's order within each.
@@ -481,7 +588,7 @@ $('link').addEventListener('blur', () => setTimeout(closeList, 0));
 // not answer is an older one, or a dev setup with no route: not offered.
 (async () => {
     try {
-        const { sources } = await (await fetch('/sources.json')).json();
+        const { sources } = await server;
         if (!sources?.includes('hf')) return;
         try { setToken(localStorage.getItem('hf_token')); } catch { /* storage blocked */ }
         $('bring').hidden = false;
@@ -503,6 +610,7 @@ $('link').addEventListener('blur', () => setTimeout(closeList, 0));
     await Promise.all(offered.map(async (m) => {
         try {
             const man = await (await fetch(`${m.url.replace(/\/$/, '')}/manifest.json`)).json();
+            await serverSessions;
             const t = sizesOf(man, m.id);
             if (t) SIZES[m.id] = t;
         } catch (err) {
@@ -534,14 +642,17 @@ function create() {
     // at once reuse each other's prefill instead of repeating it.
     store(() => sessionStorage.setItem(snapsKey(secret), String(state.snaps)));
     store(() => sessionStorage.setItem(nameKey(secret), cleanName($('name').value)));
-    saveChoice(lend ? { contribute: true, limit: `${lend}gb` } : { contribute: false, limit: '' });
+    // The creator is not shown the join screen, so an answer about another
+    // cluster's experts is not carried into this one.
+    saveChoice({ ...(lend ? { contribute: true, limit: `${lend}gb` } : { contribute: false, limit: '' }),
+                 experts: null, expertGb: null });
     // LEGACY_MODEL's links name no model, as every link did before there
     // was a choice (web/room.js).
     // A model brought by link is named by its reference, percent-encoded.
     const model = isModelRef(state.model) ? encodeURIComponent(state.model) : state.model;
     // A MoE model's joiners offload its experts (engine.js 'auto' mode).
     location.href = `/chat#mesh=${secret}${state.model !== LEGACY_MODEL ? `&model=${model}` : ''}`
-        + (MOE[state.model] ? '&experts=auto' : '');
+        + (MOE[state.model] ? `&experts=auto${state.expert ? `&expertVram=${state.expert}` : ''}` : '');
 }
 $('create').addEventListener('click', create);
 $('createMini').addEventListener('click', create);

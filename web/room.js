@@ -76,13 +76,16 @@ export function newSecret() {
 // `from`, if given, is the inviter's name, shown to whoever opens the link.
 // It is not authenticated and plays no part in the keys. `model` is the
 // cluster's model id, left out for LEGACY_MODEL's links. `experts` is the
-// link's expert mode, kept from the link the cluster was made with.
-export function inviteUrl(secret, base = globalThis.location, from = '', model = null, experts = null) {
+// link's expert mode, and `expertVram` its expert cache in GiB (the create
+// page's MoE settings), both kept from the link the cluster was made with.
+export function inviteUrl(secret, base = globalThis.location, from = '', model = null, experts = null,
+                          expertVram = null) {
     const u = new URL(base.href);
     u.search = '';
     const name = cleanName(from);
     u.hash = `mesh=${secret}${model ? `&model=${isModelRef(model) ? encodeURIComponent(model) : model}` : ''}`
         + `${experts && EXPERTS_RE.test(experts) ? `&experts=${experts}` : ''}`
+        + `${experts && EXPERT_VRAM_RE.test(String(expertVram ?? '')) ? `&expertVram=${expertVram}` : ''}`
         + `${name ? `&from=${encodeURIComponent(name)}` : ''}`;
     return u.href;
 }
@@ -100,7 +103,7 @@ export function cleanName(s) {
 // The inviter's name in a `location.hash`, or '' when there is none or the
 // hash is not an invite.
 export function inviteFrom(hash) {
-    const m = /^#?mesh=[A-Za-z0-9_-]{22}(?:&model=[^&]*)?(?:&experts=[^&]*)?&from=([^&]*)$/.exec(hash ?? '');
+    const m = /^#?mesh=[A-Za-z0-9_-]{22}(?:&model=[^&]*)?(?:&experts=[^&]*)?(?:&expertVram=[^&]*)?&from=([^&]*)$/.exec(hash ?? '');
     if (!m) return '';
     try { return cleanName(decodeURIComponent(m[1])); } catch { return ''; }
 }
@@ -109,7 +112,7 @@ export function inviteFrom(hash) {
 //
 // An empty hash is the global mesh. Anything else must be exactly
 // `#mesh=<22 base64url characters>`, optionally followed by `&model=<id>`,
-// `&experts=<mode>` and then `&from=<name>`.
+// `&experts=<mode>`, `&expertVram=<GiB>` and then `&from=<name>`.
 // A damaged or mistyped invite throws; it does not fall back to the public
 // mesh, where someone expecting a private chat would be exposed.
 export function readInvite(hash) {
@@ -127,10 +130,23 @@ export function readInvite(hash) {
     if (m[3] != null && !EXPERTS_RE.test(m[3])) {
         throw new Error(`the expert setting in this link ("${m[3].slice(0, 20)}") is damaged. Ask for the link again.`);
     }
+    if (m[4] != null && !EXPERT_VRAM_RE.test(m[4])) {
+        throw new Error(`the expert cache in this link ("${m[4].slice(0, 20)}") is damaged. Ask for the link again.`);
+    }
     return m[1];
 }
 
-const INVITE_RE = /^mesh=([^&]*)(?:&model=([^&]*))?(?:&experts=([^&]*))?(?:&from=[^&]*)?$/;
+const INVITE_RE = /^mesh=([^&]*)(?:&model=([^&]*))?(?:&experts=([^&]*))?(?:&expertVram=([^&]*))?(?:&from=[^&]*)?$/;
+// An expert cache size in GiB: up to three digits and one decimal.
+const EXPERT_VRAM_RE = /^\d{1,3}(?:\.\d)?$/;
+
+// The expert cache a link asks each computer to keep, in GiB, or null for
+// none (each tab then sizes its own). Throws as readInvite() does.
+export function inviteExpertVram(hash) {
+    if (readInvite(hash) == null) return null;
+    const raw = INVITE_RE.exec((hash ?? '').replace(/^#/, ''))[4];
+    return raw != null && Number(raw) > 0 ? Number(raw) : null;
+}
 
 // The expert mode in an invite `location.hash` (`auto`, …), or null for none.
 // Throws as readInvite() does for a bad link.
