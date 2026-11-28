@@ -14,7 +14,7 @@ import { checkDims, scratchBytes, segScratchBytes } from './model/model.js';
 import { loadManifest, loadBlock, loadEmbed, loadHead, loadMtp, dimsFromManifest,
          expertsDesc, loadFileInto, activeWeights } from './model/loader.js';
 import { makePle, httpPleReader } from './ple.js';
-import { makeExpertStore } from './model/experts.js';
+import { makeExpertStore, expertHostPlan, defaultExpertRam, UPLOAD_COST } from './model/experts.js';
 import { ingestExperts, OpfsExpertReader, persistStorage, expertFileName,
          EXPERT_DISK_DIR } from './model/expert-disk.js';
 import { Runner, KEEP_WARM_MS, COALESCE_WINDOW } from './model/stage.js';
@@ -67,12 +67,17 @@ const keepChunk = (samples, a) => samples.push({ kind: 'prefill', n: a.n, rt: a.
 // binds nothing locally and #prepare() constructs one.
 // serve()'s `experts` option, normalized: null (resident — the default, and
 // the only choice on a dense model), or the offload mode with its two budgets
-// in bytes. `ramBytes` is a pledge: mode 'ram' refuses to park past it
-// (experts.js), and in mode 'disk' it funds the T1 cache instead.
+// in bytes. `ramBytes` is a pledge of REAL system RAM, every host-visible
+// buffer charged at experts.js UPLOAD_COST: mode 'ram' refuses to park past
+// it, and mode 'disk' spends it on a staging ring and capped reads in flight
+// (expertHostPlan) — plus a T1 cache only when the page set it explicitly
+// (?expertRam=). Unset, it is a small share of the machine
+// (defaultExpertRam): the experts live in OPFS and the OS file cache holds
+// the hot ones, giving memory back under pressure, which no page can watch.
 //
 // Mode 'auto' (what a MoE cluster's invite links ask for, web/room.js) is
-// resolved per claim in #fill: 'ram' when the claimed layers' expert files
-// fit the RAM pledge, else 'disk'. A null `vramBytes` means "size it to the
+// resolved per claim in #fill: 'ram' when the claimed layers' expert files,
+// at UPLOAD_COST, fit the RAM pledge, else 'disk'. A null `vramBytes` means "size it to the
 // claim": at least EXPERT_VRAM, and never under the store's floor for the
 // layers held (split.js expertCacheBytes), which a fixed default can miss —
 // Flash-Next's floor is ~2.5 GiB.
@@ -88,7 +93,8 @@ function offloadOpts(experts) {
         throw new Error(`experts mode '${experts.mode}': resident, ram, disk or auto`);
     }
     return { mode: experts.mode, want: experts.mode,
-             ramBytes: experts.ramBytes ?? 4 * 2 ** 30,
+             ramBytes: experts.ramBytes ?? defaultExpertRam(globalThis.navigator?.deviceMemory),
+             ramExplicit: experts.ramBytes != null,
              vramBytes: experts.vramBytes ?? null,
              readers: experts.readers };
 }
@@ -531,18 +537,29 @@ export class Engine {
                 const o = this.#offload;
                 if (o.want === 'auto') {
                     const parked = layers.reduce((n, l) => n + expertFileBytes(d, l + blockLo), 0);
-                    o.mode = parked <= o.ramBytes ? 'ram' : 'disk';
+                    o.mode = parked * UPLOAD_COST <= o.ramBytes ? 'ram' : 'disk';
                 }
                 // Sized to the claim unless the URL set it; the selection
                 // buffer (rows × K ids) comes out of the same budget.
                 const vramBytes = o.vramBytes ?? Math.max(EXPERT_VRAM,
                     expertCacheBytes(d, layers.length)) + tMax * d.moe.K * 4;
+                // In disk mode the RAM pledge buys the ring, the reads in
+                // flight and (asked for explicitly) a T1 cache; the reader
+                // arrives after the first layer's ingest.
+                let disk = null;
+                if (o.mode === 'disk') {
+                    const recBytes = descs.values().next().value.record_bytes;
+                    const plan = expertHostPlan({ recBytes, K: d.moe.K,
+                        ramBytes: o.ramBytes, explicit: o.ramExplicit });
+                    if (plan.short) this.#emit('progress', { text: `experts: the `
+                        + `${(o.ramBytes / 2 ** 20).toFixed(0)} MiB of RAM lent to them is under `
+                        + `the ~${(plan.hostBytes / 2 ** 20).toFixed(0)} MiB minimum; using the minimum` });
+                    disk = { t1Bytes: plan.t1Bytes, ringSlots: plan.ringSlots,
+                             inflightBytes: plan.inflightBytes };
+                }
                 store = makeExpertStore(device, d, {
                     layers, descs, mode: o.mode, vramBytes,
-                    ramBytes: o.ramBytes, rows: tMax,
-                    // In disk mode the RAM pledge funds the T1 cache; the
-                    // reader arrives after the first layer's ingest.
-                    disk: o.mode === 'disk' ? { t1Bytes: o.ramBytes } : null,
+                    ramBytes: o.ramBytes, rows: tMax, disk,
                 }).build({ K: d.moe.K });
                 await store.checkAlloc();
                 runner.attachExperts(store);
@@ -858,9 +875,24 @@ export class Engine {
             return;
         }
         await persistStorage();
-        const { key } = await ingestExperts({ baseUrl, manifest,
-            layers: new Map([[b, desc]]),
-            onProgress: ({ done, total }) => step(done, total) });
+        // A private window keeps site storage in memory and caps it (Chrome:
+        // ~1 GB, measured 2026-11, while estimate() still reports 10 GiB — so
+        // no precheck can tell); a full disk refuses the same way. Either
+        // ends the ingest with QuotaExceededError, early and cheaply: say
+        // which two things it can be.
+        let key;
+        try {
+            ({ key } = await ingestExperts({ baseUrl, manifest,
+                layers: new Map([[b, desc]]),
+                onProgress: ({ done, total }) => step(done, total) }));
+        } catch (err) {
+            if (err?.name !== 'QuotaExceededError' && !/quota/i.test(err?.message ?? '')) throw err;
+            throw Object.assign(new Error(`the browser would not store this model's experts on disk `
+                + `(${(desc.size / 2 ** 30).toFixed(2)} GiB for this block alone). Either the disk is `
+                + `full, or this is a private window, which keeps site storage in memory and caps `
+                + `it near 1 GB. Free some disk space, or open the link in a normal window.`),
+                { cause: err, name: 'QuotaExceededError' });
+        }
         if (!this.#reader) {
             // `?expertReaders=` tunes the OPFS read width. Measured neutral on
             // the 30B (the disk tier is not read-parallelism bound: per token
@@ -1267,4 +1299,7 @@ export class Engine {
     get lastFed() { return this.#lastFed; }
     get lastProfile() { return this.#lastProfile; }
     get vramBytes() { return this.#runner?.vramBytes ?? 0; }
+    // The expert store's own system RAM (real bytes, experts.js hostBytes):
+    // 0 when nothing is offloaded. The OS file cache is not in it.
+    get expertHostBytes() { return this.#runner?.experts?.hostBytes?.() ?? 0; }
 }

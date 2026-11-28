@@ -2325,7 +2325,9 @@ export class Runner {
             rb.unmap();
             await store.prepare(layer, sel, T, K);
             const e2 = device.createCommandEncoder({ label: lbl });
-            const r = store.plan(e2, layer, sel, T, K);
+            // A warm-up's dummy token must not seed the RAM cache.
+            const r = store.plan(e2, layer, sel, T, K,
+                { admit: plans.some((p) => p.h.s !== WARMUP) });
             let selBuf = s.moeSel, tables;
             if (r.remap) {
                 device.queue.writeBuffer(store.selSlots, 0, r.remap);

@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Expert offload stress</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; color: #222; }
+  label { display: inline-block; margin: 0 1rem .5rem 0; }
+  input { width: 5rem; }
+  table { border-collapse: collapse; margin-top: 1rem; font-variant-numeric: tabular-nums; }
+  td, th { border-bottom: 1px solid #ddd; padding: .25rem .6rem; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  #log { white-space: pre-wrap; font: 12px ui-monospace, monospace; color: #555; }
+</style>
+</head>
+<body>
+<h1>Expert offload stress</h1>
+<p>Runs ClusterChat's disk tier for offloaded MoE experts the way a peer uses it: expert files in this
+site's storage (OPFS), read on demand into a small GPU slot pool, with the store's own RAM kept small.
+The routing is synthetic. It writes <b id="size">…</b> to this browser's site storage, once, and
+reuses it. To measure the OS file cache, compare the <i>first pass</i> with the <i>repeat</i>: the
+repeat reads the same experts in the same order.</p>
+<label>layers <input id="layers" type="number" value="24"></label>
+<label>experts <input id="experts" type="number" value="128"></label>
+<label>MiB per expert <input id="rec" type="number" value="4.8" step="0.1"></label>
+<button id="go">Run</button> <button id="wipe">Delete the test files</button>
+<table id="out" hidden><thead><tr><th>phase</th><th>tokens</th><th>ms/token p50</th><th>p90</th>
+  <th>disk reads/token</th><th>read GB/s</th></tr></thead><tbody></tbody></table>
+<p id="log"></p>
+<script type="module">
+import { makeStress } from './expert-stress.js';
+const $ = (id) => document.getElementById(id);
+const log = (s) => { $('log').textContent += s + '\n'; };
+const geom = () => ({ layers: +$('layers').value, nExp: +$('experts').value,
+                      rec: Math.floor(+$('rec').value * 2 ** 20 / 4096) * 4096 });
+const showSize = () => { const g = geom(); $('size').textContent = `${(g.layers * g.nExp * g.rec / 2 ** 30).toFixed(1)} GiB`; };
+for (const id of ['layers', 'experts', 'rec']) $(id).oninput = showSize;
+showSize();
+const q = (a, p) => { const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
+function row(ST, phase) {
+    const L = ST.s.log.filter((x) => x.phase === phase), g = geom();
+    const reads = L.reduce((a, x) => a + x.misses, 0), ms = L.reduce((a, x) => a + x.readMs, 0);
+    const tr = document.createElement('tr');
+    for (const v of [phase, L.length, q(L.map((x) => x.ms), .5).toFixed(0), q(L.map((x) => x.ms), .9).toFixed(0),
+                     (reads / L.length).toFixed(1), (reads * g.rec / 1e9 / (ms / 1000)).toFixed(2)]) {
+        const td = document.createElement('td'); td.textContent = v; tr.append(td);
+    }
+    $('out').tBodies[0].append(tr);
+    $('out').hidden = false;
+}
+$('go').onclick = async () => {
+    $('go').disabled = true;
+    try {
+        const g = geom();
+        log(`${navigator.userAgent}\ndeviceMemory ${navigator.deviceMemory ?? 'not exposed'}`);
+        let ST = makeStress();
+        log('writing the expert files (first run only)…');
+        await ST.setup({ ...g, onProgress: (i, n) => log(`  layer ${i}/${n}`) });
+        const run = async (seed) => {
+            ST = makeStress();
+            const o = await ST.open({ ...g, seed });
+            log(`store: ${o.P} slots per layer, ring ${o.plan.ringSlots}, its own RAM ≈ ${(o.hostBytes / 2 ** 20).toFixed(0)} MiB`);
+            return ST;
+        };
+        ST = await run(7);
+        await ST.decode(60, 'first pass'); row(ST, 'first pass');
+        await ST.prefill(2, 32, 'prompts'); row(ST, 'prompts');
+        ST.close();
+        ST = await run(7);
+        await ST.decode(60, 'repeat'); row(ST, 'repeat');
+        ST.close();
+        log('done. Please send the table and the two lines at the top.');
+    } catch (e) { log(`FAILED: ${e.message}`); }
+    $('go').disabled = false;
+};
+$('wipe').onclick = async () => {
+    await (await navigator.storage.getDirectory()).removeEntry('clusterchat-stress', { recursive: true }).catch(() => {});
+    log('deleted.');
+};
+if (new URLSearchParams(location.search).has('driven')) $('go').hidden = true;
+</script>
+</body>
+</html>

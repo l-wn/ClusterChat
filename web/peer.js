@@ -324,7 +324,11 @@ function refresh() {
     ui.peerid.textContent = net.id == null ? '—' : `peer ${net.id}`;
 
     // This tab's own GPU memory, not the cluster's.
-    ui.vram.textContent = engine.runner ? `${(engine.vramBytes / 2 ** 30).toFixed(2)} GiB` : '—';
+    // Offloaded experts add the store's own system RAM (not the OS file
+    // cache, which gives itself back): shown so a squeeze is never invisible.
+    const hostRam = engine.expertHostBytes;
+    ui.vram.textContent = engine.runner ? `${(engine.vramBytes / 2 ** 30).toFixed(2)} GiB`
+        + (hostRam ? ` · RAM ≈ ${(hostRam / 2 ** 30).toFixed(2)} GiB for experts` : '') : '—';
     ui.lentFor.textContent = lentFor();
     ui.ctx.textContent = `${engine.ctxLen.toLocaleString()} / ${engine.ctxMax.toLocaleString()} tokens`;
 

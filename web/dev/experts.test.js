@@ -20,7 +20,7 @@
 
 import { F32, uploadF32, uploadQ8 } from '../model/kernels.js';
 import { Runner } from '../model/stage.js';
-import { makeExpertStore } from '../model/experts.js';
+import { makeExpertStore, UPLOAD_COST } from '../model/experts.js';
 import { ingestExperts, OpfsExpertReader, removeExperts, expertKey } from '../model/expert-disk.js';
 
 function makeRng(seed) {
@@ -247,7 +247,7 @@ async function runMode(device, q8, rows) {
     {
         const store = makeExpertStore(device, d, {
             layers: [0, 1], descs, mode: 'ram', rows: CHUNKS * T_CHUNK + T_CHUNK,
-            vramBytes: NEXP * per + 4 * per + 4096, ramBytes: 2 * NEXP * sets[0].desc.record_bytes,
+            vramBytes: NEXP * per + 4 * per + 4096, ramBytes: (2 * NEXP * sets[0].desc.record_bytes) * UPLOAD_COST,
         }).build({ K });
         await store.checkAlloc();
         assert('the pool is small enough to churn', store.P === 2, `P=${store.P}`);
@@ -270,7 +270,7 @@ async function runMode(device, q8, rows) {
     {
         const store = makeExpertStore(device, d, {
             layers: [0, 1], descs, mode: 'ram', rows: CHUNKS * T_CHUNK + T_CHUNK,
-            vramBytes: NEXP * per + 4 * per + 4096, ramBytes: 2 * NEXP * sets[0].desc.record_bytes,
+            vramBytes: NEXP * per + 4 * per + 4096, ramBytes: (2 * NEXP * sets[0].desc.record_bytes) * UPLOAD_COST,
         }).build({ K });
         for (const l of [0, 1]) store.park(l, sets[l].blob);
         const r = runnerFor(device, d, w);
@@ -291,7 +291,7 @@ async function runMode(device, q8, rows) {
     {
         const store = makeExpertStore(device, d, {
             layers: [0, 1], descs, mode: 'ram', rows: CHUNKS * T_CHUNK + T_CHUNK,
-            vramBytes: 9 * per + 256, ramBytes: 2 * NEXP * sets[0].desc.record_bytes,
+            vramBytes: 9 * per + 256, ramBytes: (2 * NEXP * sets[0].desc.record_bytes) * UPLOAD_COST,
         }).build({ K });
         await store.checkAlloc();
         assert('shared: the layout auto-selected', store.shared === true,
@@ -332,7 +332,10 @@ async function runMode(device, q8, rows) {
         const store = makeExpertStore(device, d, {
             layers: [0, 1], descs, mode: 'disk', rows: CHUNKS * T_CHUNK + T_CHUNK,
             vramBytes: NEXP * per + 4 * per + 4096,
-            disk: { reader, t1Bytes: 5 * sets[0].desc.record_bytes, ringSlots: 2 },
+            // inflightBytes of one record: every wide prepare() reads in
+            // batches of K, with a GPU wait between them (experts.js _batch).
+            disk: { reader, t1Bytes: 5 * sets[0].desc.record_bytes, ringSlots: 2,
+                    inflightBytes: sets[0].desc.record_bytes },
         }).build({ K });
         await store.checkAlloc();
         store.attach(0);
@@ -344,6 +347,8 @@ async function runMode(device, q8, rows) {
             assert(`disk: job ${i} rows bit-identical`, sameBits(want[i], got[i]));
         }
         assert('disk: the file was read', store.counts.diskReads > 0);
+        assert('disk: wide passes read in batches', store.counts.regionLoads > 0
+            && store._batch() === K, `batch=${store._batch()} regionLoads=${store.counts.regionLoads}`);
         assert('disk: T1 served repeat misses', store.counts.t1Hits > 0,
             `t1Hits=${store.counts.t1Hits} admits=${store.counts.t1Admits}`);
         store.destroy();

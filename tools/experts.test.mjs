@@ -14,7 +14,8 @@
 
 import './stub-gpu.mjs';
 import { makeGpu } from './stub-gpu.mjs';
-import { makeExpertStore, recordGeom, ExpertT1, StageRing } from '../web/model/experts.js';
+import { makeExpertStore, recordGeom, ExpertT1, StageRing, UPLOAD_COST, READ_COST,
+         expertHostPlan, defaultExpertRam } from '../web/model/experts.js';
 import { q8Of } from '../web/model/kernels.js';
 
 let pass = 0, fail = 0;
@@ -105,7 +106,7 @@ console.log('\nram mode: experts land in slots, the copies read the parked recor
     const { device } = world();
     // P small enough to force eviction: 4 slots, 8 experts.
     const store = storeFor(device, { mode: 'ram', vramBytes: 4 * PER + 256 * 2 * 4,
-                                     ramBytes: 8 * REC, rows: 256 });
+                                     ramBytes: (8 * REC) * UPLOAD_COST, rows: 256 });
     store.build({ K: 2 });
     store.park(0, fileBytes());
     eq('P is the vram budget over the per-expert size', store.pools(0).P, 4);
@@ -142,7 +143,7 @@ console.log('\nram mode: the parked tier enforces its RAM pledge');
 {
     const { device } = world();
     const store = storeFor(device, { mode: 'ram', vramBytes: 4 * PER + 4096,
-                                     ramBytes: 7 * REC });     // one record short
+                                     ramBytes: (7 * REC) * UPLOAD_COST });     // one record short
     store.build({ K: 2 });
     let threw = '';
     try { store.park(0, fileBytes()); } catch (err) { threw = err.message; }
@@ -154,7 +155,7 @@ console.log('\nram mode: a chunked parkWriter spans buffer segments');
     const { device } = world();
     device.limits.maxBufferSize = 3 * REC;     // forces 3+3+2 records per buffer
     const store = storeFor(device, { mode: 'ram', vramBytes: 2 * PER + 4096,
-                                     ramBytes: 8 * REC });
+                                     ramBytes: (8 * REC) * UPLOAD_COST });
     store.build({ K: 2 });
     const w = store.parkWriter(0);
     const all = fileBytes();
@@ -179,7 +180,7 @@ console.log('\nwithout a region, a pass needing more than P distinct experts thr
 {
     const { device } = world();
     const store = storeFor(device, { mode: 'ram', vramBytes: 2 * PER + 4096,
-                                     ramBytes: 8 * REC });
+                                     ramBytes: (8 * REC) * UPLOAD_COST });
     store.build({ K: 2 });
     store.park(0, fileBytes());
     let threw = false;
@@ -193,7 +194,7 @@ console.log('\nthe region takes a pass wider than the pool');
     const { device } = world();
     const store = storeFor(device, { mode: 'ram', region: true,
                                      vramBytes: 2 * PER + 8 * PER + 4096,
-                                     ramBytes: 8 * REC });
+                                     ramBytes: (8 * REC) * UPLOAD_COST });
     store.build({ K: 2 });
     store.park(0, fileBytes());
     eq('the region left P=2', store.pools(0).P, 2);
@@ -323,7 +324,7 @@ console.log('\nbytes accounting matches the geometry');
     const { device } = world();
     const store = makeExpertStore(device, d, {
         layers: [0, 1], descs: new Map([[0, DESC], [1, DESC]]), mode: 'ram',
-        region: false, vramBytes: 2 * 5 * PER + 4096, ramBytes: 2 * 8 * REC, rows: 256 });
+        region: false, vramBytes: 2 * 5 * PER + 4096, ramBytes: (2 * 8 * REC) * UPLOAD_COST, rows: 256 });
     store.build({ K: 2 });
     for (const l of [0, 1]) store.park(l, fileBytes());
     const P = store.pools(0).P;
@@ -337,7 +338,7 @@ console.log('\nq8 pools carry scales buffers the fills also write');
     const { device } = world();
     const store = makeExpertStore(device, d, {
         layers: [0], descs: new Map([[0, Q8DESC]]), mode: 'ram', region: false,
-        vramBytes: 4 * 3 * 240 + 4096, ramBytes: 8 * REC, rows: 256 });
+        vramBytes: 4 * 3 * 240 + 4096, ramBytes: (8 * REC) * UPLOAD_COST, rows: 256 });
     store.build({ K: 2 });
     store.park(0, fileBytes());
     ok('the pool gate table is q8 (scales attached)', !!q8Of(store.pools(0).gate));
@@ -353,7 +354,7 @@ console.log('\nq8 pools carry scales buffers the fills also write');
 // exactly n slots across both layers (sharedP = n/2 each).
 const sharedStore = (device, vram, opts = {}) => makeExpertStore(device, d, {
     layers: [0, 1], descs: new Map([[0, DESC], [1, DESC]]), mode: 'ram',
-    vramBytes: vram, ramBytes: 2 * 8 * REC, rows: 256, ...opts });
+    vramBytes: vram, ramBytes: (2 * 8 * REC) * UPLOAD_COST, rows: 256, ...opts });
 
 console.log('\nshared region: the feasibility gate');
 {
@@ -472,6 +473,76 @@ console.log('\nshared region: destroy frees the one table set exactly once');
     ok('something was allocated', gpu.allocated() > 0);
     store.destroy();
     eq('every buffer came back (no leak, no double count)', gpu.allocated(), 0);
+}
+
+console.log('\nthe host RAM plan: small, fixed, charged at real cost');
+{
+    const GiB = 2 ** 30, MiB = 2 ** 20;
+    eq('default pledge on an 8 GiB-reported machine', defaultExpertRam(8), Math.round(0.15 * 8 * GiB));
+    eq('a 2 GiB machine gets the 0.5 GiB floor', defaultExpertRam(2), 0.5 * GiB);
+    eq('a huge machine gets the 2 GiB ceiling', defaultExpertRam(64), 2 * GiB);
+    eq('unknown (Firefox, Safari): 1 GiB', defaultExpertRam(undefined), GiB);
+    const rec = 4.8 * MiB;                                  // a Qwen3-30B-A3B record
+    const p = expertHostPlan({ recBytes: rec, K: 8, ramBytes: 1.2 * GiB });
+    eq('the ring is max(2K, 16) slots', p.ringSlots, 16);
+    eq('reads in flight are capped at 256 MiB', p.inflightBytes, 256 * MiB);
+    eq('no T1 unless asked for', p.t1Bytes, 0);
+    ok('the plan fits the default pledge', !p.short && p.hostBytes <= 1.2 * GiB, `${p.hostBytes}`);
+    const x = expertHostPlan({ recBytes: rec, K: 8, ramBytes: 4 * GiB, explicit: true });
+    ok('an explicit pledge funds T1 with what is left, at UPLOAD_COST',
+        x.t1Bytes > 0 && Math.abs(x.hostBytes - 4 * GiB) < rec * UPLOAD_COST, `${x.t1Bytes} ${x.hostBytes}`);
+    const s = expertHostPlan({ recBytes: rec, K: 8, ramBytes: 10 * MiB });
+    ok('a pledge under the minimum runs at the minimum, flagged',
+        s.short && s.ringSlots === 8 && s.inflightBytes === 8 * rec && s.t1Bytes === 0);
+}
+
+console.log('\nprepare(): a wide pass reads in batches capped by inflightBytes');
+{
+    const { device, writes } = world();
+    let waits = 0;
+    device.queue.onSubmittedWorkDone = async () => { waits++; };
+    let now = 0, peak = 0;
+    const reader = { read: async (layer, e) => {
+        peak = Math.max(peak, ++now);
+        await new Promise((r) => setTimeout(r, 1));
+        now--;
+        return new Uint8Array(REC).fill(e);
+    } };
+    const store = makeExpertStore(device, d, { layers: [0], descs: new Map([[0, DESC]]),
+        mode: 'disk', vramBytes: 8 * PER + 2 * PER + 2048,
+        disk: { reader, t1Bytes: 0, ringSlots: 2, inflightBytes: 2 * REC } }).build({ K: 2 });
+    store.attach(0);
+    const sel = new Uint32Array([0, 1, 2, 3, 4, 5]);          // T=3, K=2: 6 distinct > P=2
+    await store.prepare(0, sel, 3, 2);
+    eq('at most one batch (2 records) in flight', peak, 2);
+    eq('the GPU caught up between the three batches', waits, 2);
+    eq('every distinct expert was written into the region (3 slices each)', writes.length, 6 * 3);
+    const r = store.plan(enc(), 0, sel, 3, 2);
+    ok('plan() takes the region and copies nothing more', r.region === true);
+    eq('hostBytes: ring at UPLOAD_COST plus one batch at READ_COST',
+        store.hostBytes(), Math.round(2 * REC * UPLOAD_COST + 2 * REC * READ_COST));
+}
+
+console.log('\nplan({ admit: false }): a warm-up never seeds T1');
+{
+    const { device } = world();
+    const reader = { read: async (layer, e) => new Uint8Array(REC).fill(e) };
+    const mk = () => {
+        const s = storeFor(device, { mode: 'disk', vramBytes: 4 * PER + 4096,
+            disk: { reader, t1Bytes: 8 * REC, ringSlots: 2 } });
+        s.build({ K: 2 });
+        s.attach(0);
+        return s;
+    };
+    const sel = new Uint32Array([3, 5, 0, 7]);
+    const warm = mk();
+    await warm.prepare(0, sel, 2, 2);
+    warm.plan(enc(), 0, sel, 2, 2, { admit: false });
+    eq('nothing admitted from a warm-up pass', warm.counts.t1Admits, 0);
+    const real = mk();
+    await real.prepare(0, sel, 2, 2);
+    real.plan(enc(), 0, sel, 2, 2);
+    ok('the same pass from real traffic is admitted', real.counts.t1Admits > 0);
 }
 
 function slotOf(store, e) {

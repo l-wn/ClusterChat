@@ -142,6 +142,7 @@ function snapshot(engine, convIds, cache) {
         ctxMax: engine.ctxMax,
         ran: engine.ran,
         vramBytes: engine.vramBytes,
+        expertHostBytes: engine.expertHostBytes,
         vramLimit: engine.vramLimit,
         blocksPerSec: engine.blocksPerSec,
         lastStopReason: engine.lastStopReason,

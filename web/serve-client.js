@@ -30,7 +30,7 @@ import { source as tokenizerSource } from './model/tokenizer.js';
 // yet", which is what the page showed before connect() resolved anyway.
 const EMPTY = {
     net: null, role: 'spectator', canPrompt: null, dims: null, ctxLen: 0, ctxMax: 0,
-    ran: 0, vramBytes: 0, vramLimit: Infinity, blocksPerSec: null, lastStopReason: null,
+    ran: 0, vramBytes: 0, expertHostBytes: 0, vramLimit: Infinity, blocksPerSec: null, lastStopReason: null,
     lastPromptTokens: 0, lastFed: 0, lastProfile: null, meshTag: null, manifest: null,
     conversation: null, history: new Uint32Array(0), runner: null, capacity: null,
 };
@@ -276,6 +276,7 @@ export class EngineClient {
     get ctxMax() { return this.snap.ctxMax; }
     get ran() { return this.snap.ran; }
     get vramBytes() { return this.snap.vramBytes; }
+    get expertHostBytes() { return this.snap.expertHostBytes ?? 0; }
     get vramLimit() { return this.snap.vramLimit; }
     get blocksPerSec() { return this.snap.blocksPerSec; }
     get lastStopReason() { return this.snap.lastStopReason; }

@@ -30,7 +30,9 @@ const TYPES = {
 // `signalPort` is the port signal-server.js listens on. Every /ws upgrade is
 // proxied to it. `onReport` receives whatever a page POSTs to /report, so a
 // hundred tabs can return results without a hundred CDP round trips.
-export function serve({ root, signalPort, onReport } = {}) {
+// `port` is 0 (any free port) unless a caller needs a stable origin — OPFS is
+// per origin, so a tool that keeps data there across runs pins one.
+export function serve({ root, signalPort, onReport, port = 0 } = {}) {
     const base = resolve(root);
 
     const server = createServer((req, res) => {
@@ -125,7 +127,7 @@ export function serve({ root, signalPort, onReport } = {}) {
     });
 
     return new Promise((res) => {
-        server.listen(0, '127.0.0.1', () => res({
+        server.listen(port, '127.0.0.1', () => res({
             port: server.address().port,
             close: () => new Promise((done) => { server.closeAllConnections?.(); server.close(done); }),
         }));

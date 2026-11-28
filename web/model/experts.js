@@ -59,6 +59,20 @@ import { makeStorage, makeQ8Storage, makeUpload, q8Of } from './kernels.js';
 // slices into a record.
 const PARTS = ['gate', 'up', 'down'];
 
+// What one byte of a host-visible upload buffer (MAP_WRITE|COPY_SRC: the
+// parked tier, T1, the staging ring) really costs in system RAM. Chrome keeps
+// the renderer's shared-memory mapping, a GPU-process copy and the driver's
+// own allocation: measured 2.25x on Linux + NVIDIA (2026-11, 1 GiB of slots
+// written, unmapped and used as copy sources; MemAvailable delta). Other
+// browsers and OSes are unmeasured, so this rounds up. Every RAM pledge is
+// charged at this rate; nothing in a page can see memory pressure coming
+// (no browser exposes it), so the pledge is the only guard there is.
+export const UPLOAD_COST = 2.5;
+
+// A disk read lives twice before it lands: the worker's transferred buffer in
+// the page, and Chrome's writeBuffer staging in the GPU process.
+export const READ_COST = 2;
+
 // One layer's record geometry, from the manifest's experts descriptor
 // (loader.js expertsDesc): where each part's data and scales sit inside the
 // 4 KiB-aligned record, and what one expert costs on the GPU. All offsets and
@@ -124,6 +138,42 @@ function sliceTable(device, sl, n) {
                  : makeStorage(device, n * sl.size);
 }
 
+// The RAM an offloading peer lends to experts when the page sets nothing: a
+// small share of the machine, in real bytes. `deviceMemory` is
+// navigator.deviceMemory (GiB, rounded, capped at 8 by Chrome; absent in
+// Firefox and Safari — then 1 GiB). Experts themselves live in OPFS, served
+// through the OS file cache, which gives memory back under pressure; this
+// pledge only buys what the store must hold itself.
+export function defaultExpertRam(deviceMemory) {
+    const GiB = 2 ** 30;
+    if (!(deviceMemory > 0)) return GiB;
+    return Math.round(Math.min(2 * GiB, Math.max(0.5 * GiB, 0.15 * deviceMemory * GiB)));
+}
+
+// How mode 'disk' spends a RAM pledge (`ramBytes`, real bytes): a staging
+// ring of upload buffers, a cap on reads in flight, and — only when the page
+// asked for RAM explicitly (`explicit`) — a T1 cache with what is left. By
+// default T1 is off: on a fast disk the OS file cache does its job (measured
+// 2026-11: cold and warm decode within 4%), and T1's upload buffers cost
+// UPLOAD_COST each. A pledge too small for the minimum (K ring slots, K
+// records in flight) still gets the minimum, flagged `short`, so a tiny
+// fixture or a small machine runs rather than refuses. Pure, for the tests.
+export function expertHostPlan({ recBytes, K, ramBytes, explicit = false }) {
+    const MAX_INFLIGHT = 256 * 2 ** 20;
+    let ringSlots = Math.max(2 * K, 16);
+    let inflightBytes = Math.max(K * recBytes, MAX_INFLIGHT);
+    const cost = () => ringSlots * recBytes * UPLOAD_COST + inflightBytes * READ_COST;
+    if (cost() > ramBytes) {
+        inflightBytes = K * recBytes;
+        ringSlots = Math.max(K, Math.min(ringSlots,
+            Math.floor((ramBytes - inflightBytes * READ_COST) / (recBytes * UPLOAD_COST))));
+    }
+    const left = ramBytes - cost();
+    const t1Bytes = explicit ? Math.max(0, Math.floor(left / UPLOAD_COST)) : 0;
+    return { ringSlots, inflightBytes, t1Bytes, short: left < 0,
+             hostBytes: Math.round(cost() + t1Bytes * UPLOAD_COST) };
+}
+
 export function makeExpertStore(device, d, opts = {}) {
     return new ExpertStore(device, d, opts);
 }
@@ -132,10 +182,11 @@ class ExpertStore {
     // `layers` are the indices the Runner calls held()/plan() with (its own
     // layer indexing); `descs` maps each to its manifest experts descriptor.
     // `vramBytes` buys the pools and the region; `ramBytes` caps the parked
-    // tier (mode 'ram') — a pledge, enforced; `rows` is the widest pass the
-    // remap must cover (the Runner's scratch rows). `disk` is
-    // { reader, t1Bytes, ringSlots } — the reader may arrive later through
-    // setDisk(), after the OPFS ingest.
+    // tier (mode 'ram') — a pledge of real RAM, enforced at UPLOAD_COST;
+    // `rows` is the widest pass the remap must cover (the Runner's scratch
+    // rows). `disk` is { reader, t1Bytes, ringSlots, inflightBytes } — the
+    // reader may arrive later through setDisk(), after the OPFS ingest;
+    // `inflightBytes` caps the disk reads one prepare() holds at once.
     constructor(device, d, { layers = [], descs = null, mode = 'ram', vramBytes = 0,
                              ramBytes = 0, rows = 256, region = true, disk = null } = {}) {
         this.device = device;
@@ -195,8 +246,9 @@ class ExpertStore {
     parkWriter(layer) {
         if (this.mode !== 'ram') throw new Error(`parkWriter in mode '${this.mode}'`);
         const g = this.g, total = g.recBytes * this.nExp;
-        if (this.parkedBytes + total > this.ramBytes) {
-            throw new Error(`parking layer ${layer}'s experts (${(total / 2 ** 30).toFixed(2)} GiB) `
+        if ((this.parkedBytes + total) * UPLOAD_COST > this.ramBytes) {
+            throw new Error(`parking layer ${layer}'s experts (${(total / 2 ** 30).toFixed(2)} GiB, `
+                + `~${(total * UPLOAD_COST / 2 ** 30).toFixed(2)} GiB of real RAM in the browser) `
                 + `would take over the ${(this.ramBytes / 2 ** 30).toFixed(2)} GiB of RAM this `
                 + `peer lends to experts`);
         }
@@ -378,6 +430,26 @@ class ExpertStore {
         return { vram, ram: this.parkedBytes + (this.t1?.bytes ?? 0) + (this.ring?.bytes ?? 0) };
     }
 
+    // What this store costs in real system RAM, as best a page can know it:
+    // upload buffers at UPLOAD_COST (T1 at its cap — it grows into it), plus
+    // one prepare()'s reads in flight at READ_COST. Not the OS file cache
+    // the disk reads go through: the OS gives that back under pressure.
+    hostBytes() {
+        const upload = this.parkedBytes + (this.t1 ? this.t1.cap * this.t1.slotBytes : 0)
+            + (this.ring?.bytes ?? 0);
+        const inflight = this.mode === 'disk' ? this._batch() * (this.g?.recBytes ?? 0) : 0;
+        return Math.round(upload * UPLOAD_COST + inflight * READ_COST);
+    }
+
+    // Records one prepare() reads at once: the in-flight cap, never under K
+    // (a decode row's own misses go together).
+    _batch() {
+        const rec = this.g?.recBytes ?? 1;
+        const cap = this.disk?.inflightBytes;
+        const K = this.d.moe?.K ?? 1;
+        return cap == null ? Infinity : Math.max(K, Math.floor(cap / rec));
+    }
+
     // --- Run-time: the cut ---
 
     // The distinct experts a selection names, in selection order (small K*T).
@@ -404,23 +476,53 @@ class ExpertStore {
         // SLRU touch happens once, in plan()'s order.
         const ids = (wide ? uniq : uniq.filter((e) => p.slotOf[e] < 0))
             .filter((e) => this.t1.find(this._key(layer, e), false) < 0);
-        const t = performance.now?.() ?? 0;
-        const bytes = new Map();
-        await Promise.all(ids.map(async (e) => bytes.set(e, await this.disk.reader.read(layer, e))));
+        // Read in batches of at most _batch() records, so a prompt's burst
+        // (most of a layer's experts) never sits in the page at once.
+        const B = this._batch();
+        let waitMs = 0;
+        const readBatch = async (from, n = B) => {
+            const part = ids.slice(from, from + n), got = new Map();
+            const r0 = performance.now?.() ?? 0;
+            await Promise.all(part.map(async (e) => got.set(e, await this.disk.reader.read(layer, e))));
+            waitMs += (performance.now?.() ?? 0) - r0;
+            return got;
+        };
         this.counts.diskReads += ids.length;
         this.counts.diskBytes += ids.length * this.g.recBytes;
-        this.counts.diskWaitMs += (performance.now?.() ?? 0) - t;
         if (wide) {
             // The region is filled here by queue.writeBuffer: it lands in
             // queue order — after everything already submitted, before the
             // encoder plan() records on. T1 hits are copied in plan() instead.
             // Region reads use T1 but admit nothing (a prompt's burst of
-            // experts must not evict the decode set).
-            for (const [e, b] of bytes) this._writeRegionExpert(e, b);
+            // experts must not evict the decode set). Between batches the
+            // GPU catches up, so Chrome's writeBuffer staging (a GPU-process
+            // pool the size of the burst it last saw) stays one batch big;
+            // the region is read by nothing submitted yet, so the wait only
+            // paces the uploads.
+            //
+            // Two half-batches overlap: the next one reads from disk while the
+            // GPU takes the one just written, so the cap still bounds what is
+            // held and the disk and the upload are not serialized.
+            const H = Math.max(this.d.moe?.K ?? 1, Math.floor(B / 2));
+            let next = readBatch(0, H);
+            for (let i = 0; i < ids.length; i += H) {
+                const got = await next;
+                next = i + H < ids.length ? readBatch(i + H, H) : null;
+                for (const [e, b] of got) this._writeRegionExpert(e, b);
+                got.clear();
+                if (next) await this.device.queue.onSubmittedWorkDone?.();
+            }
+            this.counts.diskWaitMs += waitMs;
             this._staged = { layer, region: new Set(ids) };
             this.counts.regionLoads++;
             this.counts.regionBytes += ids.length * this.g.recBytes;
         } else {
+            // A pool pass routes at most T·K experts (T small: the region
+            // takes anything wider than P), so its reads are kept together
+            // for plan(); batching here only spreads them in time.
+            const bytes = new Map();
+            for (let i = 0; i < ids.length; i += B) for (const [e, b] of await readBatch(i)) bytes.set(e, b);
+            this.counts.diskWaitMs += waitMs;
             // Pool misses stage through the ring when a mapped slot is free;
             // plan() copies out of it. A full ring falls back to writeBuffer —
             // correct, only slower.
@@ -436,8 +538,10 @@ class ExpertStore {
     // when the pass is wider than the pool — the caller then binds
     // regionTables() with the original selection. `enc` is the open command
     // encoder the fill copies are recorded on, so they land before the pass
-    // that reads them is submitted.
-    plan(enc, layer, sel, T, K) {
+    // that reads them is submitted. `admit: false` (a warm-up pass) keeps
+    // the pass's disk reads out of T1: a warm-up routes a dummy token, whose
+    // experts are not the ones real traffic will want.
+    plan(enc, layer, sel, T, K, { admit = true } = {}) {
         const p = this.pool.get(layer);
         if (this.mode === 'resident') {
             // The remap is the identity: sel already holds expert ids and the
@@ -461,7 +565,7 @@ class ExpertStore {
             const slot = this._victim(p, t0);
             if (slot < 0) throw new Error(`expert pool for layer ${layer} too small `
                 + `for ${distinct.length} distinct experts (P=${p.P}, no region)`);
-            this._fill(enc, layer, p, slot, e);
+            this._fill(enc, layer, p, slot, e, admit);
             this.counts.poolMisses++;
         }
         this._staged = null;
@@ -487,8 +591,8 @@ class ExpertStore {
     // the parked record, a T1 slot, a ring slot — or write staged bytes with
     // queue.writeBuffer (which lands before `enc` runs). A staged pool miss is
     // T1's admission point (admit-on-second-miss; never from the region path).
-    _fill(enc, layer, p, slot, e) {
-        const src = this._source(layer, e, true);
+    _fill(enc, layer, p, slot, e, admit = true) {
+        const src = this._source(layer, e, admit);
         for (const part of PARTS) {
             const sl = this.g.slices[part], dst = p[part];
             this._landSlice(enc, src, sl, dst,
