@@ -16,7 +16,7 @@
 //
 //   node tools/stage.test.mjs
 
-import { Runner, MAX_QUEUE, MAX_SESSION_QUEUE } from '../web/model/stage.js';
+import { Runner, MAX_QUEUE, MAX_SESSION_QUEUE, COALESCE_WINDOW } from '../web/model/stage.js';
 import { adoptPages, freePages } from '../web/model/model.js';
 import { fromF16 } from '../web/f16.js';
 import { device, D, L, N, SINGLE, BLOCK_TENSORS, marker, weightsFor, pieceFor,
@@ -1939,6 +1939,238 @@ console.log('\nbatching: jobs queued together run as one pass');
                            r.run({ ...job('c'), prof: 1 }, rows(1))]);
         eq('replays and profiled jobs are not batched', gpu.passes.opened - before, 3);
     }
+}
+
+console.log('\ncoalesced prefill: single segment (no this.seg overflow / null crash) and mtpBatchIds sizing');
+{
+    // A minimal offload store stub: enables #coalesce() without altering block
+    // dispatch when held() is false.
+    const stubExperts = () => ({ held: () => false, bytes: { vram: 0 } });
+    // Wraps a stub GPU to fail loudly on out-of-bounds queue.writeBuffer calls
+    // and track whether any buffer belonging to a Runner's `this.seg` is bound.
+    const checkedGpu = () => {
+        const gpu = makeGpu();
+        const segBufs = new Set();
+        let segBound = 0;
+        const origBind = gpu.device.createBindGroup.bind(gpu.device);
+        gpu.device.createBindGroup = (desc) => {
+            for (const e of desc.entries ?? []) {
+                if (segBufs.has(e.resource?.buffer)) segBound++;
+            }
+            return origBind(desc);
+        };
+        gpu.device.queue.writeBuffer = (buf, offset, data) => {
+            const bytes = data.byteLength ?? data.length * 4;
+            if (offset < 0 || offset + bytes > buf.size) {
+                throw new RangeError(`writeBuffer OOB: offset ${offset} + ${bytes} > size ${buf.size}`);
+            }
+        };
+        const watchSeg = (seg, scratch) => {
+            if (!seg) return;
+            const shared = new Set(Object.values(scratch ?? {}));
+            for (const v of Object.values(seg)) {
+                if (v && typeof v === 'object' && 'size' in v && !shared.has(v)) segBufs.add(v);
+            }
+        };
+        return { gpu, watchSeg, segBound: () => segBound };
+    };
+    const mtpWeights = () => ({
+        ...Object.fromEntries(['input_layernorm', 'q_proj', 'k_proj', 'v_proj',
+            'o_proj', 'post_attention_layernorm', 'gate_proj', 'up_proj', 'down_proj', 'enorm',
+            'hnorm', 'fc_e', 'fc_h', 'mtp_norm', 'embed_draft', 'head_draft']
+            .map((n) => [n, marker('M')])),
+        kind: 'full_attention', draftVocab: 20, bytes: 5000,
+    });
+
+    // 1. Default batchRows (32) with 64-row chunks (tMax = 256) and MTP attached:
+    // coalesced chunks collapse into one segment on this.scratch (never touching
+    // this.seg), and mtpBatchIds fits all tMax rows without writeBuffer OOB.
+    {
+        const { gpu, watchSeg, segBound } = checkedGpu();
+        const dm = { ...D, mtp: { file: 'mtp.bin', draftVocab: 20 } };
+        const chunk = 64, tMax = COALESCE_WINDOW * chunk;
+        const r = new Runner(gpu.device, dm, weightsFor(0, N),
+            { lo: 0, hi: N, nMax: 512, tMax, chunkTokens: chunk, slots: 2, sessions: 2,
+              pageTokens: chunk, idleMs: 0, peerId: 'off' });
+        watchSeg(r.seg, r.scratch);
+        r.attachExperts(stubExperts());
+        r.attachMtp(mtpWeights());
+        eq('mtpBatchIds is sized to tMax floats', r.mtpBatchIds.size, tMax * 4);
+        const before = gpu.passes.opened;
+        const jobs = Array.from({ length: COALESCE_WINDOW }, (_, c) =>
+            r.run({ k: 'job', s: 's', pos: 0, past: c * chunk, n: chunk,
+                    ids: Array(chunk).fill(1), fill: true, mtp: true, opts: {} }, null));
+        await Promise.all(jobs);
+        eq('four 64-row prefill chunks coalesce into one pass', gpu.passes.opened - before, 1);
+        eq('counted as coalesced', [r.counts.coalesced, r.counts.coalescedChunks], [1, COALESCE_WINDOW]);
+        eq('collapsed single segment never touches this.seg', segBound(), 0);
+    }
+
+    // 2. batchRows === 1 (?batch=0): this.seg is null; coalescing must not crash.
+    {
+        const { gpu } = checkedGpu();
+        const chunk = 64, tMax = COALESCE_WINDOW * chunk;
+        const r = new Runner(gpu.device, DH, hybridWeightsFor(0, LAYER_TYPES.length + 1),
+            { lo: 0, hi: LAYER_TYPES.length + 1, nMax: 512, tMax, chunkTokens: chunk,
+              batchRows: 1, slots: 2, sessions: 2, pageTokens: chunk, idleMs: 0, peerId: 'off' });
+        eq('batchRows 1 leaves this.seg null', r.seg, null);
+        r.attachExperts(stubExperts());
+        const before = gpu.passes.opened;
+        await Promise.all([0, 1].map((c) =>
+            r.run({ k: 'job', s: 's', pos: 0, past: c * chunk, n: chunk,
+                    ids: Array(chunk).fill(1), fill: true, opts: {} }, null)));
+        eq('coalesced hybrid prefill with batchRows 1 runs in one pass without crashing',
+            gpu.passes.opened - before, 1);
+    }
+}
+
+console.log('\ncoalesced prefill: a chain broken by a refused chunk never shares a pass');
+{
+    // A re-sent prompt over rows the session already holds: the middle chunk
+    // is refused, so the one behind it no longer chains after the first. The
+    // two must run as separate passes — as two segments of one pass they
+    // would go through this.seg, which is null here and too small otherwise.
+    const gpu = makeGpu();
+    const chunk = 4, tMax = COALESCE_WINDOW * chunk;
+    const r = new Runner(gpu.device, D, weightsFor(0, N),
+        { lo: 0, hi: N, nMax: 64, tMax, chunkTokens: chunk, batchRows: 1,
+          slots: 2, sessions: 2, pageTokens: chunk, idleMs: 0, peerId: 'off' });
+    r.attachExperts({ held: () => false, bytes: { vram: 0 } });
+    const fillAt = (c, ids = [1, 1, 1, 1]) => r.run({ k: 'job', s: 's', pos: 0, past: c * chunk,
+        n: chunk, ids, fill: true, opts: {} }, null);
+    for (let c = 0; c < 3; c++) await fillAt(c);
+    const before = gpu.passes.opened;
+    const res = await Promise.allSettled([fillAt(0), fillAt(1, [1, 1, 1]), fillAt(2)]);
+    eq('the first and last chunks run, the malformed one is refused',
+        res.map((x) => x.status), ['fulfilled', 'rejected', 'fulfilled']);
+    eq('as two passes, not two segments of one', gpu.passes.opened - before, 2);
+}
+
+console.log('\nprefix sharing under offload: chunkTokens is separate from tMax');
+{
+    // Offloading peer: tMax = COALESCE_WINDOW * chunkTokens (16), chunkTokens = 4,
+    // pageTokens = 4 — mirrors engine.js's tMax = 256, chunkTokens = 64, pageTokens = 64.
+    const chunk = 4, tMax = COALESCE_WINDOW * chunk;
+    const r = new Runner(device, DH, hybridWeightsFor(0, LAYER_TYPES.length + 1),
+        { lo: 0, hi: LAYER_TYPES.length + 1, nMax: 64, tMax, chunkTokens: chunk,
+          slots: 2, sessions: 3, pageTokens: chunk, idleMs: 0, peerId: 'off', snapEvery: 2 });
+    const hashes = ['h4', 'h8', 'h12', 'h16'];
+    for (let c = 0; c < 4; c++) {
+        await r.run({ k: 'job', s: 'a', pos: 0, past: c * chunk, n: chunk,
+                      ids: [1, 1, 1, 1], fill: true, hash: hashes[c], opts: {} }, null);
+    }
+    const keyframes = [...r.snaps.entries()].filter(([, v]) => v.keyframe).map(([k]) => k);
+    eq('keyframes land every snapEvery * chunkTokens (8 and 16), not snapEvery * tMax',
+        keyframes.length, 2);
+    ok('hasPrefix finds page 0 via chunkTokens',
+        r.hasPrefix({ k: 'probe', s: 'b', pos: 0, hashes }, LAYER_TYPES.length + 1));
+    eq('probe returns 4 chunks (all 4 pages), not 0 or 1',
+        r.probe({ k: 'probe', s: 'b', pos: 0, hashes }, LAYER_TYPES.length + 1), 4);
+    await r.run({ k: 'job', s: 'b', pos: 0, past: 4 * chunk, n: chunk,
+                  ids: [1, 1, 1, 1], adopt: 4, opts: {} }, null);
+    eq('adoptable accepts past === adopt * chunkTokens and restores pages + snapshot',
+        [r.counts.adopted, r.counts.snapAdopted], [4, 1]);
+}
+
+console.log('\ncoalesced hybrid prefill: no future recurrent state under earlier keys, stops at keyframes');
+{
+    const stubExperts = () => ({ held: () => false, bytes: { vram: 0 } });
+    const chunk = 4, tMax = COALESCE_WINDOW * chunk;
+
+    // 1. Coalescing 3 chunks before any keyframe indexes all 3 KV pages, but only
+    // snapshots the last chunk (whose position matches the cache's recurrent state).
+    {
+        const gpu = makeGpu();
+        const r = new Runner(gpu.device, DH, hybridWeightsFor(0, LAYER_TYPES.length + 1),
+            { lo: 0, hi: LAYER_TYPES.length + 1, nMax: 64, tMax, chunkTokens: chunk,
+              slots: 2, sessions: 3, pageTokens: chunk, idleMs: 0, peerId: 'off', snapEvery: 4 });
+        r.attachExperts(stubExperts());
+        const hashes = ['h4', 'h8', 'h12'];
+        await Promise.all(hashes.map((hash, c) =>
+            r.run({ k: 'job', s: 'a', pos: 0, past: c * chunk, n: chunk,
+                    ids: [1, 1, 1, 1], fill: true, hash, opts: {} }, null)));
+        eq('all 3 chunks coalesced into one pass',
+            [r.counts.coalesced, r.counts.coalescedChunks], [1, 3]);
+        eq('all 3 KV pages are indexed', r.pool.index.size, 3);
+        eq('only the last coalesced chunk is snapshotted (never earlier chunks)',
+            r.counts.snapped, 1);
+        eq('only h12 exists in snaps',
+            [...r.snaps.keys()].map((k) => k.split(':')[0]), ['h12']);
+        // A concurrent session hitting h4 must not reuse a future recurrent state.
+        await r.run({ k: 'job', s: 'b', pos: 0, past: 0, n: chunk,
+                      ids: [1, 1, 1, 1], fill: true, hash: 'h4', opts: {} }, null);
+        eq('earlier chunk h4 is not reused with future recurrent state', r.counts.reused, 0);
+    }
+
+    // 2. #coalesce stops right after a keyframe boundary (snapEvery = 2 -> kf = 8),
+    // so both keyframes (8 and 16) are captured accurately at the end of their passes.
+    {
+        const gpu = makeGpu();
+        const r = new Runner(gpu.device, DH, hybridWeightsFor(0, LAYER_TYPES.length + 1),
+            { lo: 0, hi: LAYER_TYPES.length + 1, nMax: 64, tMax, chunkTokens: chunk,
+              slots: 2, sessions: 3, pageTokens: chunk, idleMs: 0, peerId: 'off', snapEvery: 2 });
+        r.attachExperts(stubExperts());
+        const hashes = ['h4', 'h8', 'h12', 'h16'];
+        const before = gpu.passes.opened;
+        await Promise.all(hashes.map((hash, c) =>
+            r.run({ k: 'job', s: 'a', pos: 0, past: c * chunk, n: chunk,
+                    ids: [1, 1, 1, 1], fill: true, hash, opts: {} }, null)));
+        eq('4 chunks split at keyframe boundary 8 into 2 coalesced passes',
+            gpu.passes.opened - before, 2);
+        eq('both keyframes h8 and h16 are captured, neither intermediate chunk is',
+            [...r.snaps.keys()].map((k) => k.split(':')[0]), ['h8', 'h16']);
+        ok('both captured snapshots are marked as keyframes',
+            [...r.snaps.values()].every((s) => s.keyframe));
+        eq('probe offers the first keyframe when diverging after chunk 2',
+            r.probe({ k: 'probe', s: 'b', pos: 0, hashes: ['h4', 'h8', 'x12'] },
+                LAYER_TYPES.length + 1), 2);
+        eq('and offers both keyframes when matching all 4 chunks',
+            r.probe({ k: 'probe', s: 'c', pos: 0, hashes }, LAYER_TYPES.length + 1), 4);
+    }
+
+    // 3. When the lead chunk itself lands on a keyframe boundary, #coalesce does
+    // not merge the next chunk past it.
+    {
+        const gpu = makeGpu();
+        const r = new Runner(gpu.device, DH, hybridWeightsFor(0, LAYER_TYPES.length + 1),
+            { lo: 0, hi: LAYER_TYPES.length + 1, nMax: 64, tMax, chunkTokens: chunk,
+              slots: 2, sessions: 3, pageTokens: chunk, idleMs: 0, peerId: 'off', snapEvery: 2 });
+        r.attachExperts(stubExperts());
+        await r.run({ k: 'job', s: 'a', pos: 0, past: 0, n: chunk,
+                      ids: [1, 1, 1, 1], fill: true, hash: 'h4', opts: {} }, null);
+        const before = gpu.passes.opened;
+        await Promise.all([1, 2, 3].map((c) =>
+            r.run({ k: 'job', s: 'a', pos: 0, past: c * chunk, n: chunk,
+                    ids: [1, 1, 1, 1], fill: true, hash: `h${(c + 1) * chunk}`, opts: {} }, null)));
+        eq('lead at keyframe 8 runs alone, then chunks 12 and 16 coalesce',
+            gpu.passes.opened - before, 2);
+        eq('both keyframes h8 and h16 are snapshotted',
+            [...r.snaps.entries()].filter(([, v]) => v.keyframe).map(([k]) => k.split(':')[0]),
+            ['h8', 'h16']);
+    }
+}
+
+console.log('\nprefix-adopted boundary logs never record past a missing prefix');
+{
+    const r = new Runner(device, D, weightsFor(0, 4),
+        { lo: 0, hi: 4, nMax: 32, tMax: 4, slots: 2, sessions: 2, pageTokens: 4,
+          idleMs: 0, peerId: 'p1' });
+    for (let past = 0; past < 8; past += 4) {
+        await r.run({ k: 'job', s: 'a', pos: 0, past, n: 4, ids: [1, 1, 1, 1],
+                      hash: `h${past + 4}`, opts: {} }, null);
+    }
+    eq('probe offers 2 chunks', r.probe({ k: 'probe', s: 'b', pos: 0, hashes: ['h4', 'h8'] }, 4), 2);
+    await r.run({ k: 'job', s: 'b', pos: 0, past: 8, n: 4, ids: [1, 1, 1, 1],
+                  adopt: 2, opts: {} }, null);
+    eq('adopting at past > 0 creates no gapped boundary log', r.logs.get('b'), undefined);
+    await r.run({ k: 'job', s: 'b', pos: 0, past: 12, n: 2, ids: [1, 1], opts: {} }, null);
+    eq('continuing after adopt still creates no gapped boundary log', r.logs.get('b'), undefined);
+
+    // Rebuilding from position 0 restores contiguous logging from row 0.
+    await r.release('b');
+    await r.run({ k: 'job', s: 'b', pos: 0, past: 0, n: 4, ids: [1, 1, 1, 1], opts: {} }, null);
+    eq('after rebuild from past 0, boundary log records contiguously',
+        r.logs.get('b')?.get(4)?.len, 4);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

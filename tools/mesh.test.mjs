@@ -2654,6 +2654,42 @@ console.log('\na boundary log begun again is never replayed past its end');
     eq('and nothing was fed from them', w.violations, []);
 }
 
+console.log('\na prefix-adopted session never replays zero-filled prefix rows on local repair');
+{
+    // Adopting a prefix starts at past > 0 with no rows [0, past) in the
+    // upstream peer's boundary log. If the downstream peer evicts or fails
+    // within MAX_LOCAL_REPLAY, the upstream peer must not replay a zero-filled
+    // prefix — it must decline local repair so the enqueuer rebuilds cleanly.
+    const prompt = Array.from({ length: T_MAX + 8 }, (_, i) => (i * 29) % 30 + 1);
+    const follow = [7, 8, 9];
+    const ctl = chain([0, N]);
+    await generate(ctl.asker, prompt, 2, { whole: true });
+    const want = await generate(ctl.asker, follow, 3, { whole: true });
+
+    const { w, asker } = chain([0, 4, N], { slots: 2 });
+    const runners = [0, 1].map((id) => w.tabs.get(id).runner.real);
+    await generate(asker, prompt, 2, { whole: true });
+
+    asker.router.newChat();
+    await generate(asker, prompt, 2, { whole: true });
+    const s = asker.router.session;
+    ok('the second chat adopted the prefix on both peers',
+        runners.every((r) => r.counts.adopted > 0));
+    eq('the upstream peer kept no gapped boundary log for the adopted session',
+        runners[0].logs.get(s), undefined);
+
+    // Downstream evicts the session within MAX_LOCAL_REPLAY.
+    await w.tabs.get(1).runner.release(s);
+    w.wire.length = 0;
+    const got = await generate(asker, follow, 3, { whole: true });
+    eq('the next turn matches the control output exactly', got, want);
+    eq('the upstream peer did not attempt a local replay of missing prefix rows',
+        w.tabs.get(0).router.repaired, 0);
+    eq('no replay messages crossed the wire', w.wire.filter((m) => m.replay), []);
+    ok('and the enqueuer rebuilt the session cleanly', asker.repairs >= 1);
+    eq('with no ledger violations', w.violations, []);
+}
+
 // --- The closed decode loop ---
 //
 // The head feeds each token it samples back in, and the enqueuer only receives

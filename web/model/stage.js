@@ -124,7 +124,7 @@ export class Runner {
     // `w.layers` must hold the blocks inside it, indexed from 0. `have` is how
     // much of `[lo, hi)` is downloaded: `lo` for a Runner filled one position
     // at a time by append(), `hi` (the default) for one given a whole range.
-    constructor(device, d, w, { lo, hi, have = hi, nMax, tMax, slots = 5,
+    constructor(device, d, w, { lo, hi, have = hi, nMax, tMax, chunkTokens = tMax, slots = 5,
                                 sessions = slots, pageTokens = PAGE_TOKENS,
                                 idleMs = IDLE_MS, waitMs = WAIT_MS, leaseMs = LEASE_MS,
                                 specSlots = slots, snapSlots = SNAP_SLOTS,
@@ -149,7 +149,12 @@ export class Runner {
         // the loaded blocks and their KV rows.
         this.blockLo = blockLo;
         this.nMax = nMax;
+        // Pass/scratch row capacity (widened to COALESCE_WINDOW * T_MAX under
+        // expert offload). `chunkTokens` is the protocol prefill chunk size
+        // (T_MAX), which prefix hashing, probing, adoption and keyframe spacing
+        // operate on regardless of offload coalescing.
         this.tMax = tMax;
+        this.chunkTokens = chunkTokens;
         this.scratch = makeScratch(device, d, tMax, nMax);
         // Batching (see #batchWith): the most rows one pass carries for
         // several jobs. 1 turns it off. Capped where the projections stop
@@ -354,12 +359,12 @@ export class Runner {
         this.mtpV = makeStorage(device, kv);
         this.mtpScratch = makeMtpScratch(device, d, m.draftVocab, this.tMax, this.nMax);
         this.mtpReadback = makeReadback(device, SPEC_COLS * F32);
-        this.mtpBatchIds = makeStorage(device, this.sampleRows * F32);    // a batch's ids, by row
+        this.mtpBatchIds = makeStorage(device, this.tMax * F32);          // a batch/coalesced pass's ids, by row
         const row = d.hidden * F32;
         const frames = [...this.free, ...this.live.values()];
         for (const frame of frames) frame.mtpH = makeStorage(device, row);
         this.weightBytes += m.bytes ?? 0;
-        this.mtpBytes = 2 * kv + this.mtpScratch.bytes + (SPEC_COLS + this.sampleRows) * F32
+        this.mtpBytes = 2 * kv + this.mtpScratch.bytes + (SPEC_COLS + this.tMax) * F32
             + frames.length * row;
     }
 
@@ -821,10 +826,10 @@ export class Runner {
     // make the next one.
     // Coalescing (offload only): the queued prefill chunks of `lead`'s own
     // session that chain exactly after it (each starts where the one before
-    // ends), taken off the queue to run as one pass. The layer loop is
-    // layer-major over the pass's segments, so chunk c+1's attention reads
-    // the KV rows chunk c's dispatches wrote earlier in the same pass, the
-    // recurrence folds in order, and every row leaves through the same
+    // ends), taken off the queue to run as one pass. #pass collapses them
+    // into one segment of the session's rows: attention stores every row's
+    // KV before it reads any, so a later chunk's rows see the earlier ones',
+    // the recurrence folds in order, and every row leaves through the same
     // roundF16 — bit-identical to running them one at a time. The point is
     // the cut: an offloaded layer's experts are fetched once per window
     // instead of once per chunk. Resident scheduling is untouched.
@@ -832,6 +837,12 @@ export class Runner {
         if (!this.experts || !lead.h.fill || lead.h.s === WARMUP || lead.h.replay) return [];
         const jobs = [];
         let end = lead.h.past + lead.h.n, rows = lead.h.n;
+        // On hybrid/QSA checkpoints, #pass only snapshots per-session state at
+        // the end of a coalesced pass, so stop right after a chunk that lands
+        // on a keyframe boundary to keep keyframes captured at exact positions.
+        const kf = this.share && this.snapEvery > 0 && this.#hasState()
+            ? this.snapEvery * this.chunkTokens : 0;
+        if (kf && end % kf === 0) return [];
         for (let i = 0; i < this.tasks.length && jobs.length < COALESCE_WINDOW - 1; i++) {
             const task = this.tasks[i];
             if (task.s === null) break;              // nothing passes a barrier
@@ -844,12 +855,25 @@ export class Runner {
             end += h.n;
             rows += h.n;
             this.tasks.splice(i--, 1);
+            if (kf && end % kf === 0) break;
         }
         if (jobs.length) {
             this.counts.coalesced++;
             this.counts.coalescedChunks += jobs.length + 1;
         }
         return jobs;
+    }
+
+    // Whether any block this Runner holds carries per-session state that cannot
+    // be paged by position (linear_attention recurrent state, or
+    // indexed_attention QSA state), so keyframes must land at exact boundaries.
+    #hasState() {
+        for (let i = 0; i < this.blocks; i++) {
+            if ((this.d.layer_types?.[this.blockLo + i] ?? 'full_attention') !== 'full_attention') {
+                return true;
+            }
+        }
+        return false;
     }
 
     #batchWith(lead) {
@@ -1124,7 +1148,7 @@ export class Runner {
         // The session already has a job waiting. This one waits behind it,
         // whatever its `past`, so the session's jobs run in arrival order.
         if (this.waiting.some((j) => j.h.s === session)) throw WAIT;
-        // A session adopting a prefix arrives at `past = chunks * tMax` with no
+        // A session adopting a prefix arrives at `past = chunks * chunkTokens` with no
         // frame here, which is otherwise exactly the shape of a cache that is
         // gone. It takes a frame as a session at position 0 does, and the pages
         // its own probe leased come with it. #prepare has already checked the
@@ -1423,13 +1447,13 @@ export class Runner {
     // and a chunk that share no boundary never key anything at all, since
     // #indexPages needs `(h.past + n) % P === 0`, so #probe refuses outright.
     #chunkFor(j) {
-        return Math.ceil((j + 1) * this.pool.pageTokens / this.tMax) - 1;
+        return Math.ceil((j + 1) * this.pool.pageTokens / this.chunkTokens) - 1;
     }
 
     // --- The read side: how far a prefix is held, and the lease on it ---
 
     // How much of a prompt's prefix this peer already holds, in chunks of
-    // `tMax`. The answer is a chunk count and not a page count because peers
+    // `chunkTokens`. The answer is a chunk count and not a page count because peers
     // need not agree on a page size, and the enqueuer knows none of them.
     //
     // Synchronous and not on the GPU queue: a probe that waited behind a
@@ -1467,7 +1491,7 @@ export class Runner {
             const kind = this.d.layer_types?.[p - 1] ?? 'full_attention';
             if (kind !== 'full_attention') recur = true;
         }
-        const P = this.pool.pageTokens, T = this.tMax;
+        const P = this.pool.pageTokens, T = this.chunkTokens;
         if (P % T && T % P) return 0;         // no page boundary is a chunk boundary
         // One lease per session, so a client cannot hold the index down by
         // probing repeatedly, and the pool is never short of frames' worth of
@@ -1650,7 +1674,7 @@ export class Runner {
         if (have) { have.at = performance.now(); return have; }
         const slot = await this.#snapSlot();
         if (!slot) return undefined;
-        slot.keyframe = end % (this.snapEvery * this.tMax) === 0;
+        slot.keyframe = end % (this.snapEvery * this.chunkTokens) === 0;
         slot.at = performance.now();
         const state = this.#stateLayers(cache);
         if (state.some(Boolean)) {
@@ -1725,9 +1749,9 @@ export class Runner {
     #adoptable(h) {
         const lease = this.leases.get(h.s);
         if (!lease || performance.now() - lease.at >= this.leaseMs) return null;
-        const want = h.adopt * this.tMax / this.pool.pageTokens;
+        const want = h.adopt * this.chunkTokens / this.pool.pageTokens;
         if (!Number.isInteger(want) || want < 1 || want > lease.pages.length) return null;
-        if (h.past !== h.adopt * this.tMax) return null;
+        if (h.past !== h.adopt * this.chunkTokens) return null;
         // With a linear block in range the pages are only half the state: the
         // recurrent side has to come from a snapshot at exactly this position,
         // or the session would run with its full_attention layers warm and its
@@ -1790,8 +1814,13 @@ export class Runner {
         if (s === WARMUP) return;              // a warm-up hands its rows to nobody
         const H = rowWidth(this.d);            // the boundary row: every hc stream
         let boundaries = this.logs.get(s);
+        let log = boundaries?.get(at);
+        // A boundary log must be contiguous from position 0: route.js replays
+        // rows [0, upto) to a replacement peer. A prefix-adopted session starts
+        // at past > 0 with no prior rows here; recording past log.len would
+        // leave [0, past) zero-filled and replay zeros on local repair.
+        if (past > (log?.len ?? 0)) return;
         if (!boundaries) this.logs.set(s, boundaries = new Map());
-        let log = boundaries.get(at);
         if (!log) {
             const cap = Math.min(LOG_CHUNK, this.nMax);
             boundaries.set(at, log = { rows: new Uint16Array(cap * H), len: 0 });
@@ -1823,6 +1852,7 @@ export class Runner {
         // breaks its session's chain, so the ones behind it refuse as cold
         // instead of running over missing rows.
         const ends = new Map();
+        let fillGroup = 0;
         for (const job of jobs) {
             const h = job.h;
             const chainFrom = h.fill && ends.get(h.s) === h.past ? h.past : null;
@@ -1855,7 +1885,10 @@ export class Runner {
                 void at; void T;
                 continue;
             }
-            const key = `${plan.to}:${plan.head}:${plan.filling}:${plan.spent}`;
+            // Non-chaining fill chunks must not share a pass (each chunk may
+            // exceed `batchRows` or run with `this.seg === null`).
+            const tag = plan.h.fill ? `:f${chainFrom === null ? ++fillGroup : fillGroup}` : '';
+            const key = `${plan.to}:${plan.head}:${plan.filling}:${plan.spent}${tag}`;
             if (!groups.has(key)) groups.set(key, []);
             groups.get(key).push({ job, plan });
         }
@@ -2122,8 +2155,21 @@ export class Runner {
         const prof = !one || h0.replay || h0.s === WARMUP || this.experts
             ? null : makeGpuProf(device, h0.prof);
 
-        const segs = plans.map((p) => ({ cache: p.cache, T_past: p.h.past, n: p.T, rowOff: p.rowOff,
-                                         spec: p.spec }));
+        // Collapse consecutive chaining segments of the same session (coalesced
+        // prefill chunks) into one segment so attention, recurrence and PLE
+        // stay on the zero-copy single-segment path in `this.scratch` (sized to
+        // `tMax`), rather than copying through `this.seg` (sized to `batchRows`,
+        // or null when batching is disabled).
+        const segs = [];
+        for (const p of plans) {
+            const prev = segs[segs.length - 1];
+            if (prev && prev.cache === p.cache && p.h.past === prev.T_past + prev.n
+                && !p.spec && !prev.spec) {
+                prev.n += p.T;
+            } else {
+                segs.push({ cache: p.cache, T_past: p.h.past, n: p.T, rowOff: p.rowOff, spec: p.spec });
+            }
+        }
         const lbl = `positions ${at}–${to - 1}`;
         let enc = device.createCommandEncoder({ label: lbl });
         // Clear recurrent state that holds rows when the job restarts from
@@ -2242,8 +2288,13 @@ export class Runner {
             this.counts.batched++;
             this.counts.batchedJobs += plans.length;
         }
-        // Prefixes a probe asked for a recurrent snapshot of, taken once the
-        // readback below has confirmed the pass. See #snapIfWanted().
+        // Prefixes to snapshot once the readback below has confirmed the pass.
+        // For a session with per-session state (recurrent/QSA), only the last
+        // plan of that session in this pass sees the cache's state at its own
+        // `h.past + n`; earlier coalesced chunks would snapshot future state
+        // from the end of the pass. Their KV pages are still indexed above.
+        const lastOf = new Map();
+        for (const plan of plans) if (plan.h.s !== WARMUP) lastOf.set(plan.cache, plan);
         const toSnap = [];
         for (const plan of plans) {
             const { h, T: n, cache, verify, first: f, last: l } = plan;
@@ -2256,7 +2307,9 @@ export class Runner {
                 else cache.specAt.delete(p - 1);
             }
             const key = this.#indexPages(plan, was);
-            if (key !== undefined) toSnap.push([plan, key, h.past + n]);
+            if (key !== undefined && (plan === lastOf.get(cache) || !this.#stateLayers(cache).some(Boolean))) {
+                toSnap.push([plan, key, h.past + n]);
+            }
         }
 
         // A replay that reached the end returns neither a token nor a hidden

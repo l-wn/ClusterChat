@@ -525,7 +525,7 @@ export class Engine {
         device.pushErrorScope('out-of-memory');
         device.pushErrorScope('validation');
         const runner = new Runner(device, d, { layers: [] },
-            { lo, hi, have: lo, nMax: ctx, tMax, slots, sessions,
+            { lo, hi, have: lo, nMax: ctx, tMax, chunkTokens: T_MAX, slots, sessions,
               keepWarmMs: this.#keepWarm ? KEEP_WARM_MS : 0,
               share: this.#share, peerId: net.id,
               ...(this.#batch ? {} : { batchRows: 1 }),
@@ -800,7 +800,7 @@ export class Engine {
     async #loadMtp(device, d, r) {
         const draft = { ...d, linear: undefined, vocab: d.mtp.draftVocab };
         const needed = r.vramBytes + mtpBytes(d, { nMax: r.nMax, slots: r.slots })
-            + scratchBytes(draft, T_MAX, r.nMax);
+            + scratchBytes(draft, r.tMax, r.nMax);
         if (needed > this.#vramLimit) {
             this.#emit('status', { code: 'mtp', text: `Not loading the MTP draft head: it would take this tab to ` +
                 `${gib(needed)}, past its ${gib(this.#vramLimit)} VRAM limit.` });
