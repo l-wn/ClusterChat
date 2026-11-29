@@ -157,11 +157,33 @@ export function textConfig(config) {
     return config.text_config ?? config;
 }
 
+const FLOAT_DTYPES = new Set(['F32', 'F16', 'BF16', 'F64']);
+
+class RecipeError extends Error {
+    constructor(message) {
+        super(message);
+        this.permanent = true;
+    }
+}
+
+function specsAreFloat(specs, keys) {
+    for (const spec of specs) {
+        for (const part of spec.parts) {
+            const t = keys.get(part.key);
+            if (!t || !FLOAT_DTYPES.has(t.dtype)) return false;
+        }
+    }
+    return true;
+}
+
 function ropeSettings(cfg) {
-    let rope = cfg.rope_parameters ?? cfg.rope_scaling ?? {};
-    if (typeof rope !== 'object' || rope === null) rope = {};
-    const theta = rope.rope_theta ?? cfg.rope_theta ?? 10000;
-    const type = rope.rope_type || rope.type || 'default';
+    const rp = cfg.rope_parameters && typeof cfg.rope_parameters === 'object' ? cfg.rope_parameters : null;
+    const rs = cfg.rope_scaling && typeof cfg.rope_scaling === 'object' ? cfg.rope_scaling : null;
+    let rope = { ...(rs ?? {}), ...(rp ?? {}) };
+    const theta = rp?.rope_theta ?? rs?.rope_theta ?? cfg.rope_theta ?? 10000;
+    const rpType = rp?.rope_type || rp?.type;
+    const rsType = rs?.rope_type || rs?.type;
+    const type = (rpType && rpType !== 'default') ? rpType : (rsType || rpType || 'default');
     // Older configs keep the rotary fraction at the top level.
     if (rope.partial_rotary_factor == null && cfg.partial_rotary_factor != null) {
         rope = { ...rope, partial_rotary_factor: cfg.partial_rotary_factor };
@@ -294,9 +316,13 @@ export function checkSupported(cfg, keys, dims, dtype) {
         if (!['silu', 'swish', 'sigmoid'].includes(gate)) errs.push(`output_gate_type '${gate}': the gated norm kernel has silu and sigmoid`);
     }
     for (const [name, t] of keys) {
-        // The PLE hash parameters are integer buffers, read into the manifest.
+        // Vision/MTP drops, saved rotary buffers, and PLE integer hash buffers
+        // are excluded; every kept weight tensor (including embeddings and head)
+        // must be stored as float.
+        if (KNOWN_DROP_PREFIXES.some((p) => name.startsWith(p))) continue;
         if (PLE_HASH_SUFFIXES.some((x) => name.endsWith(x))) continue;
-        if (!['F32', 'F16', 'BF16', 'F64'].includes(t.dtype) && name.startsWith('model.layers.')) {
+        if (SAVED_BUFFERS.some((x) => name.endsWith(`.${x}`))) continue;
+        if (!FLOAT_DTYPES.has(t.dtype)) {
             errs.push(`${name} is stored as ${t.dtype}: only float checkpoints convert ` +
                 `(a quantized or integer export is a different format)`);
             break;
@@ -372,6 +398,12 @@ export function checkSupported(cfg, keys, dims, dtype) {
         return [...base.filter((s) => !DENSE_FFN_SUFFIXES.includes(s)), ...moeFfnSuffixes(moe, stacked)];
     };
 
+    const extraLayers = [...present.keys()].filter((i) => i >= nLayer).sort((a, b) => a - b);
+    if (extraLayers.length) {
+        errs.push(`checkpoint carries layers beyond num_hidden_layers (${nLayer}): ` +
+            extraLayers.slice(0, 8).join(', ') + (extraLayers.length > 8 ? ', ...' : ''));
+    }
+
     if (hybrid) {
         const nK = cfg.linear_num_key_heads, nV = cfg.linear_num_value_heads;
         if (!nK || !nV) {
@@ -402,15 +434,21 @@ export function checkSupported(cfg, keys, dims, dtype) {
             diff(i, withFfn(expected, i), ` (${kind})`);
         });
     } else {
+        if (layerTypes.length) {
+            if (layerTypes.length !== nLayer) {
+                errs.push(`layer_types lists ${layerTypes.length} layers, num_hidden_layers is ${nLayer}`);
+            }
+            layerTypes.forEach((kind, i) => {
+                if (kind !== 'full_attention') {
+                    errs.push(`layer ${i} is a '${kind}' layer, which this path does not convert`);
+                }
+            });
+        }
         const base = [...BLOCK_TENSORS.map(([, s]) => s), ...(qkNorm ? QK_NORM_SUFFIXES : []),
                       ...(attnBias ? ATTN_BIAS.map(([, s]) => s) : [])];
-        // Dense layers are identical, so layer 0 stands for all; a MoE
-        // checkpoint can mix routed and dense layers, so each is diffed.
-        const layers = moe ? [...Array(nLayer).keys()] : [0];
-        for (const i of layers) diff(i, withFfn(base, i), '');
-        if (!moe) {
-            const have = [...present.keys()].length;
-            if (have !== nLayer) errs.push(`checkpoint holds ${have} layers, num_hidden_layers is ${nLayer}`);
+        for (let i = 0; i < nLayer; i++) diff(i, withFfn(base, i), '');
+        if (!moe && present.size !== nLayer) {
+            errs.push(`checkpoint holds ${present.size} layers, num_hidden_layers is ${nLayer}`);
         }
     }
 
@@ -447,7 +485,7 @@ class Recipes {
 
     shapeOf(key) {
         const t = this.keys.get(key);
-        if (!t) throw new Error(`checkpoint has no tensor ${key}`);
+        if (!t) throw new RecipeError(`checkpoint has no tensor ${key}`);
         return t.shape;
     }
 
@@ -620,8 +658,8 @@ function entry(spec, dtype, offset) {
         return { name: spec.name, shape: spec.shape, offset, size: n * (per === 'f16' ? 2 : 4), dtype: per };
     }
     const [rows, K] = spec.shape;
-    if (spec.shape.length !== 2) throw new Error(`${spec.name}: q8 expects a 2-D weight, got [${spec.shape}]`);
-    if (K % 4) throw new Error(`${spec.name}: q8 needs K divisible by 4, got K=${K}`);
+    if (spec.shape.length !== 2) throw new RecipeError(`${spec.name}: q8 expects a 2-D weight, got [${spec.shape}]`);
+    if (K % 4) throw new RecipeError(`${spec.name}: q8 needs K divisible by 4, got K=${K}`);
     const scales = rows * Math.ceil(K / Q8_GROUP) * 4;
     return { name: spec.name, shape: spec.shape, offset, size: n, dtype: 'q8', group: Q8_GROUP,
              scales_offset: offset + n, scales_size: scales };
@@ -649,15 +687,15 @@ function validate(specs, keys) {
         let rows = 0;
         for (const part of spec.parts) {
             const t = keys.get(part.key);
-            if (!t) throw new Error(`checkpoint has no tensor ${part.key}`);
+            if (!t) throw new RecipeError(`checkpoint has no tensor ${part.key}`);
             const total = count(t.shape);
             if (total % srcW || (part.r0 + part.n) * srcW > total) {
-                throw new Error(`${spec.name}: rows ${part.r0}..${part.r0 + part.n} of width ${srcW} ` +
+                throw new RecipeError(`${spec.name}: rows ${part.r0}..${part.r0 + part.n} of width ${srcW} ` +
                     `do not fit ${part.key} [${t.shape}]`);
             }
             rows += part.n;
         }
-        if (rows !== (spec.shape[0] ?? 1)) throw new Error(`${spec.name}: parts hold ${rows} rows, shape is [${spec.shape}]`);
+        if (rows !== (spec.shape[0] ?? 1)) throw new RecipeError(`${spec.name}: parts hold ${rows} rows, shape is [${spec.shape}]`);
     }
 }
 
@@ -749,6 +787,7 @@ export function describe(config, keys, { model, dtype = 'q8', tok = {}, mtpVocab
 
     const R = new Recipes(keys);
     const files = {};
+    const mtpWarnings = [];
     const addFile = (name, specs) => {
         validate(specs, keys);
         const { entries, size } = layout(specs, dtype);
@@ -756,147 +795,190 @@ export function describe(config, keys, { model, dtype = 'q8', tok = {}, mtpVocab
         files[name] = { kind: 'tensors', specs, entries, size };
     };
 
-    // The hybrid family's RMSNorm computes norm(x) * (1 + weight) and the
-    // kernel computes norm(x) * weight, so the +1 is folded into the weight.
-    // An hc checkpoint ends in the stream mixer (a grouped norm and a
-    // low-rank mix) in place of the final norm.
-    const mixer = (q) => [R.whole('mixer_norm', `${q}.hc_norm.weight`, { add: 1 }),
-                          R.whole('mixer_down', `${q}.input_mix_weight_down.weight`),
-                          R.whole('mixer_up', `${q}.input_mix_weight_up.weight`)];
-    addFile('client.bin', [R.whole('wte', 'model.embed_tokens.weight'),
-        ...(hc ? mixer('model.hyper_connection_mixer')
-               : [R.whole('norm', 'model.norm.weight', { add: hybrid ? 1 : 0 })])]);
-    // Its own file: with a large vocabulary the two tables together pass the
-    // ~2 GiB a browser allows one fetched body.
-    if (!tied) addFile('lm_head.bin', [R.whole('lm_head', 'lm_head.weight')]);
+    try {
+        // The hybrid family's RMSNorm computes norm(x) * (1 + weight) and the
+        // kernel computes norm(x) * weight, so the +1 is folded into the weight.
+        // An hc checkpoint ends in the stream mixer (a grouped norm and a
+        // low-rank mix) in place of the final norm.
+        const mixer = (q) => [R.whole('mixer_norm', `${q}.hc_norm.weight`, { add: 1 }),
+                              R.whole('mixer_down', `${q}.input_mix_weight_down.weight`),
+                              R.whole('mixer_up', `${q}.input_mix_weight_up.weight`)];
+        addFile('client.bin', [R.whole('wte', 'model.embed_tokens.weight'),
+            ...(hc ? mixer('model.hyper_connection_mixer')
+                   : [R.whole('norm', 'model.norm.weight', { add: hybrid ? 1 : 0 })])]);
+        // Its own file: with a large vocabulary the two tables together pass the
+        // ~2 GiB a browser allows one fetched body.
+        if (!tied) addFile('lm_head.bin', [R.whole('lm_head', 'lm_head.weight')]);
 
-    const pad2 = (i) => String(i).padStart(2, '0');
-    for (let i = 0; i < nLayer; i++) {
-        const p = `model.layers.${i}`;
-        const isMoe = moeSet.has(i);
-        let specs;
-        if (hybrid) {
-            specs = layerTypes[i] === 'linear_attention'
-                ? linearAttn(R, p, la, { ffn: !isMoe, norms: !hc })
-                : fullAttn(R, p, d, { plusOne: true, gate: true, qkNorm: true, ffn: !isMoe, norms: !hc });
-            if (layerTypes[i] === 'indexed_attention') specs.push(...indexerTensors(R, p));
-            if (hc) specs.push(...hcSites(R, p));
-            if (ple?.layers.includes(i)) specs.push(...pleLayer(R, p));
-        } else if (qkNorm) {
-            specs = fullAttn(R, p, d, { plusOne: false, gate: false, qkNorm: true, ffn: !isMoe });
-        } else {
-            specs = [...BLOCK_TENSORS, ...(attnBias ? ATTN_BIAS : [])]
-                .map(([name, suffix]) => R.whole(name, `${p}.${suffix}`));
+        const pad2 = (i) => String(i).padStart(2, '0');
+        for (let i = 0; i < nLayer; i++) {
+            const p = `model.layers.${i}`;
+            const isMoe = moeSet.has(i);
+            let specs;
+            if (hybrid) {
+                specs = layerTypes[i] === 'linear_attention'
+                    ? linearAttn(R, p, la, { ffn: !isMoe, norms: !hc })
+                    : fullAttn(R, p, d, { plusOne: true, gate: true, qkNorm: true, ffn: !isMoe, norms: !hc });
+                if (layerTypes[i] === 'indexed_attention') specs.push(...indexerTensors(R, p));
+                if (hc) specs.push(...hcSites(R, p));
+                if (ple?.layers.includes(i)) specs.push(...pleLayer(R, p));
+            } else if (qkNorm) {
+                specs = fullAttn(R, p, d, { plusOne: false, gate: false, qkNorm: true, ffn: !isMoe });
+            } else {
+                const base = isMoe
+                    ? BLOCK_TENSORS.filter(([, suffix]) => !DENSE_FFN_SUFFIXES.includes(suffix))
+                    : BLOCK_TENSORS;
+                specs = [...base, ...(attnBias ? ATTN_BIAS : [])]
+                    .map(([name, suffix]) => R.whole(name, `${p}.${suffix}`));
+            }
+            if (isMoe) specs.push(...moeFfn(R, p, moe));
+            addFile(`block_${pad2(i)}.bin`, specs);
+
+            if (isMoe) {
+                const name = `block_${pad2(i)}.experts.bin`;
+                const expert = (e) => expertTensors(R, p, e);
+                const first = expert(0);
+                for (let e = 0; e < moe.nExp; e++) validate(expert(e), keys);
+                const { entries, size } = layout(first, dtype);
+                const record = Math.ceil(size / EXPERT_ALIGN) * EXPERT_ALIGN;
+                manifest.experts[`block_${pad2(i)}`] = { file: name, experts: moe.nExp, record_bytes: record,
+                    align: EXPERT_ALIGN, size: moe.nExp * record, slices: entries };
+                files[name] = { kind: 'experts', count: moe.nExp, record, expert, size: moe.nExp * record };
+            }
         }
-        if (isMoe) specs.push(...moeFfn(R, p, moe));
-        addFile(`block_${pad2(i)}.bin`, specs);
 
-        if (isMoe) {
-            const name = `block_${pad2(i)}.experts.bin`;
-            const expert = (e) => expertTensors(R, p, e);
-            const first = expert(0);
-            for (let e = 0; e < moe.nExp; e++) validate(expert(e), keys);
-            const { entries, size } = layout(first, dtype);
-            const record = Math.ceil(size / EXPERT_ALIGN) * EXPERT_ALIGN;
-            manifest.experts[`block_${pad2(i)}`] = { file: name, experts: moe.nExp, record_bytes: record,
-                align: EXPERT_ALIGN, size: moe.nExp * record, slices: entries };
-            files[name] = { kind: 'experts', count: moe.nExp, record, expert, size: moe.nExp * record };
+        // The PLE n-gram table: fixed-size row records, read a row at a time by
+        // whoever enqueues tokens and never uploaded to a GPU. Not in
+        // manifest.files, which split.js prices as weights a peer holds.
+        if (ple) {
+            if (!buffers) return { errors: ['the PLE hash parameters were not read from the checkpoint'] };
+            const li = ple.layers[0];
+            const expected = pleExpectedMultipliers(cfg);
+            if (!same(buffers.layer_multipliers, expected)) {
+                return { errors: [`ple.layer_multipliers [${buffers.layer_multipliers}] differ from the seed's [${expected}]: ` +
+                    'a misread buffer would hash every token to the wrong rows'] };
+            }
+            const parts = pleTableKeys(keys, li).map((key) => ({ key, rows: R.shapeOf(key)[0], width: R.shapeOf(key)[1] }));
+            const width = parts[0].width;
+            if (parts.some((x) => x.width !== width)) return { errors: ['the PLE table\'s shards differ in row width'] };
+            if (dtype === 'q8' && width % PLE_GROUP) return { errors: [`PLE row width ${width} is not a multiple of ${PLE_GROUP}`] };
+            const rows = parts.reduce((a, x) => a + x.rows, 0);
+            const rowBytes = dtype === 'q8' ? width + 4 * width / PLE_GROUP : width * (dtype === 'f16' ? 2 : 4);
+            let pleEos = cfg.eos_token_id ?? null;
+            if (Array.isArray(pleEos)) pleEos = pleEos[0];
+            manifest.ple = {
+                file: 'ple.bin', rows, width, dtype, ...(dtype === 'q8' ? { group: PLE_GROUP } : {}),
+                multipliers: buffers.layer_multipliers, head_offsets: buffers.ngram_heads_offsets,
+                head_vocab_sizes: buffers.ngram_heads_vocab_sizes, layer: li,
+                ngram_size: ple.ngram, heads_per_ngram: ple.perNgram, embed_dim: ple.dim, conv_kernel: ple.conv,
+                // The PLE conv is dilated by the n-gram order.
+                dilation: ple.ngram, eos_token_id: pleEos,
+            };
+            files['ple.bin'] = { kind: 'ple', parts, width, rowBytes, rows, size: rows * rowBytes };
         }
-    }
 
-    // The PLE n-gram table: fixed-size row records, read a row at a time by
-    // whoever enqueues tokens and never uploaded to a GPU. Not in
-    // manifest.files, which split.js prices as weights a peer holds.
-    if (ple) {
-        if (!buffers) return { errors: ['the PLE hash parameters were not read from the checkpoint'] };
-        const li = ple.layers[0];
-        const expected = pleExpectedMultipliers(cfg);
-        if (!same(buffers.layer_multipliers, expected)) {
-            return { errors: [`ple.layer_multipliers [${buffers.layer_multipliers}] differ from the seed's [${expected}]: ` +
-                'a misread buffer would hash every token to the wrong rows'] };
+        // qwen4's draft head: a whole qwen4 block (gated attention, indexer,
+        // hyper-connection sites, the MoE's router and shared expert) under
+        // mtp.layers.0, the fc halves already separate, its own stream mixer in
+        // place of mtp.norm. Its routed experts go to mtp.experts.bin. Optional:
+        // skipped cleanly (with a warning) if incomplete or incompatible.
+        if (hybrid && cfg.mtp_num_hidden_layers && !has('mtp.fc.weight') && has('mtp.fc_embedding.weight')) {
+            if (!(moe && hc && indexer)) {
+                mtpWarnings.push('skipped optional MTP draft head: qwen4 MTP layout requires MoE, hyper-connections, and indexer');
+            } else {
+                try {
+                    const p = 'mtp.layers.0';
+                    const v = Math.min(mtpVocab, d.vocab);
+                    const table = tied ? 'model.embed_tokens.weight' : 'lm_head.weight';
+                    const mtpSpecs = [
+                        R.whole('enorm', 'mtp.pre_fc_norm_embedding.weight', { add: 1 }),
+                        R.whole('hnorm', 'mtp.pre_fc_norm_hidden.weight', { add: 1 }),
+                        R.whole('fc_e', 'mtp.fc_embedding.weight'),
+                        R.whole('fc_h', 'mtp.fc_hidden.weight'),
+                        ...fullAttn(R, p, d, { plusOne: true, gate: true, qkNorm: true, ffn: false, norms: false }),
+                        ...indexerTensors(R, p), ...hcSites(R, p), ...moeFfn(R, p, moe),
+                        ...mixer('mtp.hyper_connection_mixer'),
+                        R.pick('embed_draft', 'model.embed_tokens.weight', [[0, v]], [hidden]),
+                        R.pick('head_draft', table, [[0, v]], [hidden]),
+                    ];
+                    if (!specsAreFloat(mtpSpecs, keys)) throw new RecipeError('optional qwen4 MTP contains non-float tensors');
+                    validate(mtpSpecs, keys);
+                    const mtpFile = layout(mtpSpecs, dtype);
+                    const expert = (e) => expertTensors(R, p, e);
+                    for (let e = 0; e < moe.nExp; e++) {
+                        const eSpecs = expert(e);
+                        if (!specsAreFloat(eSpecs, keys)) throw new RecipeError('optional qwen4 MTP experts contain non-float tensors');
+                        validate(eSpecs, keys);
+                    }
+                    const { entries, size } = layout(expert(0), dtype);
+                    const record = Math.ceil(size / EXPERT_ALIGN) * EXPERT_ALIGN;
+                    manifest.files['mtp.bin'] = mtpFile.entries;
+                    files['mtp.bin'] = { kind: 'tensors', specs: mtpSpecs, entries: mtpFile.entries, size: mtpFile.size };
+                    manifest.mtp = { file: 'mtp.bin', draft_vocab: v, qwen4: true };
+                    manifest.experts.mtp = { file: 'mtp.experts.bin', experts: moe.nExp, record_bytes: record,
+                        align: EXPERT_ALIGN, size: moe.nExp * record, slices: entries };
+                    files['mtp.experts.bin'] = { kind: 'experts', count: moe.nExp, record, expert, size: moe.nExp * record };
+                } catch (e) {
+                    if (!(e instanceof RecipeError)) throw e;
+                    mtpWarnings.push(`skipped optional MTP draft head: ${e.message}`);
+                }
+            }
         }
-        const parts = pleTableKeys(keys, li).map((key) => ({ key, rows: R.shapeOf(key)[0], width: R.shapeOf(key)[1] }));
-        const width = parts[0].width;
-        if (parts.some((x) => x.width !== width)) return { errors: ['the PLE table\'s shards differ in row width'] };
-        if (dtype === 'q8' && width % PLE_GROUP) return { errors: [`PLE row width ${width} is not a multiple of ${PLE_GROUP}`] };
-        const rows = parts.reduce((a, x) => a + x.rows, 0);
-        const rowBytes = dtype === 'q8' ? width + 4 * width / PLE_GROUP : width * (dtype === 'f16' ? 2 : 4);
-        let pleEos = cfg.eos_token_id ?? null;
-        if (Array.isArray(pleEos)) pleEos = pleEos[0];
-        manifest.ple = {
-            file: 'ple.bin', rows, width, dtype, ...(dtype === 'q8' ? { group: PLE_GROUP } : {}),
-            multipliers: buffers.layer_multipliers, head_offsets: buffers.ngram_heads_offsets,
-            head_vocab_sizes: buffers.ngram_heads_vocab_sizes, layer: li,
-            ngram_size: ple.ngram, heads_per_ngram: ple.perNgram, embed_dim: ple.dim, conv_kernel: ple.conv,
-            // The PLE conv is dilated by the n-gram order.
-            dilation: ple.ngram, eos_token_id: pleEos,
-        };
-        files['ple.bin'] = { kind: 'ple', parts, width, rowBytes, rows, size: rows * rowBytes };
-    }
 
-    // qwen4's draft head: a whole qwen4 block (gated attention, indexer,
-    // hyper-connection sites, the MoE's router and shared expert) under
-    // mtp.layers.0, the fc halves already separate, its own stream mixer in
-    // place of mtp.norm. Its routed experts go to mtp.experts.bin. Converted
-    // so a checkpoint is complete; the runtime does not load it yet.
-    if (hybrid && cfg.mtp_num_hidden_layers && !has('mtp.fc.weight') && has('mtp.fc_embedding.weight')) {
-        const p = 'mtp.layers.0';
-        const v = Math.min(mtpVocab, d.vocab);
-        const table = tied ? 'model.embed_tokens.weight' : 'lm_head.weight';
-        addFile('mtp.bin', [
-            R.whole('enorm', 'mtp.pre_fc_norm_embedding.weight', { add: 1 }),
-            R.whole('hnorm', 'mtp.pre_fc_norm_hidden.weight', { add: 1 }),
-            R.whole('fc_e', 'mtp.fc_embedding.weight'),
-            R.whole('fc_h', 'mtp.fc_hidden.weight'),
-            ...fullAttn(R, p, d, { plusOne: true, gate: true, qkNorm: true, ffn: false, norms: false }),
-            ...indexerTensors(R, p), ...hcSites(R, p), ...moeFfn(R, p, moe),
-            ...mixer('mtp.hyper_connection_mixer'),
-            R.pick('embed_draft', 'model.embed_tokens.weight', [[0, v]], [hidden]),
-            R.pick('head_draft', table, [[0, v]], [hidden]),
-        ]);
-        manifest.mtp = { file: 'mtp.bin', draft_vocab: v, qwen4: true };
-        const expert = (e) => expertTensors(R, p, e);
-        for (let e = 0; e < moe.nExp; e++) validate(expert(e), keys);
-        const { entries, size } = layout(expert(0), dtype);
-        const record = Math.ceil(size / EXPERT_ALIGN) * EXPERT_ALIGN;
-        manifest.experts.mtp = { file: 'mtp.experts.bin', experts: moe.nExp, record_bytes: record,
-            align: EXPERT_ALIGN, size: moe.nExp * record, slices: entries };
-        files['mtp.experts.bin'] = { kind: 'experts', count: moe.nExp, record, expert, size: moe.nExp * record };
-    }
-
-    // The multi-token-prediction draft head: one full-attention layer between
-    // an fc over [embedding | hidden] and the shared head. fc is split into
-    // its two halves, and only the first rows of the embedding and head are
-    // kept, so a peer holding neither end can hold the bundle.
-    if (hybrid && cfg.mtp_num_hidden_layers && has('mtp.fc.weight')) {
-        const fc = R.shapeOf('mtp.fc.weight');
-        if (fc[0] !== hidden || fc[1] !== 2 * hidden) {
-            throw new Error(`mtp.fc.weight is [${fc}], expected [${hidden}, ${2 * hidden}]`);
+        // The multi-token-prediction draft head: one dense full-attention layer
+        // between an fc over [embedding | hidden] and the shared head. Optional:
+        // hybrid MoE checkpoints whose mtp.layers.0 uses a routed FFN (no dense
+        // mlp.gate_proj.weight) are skipped cleanly (with a warning).
+        if (hybrid && cfg.mtp_num_hidden_layers && has('mtp.fc.weight')) {
+            if (!has('mtp.layers.0.mlp.gate_proj.weight')) {
+                mtpWarnings.push('skipped optional MTP draft head: mtp.layers.0 does not use a dense FFN');
+            } else {
+                try {
+                    const fc = R.shapeOf('mtp.fc.weight');
+                    if (fc[0] !== hidden || fc[1] !== 2 * hidden) {
+                        throw new RecipeError(`mtp.fc.weight is [${fc}], expected [${hidden}, ${2 * hidden}]`);
+                    }
+                    const v = Math.min(mtpVocab, d.vocab);
+                    const table = tied ? 'model.embed_tokens.weight' : 'lm_head.weight';
+                    const mtpSpecs = [
+                        R.whole('enorm', 'mtp.pre_fc_norm_embedding.weight', { add: 1 }),
+                        R.whole('hnorm', 'mtp.pre_fc_norm_hidden.weight', { add: 1 }),
+                        { name: 'fc_e', shape: [hidden, hidden], add: 0, srcWidth: 2 * hidden, col0: 0,
+                          parts: [{ key: 'mtp.fc.weight', r0: 0, n: hidden }] },
+                        { name: 'fc_h', shape: [hidden, hidden], add: 0, srcWidth: 2 * hidden, col0: hidden,
+                          parts: [{ key: 'mtp.fc.weight', r0: 0, n: hidden }] },
+                        ...fullAttn(R, 'mtp.layers.0', d, { plusOne: true, gate: true, qkNorm: true, ffn: true }),
+                        R.whole('mtp_norm', 'mtp.norm.weight', { add: 1 }),
+                        R.pick('embed_draft', 'model.embed_tokens.weight', [[0, v]], [hidden]),
+                        R.pick('head_draft', table, [[0, v]], [hidden]),
+                    ];
+                    if (!specsAreFloat(mtpSpecs, keys)) throw new RecipeError('optional MTP contains non-float tensors');
+                    validate(mtpSpecs, keys);
+                    const mtpFile = layout(mtpSpecs, dtype);
+                    manifest.files['mtp.bin'] = mtpFile.entries;
+                    files['mtp.bin'] = { kind: 'tensors', specs: mtpSpecs, entries: mtpFile.entries, size: mtpFile.size };
+                    manifest.mtp = { file: 'mtp.bin', draft_vocab: v };
+                } catch (e) {
+                    if (!(e instanceof RecipeError)) throw e;
+                    mtpWarnings.push(`skipped optional MTP draft head: ${e.message}`);
+                }
+            }
         }
-        const v = Math.min(mtpVocab, d.vocab);
-        const table = tied ? 'model.embed_tokens.weight' : 'lm_head.weight';
-        addFile('mtp.bin', [
-            R.whole('enorm', 'mtp.pre_fc_norm_embedding.weight', { add: 1 }),
-            R.whole('hnorm', 'mtp.pre_fc_norm_hidden.weight', { add: 1 }),
-            { name: 'fc_e', shape: [hidden, hidden], add: 0, srcWidth: 2 * hidden, col0: 0,
-              parts: [{ key: 'mtp.fc.weight', r0: 0, n: hidden }] },
-            { name: 'fc_h', shape: [hidden, hidden], add: 0, srcWidth: 2 * hidden, col0: hidden,
-              parts: [{ key: 'mtp.fc.weight', r0: 0, n: hidden }] },
-            ...fullAttn(R, 'mtp.layers.0', d, { plusOne: true, gate: true, qkNorm: true, ffn: true }),
-            R.whole('mtp_norm', 'mtp.norm.weight', { add: 1 }),
-            R.pick('embed_draft', 'model.embed_tokens.weight', [[0, v]], [hidden]),
-            R.pick('head_draft', table, [[0, v]], [hidden]),
-        ]);
-        manifest.mtp = { file: 'mtp.bin', draft_vocab: v };
+    } catch (e) {
+        if (e instanceof RecipeError) return { errors: [e.message] };
+        throw e;
     }
 
     // The tensor diff proves the weights are the ones the kernels read. It
     // cannot see a config switch that changes the arithmetic without changing
     // a tensor, so a family nobody has run against its reference says so.
-    const warnings = VERIFIED_TYPES.includes(cfg.model_type) ? [] : [
-        `model_type '${cfg.model_type}' has not been checked against its reference implementation: ` +
-        `its weights have the shape the kernels run, but a config option this converter does not ` +
-        `know could make its output differ`];
+    const warnings = [
+        ...(VERIFIED_TYPES.includes(cfg.model_type) ? [] : [
+            `model_type '${cfg.model_type}' has not been checked against its reference implementation: ` +
+            `its weights have the shape the kernels run, but a config option this converter does not ` +
+            `know could make its output differ`]),
+        ...mtpWarnings,
+    ];
     return { errors: [], warnings, manifest, files };
 }
 

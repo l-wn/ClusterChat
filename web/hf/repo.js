@@ -9,7 +9,8 @@
 // reused for later ranges of the same file until the CDN refuses it.
 
 import { chatFormat } from './ingest.js';
-import { assertSafeRepoPath } from './safetensors.js';
+import { assertSafeRepoPath, abortedError } from './safetensors.js';
+import { readPreTokenizer } from '../model/pretokenizer.js';
 
 export const HUB = 'https://huggingface.co';
 
@@ -210,11 +211,23 @@ function fail(status, what, hadToken = false) {
     return err;
 }
 
+export function sleep(ms, signals = []) {
+    const active = signals.filter(Boolean);
+    for (const s of active) if (s.aborted) return Promise.reject(abortedError(s));
+    if (!active.length) return new Promise((res) => setTimeout(res, ms));
+    return new Promise((res, rej) => {
+        const cleanup = () => { for (const s of active) s.removeEventListener('abort', onAbort); };
+        const onAbort = (ev) => { clearTimeout(timer); cleanup(); rej(abortedError(ev.target)); };
+        const timer = setTimeout(() => { cleanup(); res(); }, ms);
+        for (const s of active) s.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
 // `files`, when given, is the repo's file listing (from info()): a file not in
 // it is known to be absent without asking, which keeps a browser's console
 // free of 404s for the optional ones.
 export function httpRepo(id, { revision = 'main', fetch: fetcher = globalThis.fetch, token = hubToken,
-                               hub = hubUrl, retries = 4, files = null } = {}) {
+                               hub = hubUrl, retries = 4, files = null, signal: repoSignal = null } = {}) {
     assertValidModelId(id);
     assertValidRevision(revision);
     const listed = files ? new Set(files) : null;
@@ -229,15 +242,18 @@ export function httpRepo(id, { revision = 'main', fetch: fetcher = globalThis.fe
     async function get(target, headers) {
         let last;
         for (let attempt = 0; attempt <= retries; attempt++) {
+            if (repoSignal?.aborted) throw abortedError(repoSignal);
             try {
-                const r = await fetcher(target, { headers });
+                const init = repoSignal ? { headers, signal: repoSignal } : { headers };
+                const r = await fetcher(target, init);
                 if (r.status < 500 && r.status !== 429) return r;
                 last = fail(r.status, target.split('?')[0]);
                 await r.body?.cancel?.().catch(() => {});
             } catch (e) {
+                if (repoSignal?.aborted) throw abortedError(repoSignal);
                 last = e;
             }
-            if (attempt < retries) await new Promise((res) => setTimeout(res, 500 * 2 ** attempt));
+            if (attempt < retries) await sleep(500 * 2 ** attempt, [repoSignal]);
         }
         throw last;
     }
@@ -245,8 +261,8 @@ export function httpRepo(id, { revision = 'main', fetch: fetcher = globalThis.fe
     async function small(path) {
         if (listed && !listed.has(path)) return null;
         const r = await get(url(path), auth);
-        if (r.status === 404) return null;
-        if (!r.ok) throw refused(r.status, `${id}/${path}`);
+        if (r.status === 404) { await r.body?.cancel?.().catch(() => {}); return null; }
+        if (!r.ok) { await r.body?.cancel?.().catch(() => {}); throw refused(r.status, `${id}/${path}`); }
         return r;
     }
 
@@ -256,7 +272,7 @@ export function httpRepo(id, { revision = 'main', fetch: fetcher = globalThis.fe
         // The commit this revision names, and whether the repo is open.
         async info() {
             const r = await get(`${hub}/api/models/${id}/revision/${encodeURIComponent(revision)}`, auth);
-            if (!r.ok) throw refused(r.status, id);
+            if (!r.ok) { await r.body?.cancel?.().catch(() => {}); throw refused(r.status, id); }
             const j = await r.json();
             return { sha: j.sha, gated: Boolean(j.gated), private: Boolean(j.private),
                      files: (j.siblings ?? []).map((s) => s.rfilename),
@@ -281,13 +297,18 @@ export function httpRepo(id, { revision = 'main', fetch: fetcher = globalThis.fe
         // Request and body are retried as one: a large download usually
         // fails in the streamed body, and a deadline covers a connection
         // that goes silent, which fetch alone never reports.
-        async range(path, from, to) {
+        async range(path, from, to, { signal: callSignal = null } = {}) {
             assertSafeRepoPath(path);
             const headers = { Range: `bytes=${from}-${to}` };
+            const extSignals = [repoSignal, callSignal].filter(Boolean);
             let last;
             for (let attempt = 0; attempt <= retries; attempt++) {
+                for (const s of extSignals) if (s.aborted) throw abortedError(s);
                 const ac = new AbortController();
-                const timer = setTimeout(() => ac.abort(), RANGE_MS);
+                let timedOut = false;
+                const onExtAbort = () => ac.abort();
+                for (const s of extSignals) s.addEventListener('abort', onExtAbort, { once: true });
+                const timer = setTimeout(() => { timedOut = true; ac.abort(); }, RANGE_MS);
                 try {
                     let r = null;
                     const cdn = signed.get(path);
@@ -309,40 +330,38 @@ export function httpRepo(id, { revision = 'main', fetch: fetcher = globalThis.fe
                         // when a redirect leaves the origin.
                         const hop = await fetcher(url(path), { headers: { ...headers, ...auth },
                                                                redirect: 'manual', signal: ac.signal });
-                        const to = hop.headers?.get?.('location');
-                        if (hop.status >= 300 && hop.status < 400 && to) {
+                        const toLoc = hop.headers?.get?.('location');
+                        if (hop.status >= 300 && hop.status < 400 && toLoc) {
                             await hop.body?.cancel?.().catch(() => {});
-                            const cdnUrl = new URL(to, url(path)).href;
+                            const cdnUrl = new URL(toLoc, url(path)).href;
                             signed.set(path, cdnUrl);
                             r = await fetcher(cdnUrl, { headers, signal: ac.signal });
                         } else if (hop.type !== 'opaqueredirect') {
                             r = hop;                       // answered directly, or refused
                         }
                         if (r && !r.ok) {
-                            const err = refused(r.status, `${id}/${path}`);
-                            if (err.permanent) throw err;
-                            last = err;
-                            continue;
+                            await r.body?.cancel?.().catch(() => {});
+                            throw refused(r.status, `${id}/${path}`);
                         }
                     }
                     if (!r) {
                         r = await fetcher(url(path), { headers: { ...headers, ...auth }, signal: ac.signal });
                         if (!r.ok) {
-                            const err = refused(r.status, `${id}/${path}`);
-                            if (err.permanent) throw err;
-                            last = err;
-                            continue;
+                            await r.body?.cancel?.().catch(() => {});
+                            throw refused(r.status, `${id}/${path}`);
                         }
                         if (r.url && r.url !== url(path)) signed.set(path, r.url);
                     }
                     return await readRangeResponse(r, from, to, `${id}/${path}`);
                 } catch (e) {
+                    for (const s of extSignals) if (s.aborted) throw abortedError(s);
                     if (e.permanent) throw e;
-                    last = ac.signal.aborted ? new Error(`${id}/${path}: no answer in ${RANGE_MS} ms`) : e;
+                    last = timedOut ? new Error(`${id}/${path}: no answer in ${RANGE_MS} ms`) : e;
                 } finally {
                     clearTimeout(timer);
+                    for (const s of extSignals) s.removeEventListener('abort', onExtAbort);
                 }
-                if (attempt < retries) await new Promise((res) => setTimeout(res, 500 * 2 ** attempt));
+                if (attempt < retries) await sleep(500 * 2 ** attempt, extSignals);
             }
             throw last;
         },
@@ -351,7 +370,10 @@ export function httpRepo(id, { revision = 'main', fetch: fetcher = globalThis.fe
 
 // --- re-uploads: a copy of a model, and where its original is ---
 
-const WEIGHTS = /^model[\w.-]*\.safetensors$/;
+// Matches what Shards.open() actually reads: either a single-file checkpoint
+// (`model.safetensors`) or a sharded index (`model.safetensors.index.json`).
+export const hasSafetensors = (files) =>
+    files.includes('model.safetensors') || files.includes('model.safetensors.index.json');
 
 // A repo's base models by relation, from its base_model: tags. A quantized or
 // re-formatted copy says `quantized`; a fine-tune says `finetune`.
@@ -396,7 +418,7 @@ export const strippedName = (id) => {
 // that a candidate exists.
 export function reupload({ id, files = [], tags = [], library = null, config = null }) {
     const quant = [config, config?.text_config].some((c) => c && (c.quantization_config || c.quantization));
-    const why = !files.some((f) => WEIGHTS.test(f))
+    const why = !hasSafetensors(files)
         ? (files.some((f) => f.endsWith('.gguf')) ? 'it holds only GGUF weights' : 'it holds no safetensors weights')
         : quant ? 'its weights are already quantized'
         : (library === 'mlx' || tags.includes('mlx')) ? 'it is an MLX export' : null;
@@ -428,15 +450,24 @@ export async function tokenizerFacts(repo) {
         problems.push('no tokenizer.json: a slow or SentencePiece tokenizer, which the client cannot run');
     } else {
         const kind = tokenizer.model?.type;
-        const pre = tokenizer.pre_tokenizer?.type;
-        if (kind !== 'BPE' || (pre !== 'ByteLevel' && pre !== 'Sequence')) {
-            problems.push(`tokenizer is ${kind ?? 'unknown'} with a ${pre ?? 'missing'} pre-tokenizer; ` +
-                `the client implements byte-level BPE only`);
+        if (kind !== 'BPE') {
+            problems.push(`tokenizer is ${kind ?? 'unknown'}; the client implements byte-level BPE only`);
+        } else {
+            const vocab = tokenizer.model?.vocab;
+            if (!vocab || typeof vocab !== 'object' || Array.isArray(vocab) || !Array.isArray(tokenizer.model?.merges)) {
+                problems.push('tokenizer.json missing model.vocab or model.merges');
+            }
+            try {
+                readPreTokenizer(tokenizer.pre_tokenizer);
+            } catch (e) {
+                problems.push(e.message);
+            }
         }
         const eos = typeof tokCfg.eos_token === 'string' ? tokCfg.eos_token : tokCfg.eos_token?.content;
         if (eos != null) {
+            const vocab = tokenizer.model?.vocab;
             eosTokenId = (tokenizer.added_tokens ?? []).find((t) => t.content === eos)?.id
-                ?? tokenizer.model?.vocab?.[eos] ?? null;
+                ?? (vocab && typeof vocab === 'object' && Object.hasOwn(vocab, eos) ? vocab[eos] : null);
         }
     }
     return { chatFormat: fmt, eosTokenId, template: Boolean(template), templateText: template, problems };

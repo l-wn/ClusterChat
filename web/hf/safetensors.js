@@ -42,10 +42,29 @@ export function assertSafeRepoPath(p) {
 }
 
 // Source dtypes the converter reads. Everything is widened to f32, exactly.
-const BYTES = { F32: 4, F16: 2, BF16: 2, F64: 8 };
+export const BYTES = Object.assign(Object.create(null), { F32: 4, F16: 2, BF16: 2, F64: 8 });
+
+// Standard safetensors element byte widths for header byte-length consistency validation.
+const DTYPE_BYTES = Object.assign(Object.create(null), {
+    F64: 8, F32: 4, F16: 2, BF16: 2, F8_E4M3: 1, F8_E5M2: 1,
+    I64: 8, U64: 8, I32: 4, U32: 4, I16: 2, U16: 2, I8: 1, U8: 1, BOOL: 1,
+});
+
+const INT_SPECS = Object.assign(Object.create(null), {
+    I64: [8, (v, o) => v.getBigInt64(o, true)],
+    U64: [8, (v, o) => v.getBigUint64(o, true)],
+    I32: [4, (v, o) => v.getInt32(o, true)],
+    U32: [4, (v, o) => v.getUint32(o, true)],
+});
+
+export function abortedError(signal) {
+    return signal?.reason instanceof Error
+        ? signal.reason
+        : Object.assign(new Error('the operation was aborted'), { name: 'AbortError' });
+}
 
 // Bytes per range request, and how many requests one read keeps in flight.
-const PIECE = 8 * 1024 * 1024;
+export const PIECE = 8 * 1024 * 1024;
 const PARALLEL = 6;
 
 // A tensor read whole and kept for the file being built, when several output
@@ -73,7 +92,7 @@ export async function readHeader(repo, path, { maxBytes = HEADER_MAX, budget = n
         const need = 8 + n - head.byteLength;
         const rest = await repo.range(path, head.byteLength, 8 + n - 1);
         if (rest.byteLength < need) {
-            throw new Error(`${path}: truncated safetensors header (got ${head.byteLength + rest.byteLength} of ${8 + n} bytes)`);
+            throw Object.assign(new Error(`${path}: truncated safetensors header (got ${head.byteLength + rest.byteLength} of ${8 + n} bytes)`), { permanent: true });
         }
         const all = new Uint8Array(8 + n);
         all.set(head, 0);
@@ -92,12 +111,25 @@ export async function readHeader(repo, path, { maxBytes = HEADER_MAX, budget = n
     const tensors = new Map();
     for (const [name, t] of Object.entries(json)) {
         if (name === '__metadata__') continue;
-        if (!t || typeof t !== 'object' || !Array.isArray(t.data_offsets) || t.data_offsets.length !== 2) {
+        if (!t || typeof t !== 'object' || typeof t.dtype !== 'string' || !t.dtype.length
+            || !Array.isArray(t.shape) || !Array.isArray(t.data_offsets) || t.data_offsets.length !== 2) {
             throw Object.assign(new Error(`${path}: malformed tensor entry ${name}`), { permanent: true });
         }
+        if (!t.shape.every((d) => Number.isSafeInteger(d) && d >= 0)) {
+            throw Object.assign(new Error(`${path}: invalid shape for ${name}`), { permanent: true });
+        }
         const [lo, hi] = t.data_offsets;
-        if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || lo < 0 || hi < lo) {
+        if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || lo < 0 || hi < lo
+            || !Number.isSafeInteger(8 + n + hi)) {
             throw Object.assign(new Error(`${path}: invalid data_offsets for ${name}`), { permanent: true });
+        }
+        const elemBytes = DTYPE_BYTES[t.dtype];
+        if (elemBytes) {
+            let elems = 1n;
+            for (const d of t.shape) elems *= BigInt(d);
+            if (elems * BigInt(elemBytes) !== BigInt(hi - lo)) {
+                throw Object.assign(new Error(`${path}: tensor ${name} byte length ${hi - lo} does not match ${t.dtype} shape [${t.shape}]`), { permanent: true });
+            }
         }
         tensors.set(name, { dtype: t.dtype, shape: t.shape, path,
                             at: 8 + n + lo,
@@ -112,6 +144,9 @@ export const normalize = (key) => key.startsWith('model.language_model.')
     ? 'model.' + key.slice('model.language_model.'.length) : key;
 
 export class Shards {
+    #pinRefs = new Map();
+    #pinPending = new Map();
+
     constructor(repo, tensors) {
         this.repo = repo;
         this.tensors = tensors;          // normalized name → { dtype, shape, path, at, bytes }
@@ -174,21 +209,105 @@ export class Shards {
         return out;
     }
 
-    async pin(key) {
+    async pin(key, { signal = null } = {}) {
+        if (signal?.aborted) throw abortedError(signal);
         const t = this.info(key);
-        if (t.bytes > PIN_MAX || this.pinned.has(key)) return;
-        this.pinned.set(key, await this.#fetch(t, 0, t.bytes));
+        if (t.bytes > PIN_MAX) return false;
+        this.#pinRefs.set(key, (this.#pinRefs.get(key) ?? 0) + 1);
+        if (this.pinned.has(key)) return true;
+
+        let entry = this.#pinPending.get(key);
+        if (!entry) {
+            const ac = new AbortController();
+            const promise = this.#fetch(t, 0, t.bytes, { signal: ac.signal });
+            entry = { ac, promise };
+            this.#pinPending.set(key, entry);
+            promise.finally(() => {
+                if (this.#pinPending.get(key) === entry) this.#pinPending.delete(key);
+            }).catch(() => {});
+        }
+
+        const releaseRef = () => {
+            const left = (this.#pinRefs.get(key) ?? 1) - 1;
+            if (left <= 0) {
+                this.#pinRefs.delete(key);
+                this.pinned.delete(key);
+                if (this.#pinPending.get(key) === entry) this.#pinPending.delete(key);
+                entry.ac.abort();
+            } else {
+                this.#pinRefs.set(key, left);
+            }
+        };
+
+        if (!signal) {
+            try {
+                const buf = await entry.promise;
+                if ((this.#pinRefs.get(key) ?? 0) > 0) {
+                    this.pinned.set(key, buf);
+                    return true;
+                }
+                return false;
+            } catch (e) {
+                releaseRef();
+                throw e;
+            }
+        }
+
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            const onAbort = () => {
+                if (settled) return;
+                settled = true;
+                releaseRef();
+                reject(abortedError(signal));
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+            entry.promise.then((buf) => {
+                if (settled) return;
+                settled = true;
+                signal.removeEventListener('abort', onAbort);
+                if ((this.#pinRefs.get(key) ?? 0) > 0) {
+                    this.pinned.set(key, buf);
+                    resolve(true);
+                } else {
+                    resolve(false);
+                }
+            }, (e) => {
+                if (settled) return;
+                settled = true;
+                signal.removeEventListener('abort', onAbort);
+                releaseRef();
+                reject(e);
+            });
+        });
     }
 
-    unpin() { this.pinned.clear(); }
+    unpin(keys = null) {
+        if (keys == null) {
+            this.pinned.clear();
+            this.#pinRefs.clear();
+            return;
+        }
+        for (const key of (typeof keys === 'string' ? [keys] : keys)) {
+            const left = (this.#pinRefs.get(key) ?? 0) - 1;
+            if (left <= 0) {
+                this.#pinRefs.delete(key);
+                this.pinned.delete(key);
+            } else {
+                this.#pinRefs.set(key, left);
+            }
+        }
+    }
 
     // One span of a tensor's bytes, fetched as PIECE-sized ranges, a few at a
     // time: a failed range costs one piece, and a large tensor downloads over
     // several connections.
-    async #fetch(t, from, n) {
+    async #fetch(t, from, n, { signal = null } = {}) {
+        if (signal?.aborted) throw abortedError(signal);
         const start = t.at + from;
+        const rangeOpts = signal ? [{ signal }] : [];
         if (n <= PIECE) {
-            const buf = await this.repo.range(t.path, start, start + n - 1);
+            const buf = await this.repo.range(t.path, start, start + n - 1, ...rangeOpts);
             if (buf.byteLength !== n) throw new Error(`${t.path}: asked for ${n} bytes at ${start}, got ${buf.byteLength}`);
             this.read += n;
             return buf;
@@ -198,10 +317,11 @@ export class Shards {
         let next = 0;
         const worker = async () => {
             for (;;) {
+                if (signal?.aborted) throw abortedError(signal);
                 const i = next++;
                 if (i >= pieces) return;
                 const lo = i * PIECE, len = Math.min(PIECE, n - lo);
-                const buf = await this.repo.range(t.path, start + lo, start + lo + len - 1);
+                const buf = await this.repo.range(t.path, start + lo, start + lo + len - 1, ...rangeOpts);
                 if (buf.byteLength !== len) throw new Error(`${t.path}: asked for ${len} bytes at ${start + lo}, got ${buf.byteLength}`);
                 out.set(buf, lo);
                 this.read += len;
@@ -216,8 +336,7 @@ export class Shards {
     // records (the PLE hash parameters), never for weights.
     async ints(key, { maxBytes = INTS_MAX } = {}) {
         const t = this.info(key);
-        const spec = { I64: [8, (v, o) => v.getBigInt64(o, true)], U64: [8, (v, o) => v.getBigUint64(o, true)],
-                       I32: [4, (v, o) => v.getInt32(o, true)], U32: [4, (v, o) => v.getUint32(o, true)] }[t.dtype];
+        const spec = INT_SPECS[t.dtype];
         if (!spec) throw Object.assign(new Error(`${key}: ${t.dtype} is not an integer buffer this reader takes`), { permanent: true });
         const [elemBytes, readAt] = spec;
         if (!Number.isSafeInteger(t.bytes) || t.bytes < 0 || t.bytes > maxBytes) {
@@ -234,18 +353,24 @@ export class Shards {
         return out;
     }
 
-    // Rows [r0, r0 + n) of a tensor viewed as [rows, width], as f32.
-    async rows(key, r0, n, width) {
+    // Raw bytes of rows [r0, r0 + n) of a float tensor viewed as [rows, width].
+    async rawRows(key, r0, n, width, { signal = null } = {}) {
         const t = this.info(key);
         const size = BYTES[t.dtype];
-        if (!size) throw new Error(`${key}: dtype ${t.dtype} is not a float the converter reads`);
+        if (!size) throw Object.assign(new Error(`${key}: dtype ${t.dtype} is not a float the converter reads`), { permanent: true });
         const from = r0 * width * size, len = n * width * size;
-        if (from + len > t.bytes) {
-            throw new Error(`${key}: rows ${r0}..${r0 + n} of width ${width} lie past its ${t.bytes} bytes`);
+        if (from < 0 || len < 0 || !Number.isSafeInteger(from + len) || from + len > t.bytes) {
+            throw Object.assign(new Error(`${key}: rows ${r0}..${r0 + n} of width ${width} lie past its ${t.bytes} bytes`), { permanent: true });
         }
         const held = this.pinned.get(key);
-        const raw = held ? held.subarray(from, from + len) : await this.#fetch(t, from, len);
-        return decode(raw, t.dtype);
+        const raw = held ? held.subarray(from, from + len) : await this.#fetch(t, from, len, { signal });
+        return { raw, dtype: t.dtype, elemBytes: size };
+    }
+
+    // Rows [r0, r0 + n) of a tensor viewed as [rows, width], as f32.
+    async rows(key, r0, n, width, opts) {
+        const { raw, dtype } = await this.rawRows(key, r0, n, width, opts);
+        return decode(raw, dtype);
     }
 }
 
@@ -254,6 +379,10 @@ export class Shards {
 export function decode(raw, dtype) {
     // A typed-array view needs alignment the range read does not promise.
     const size = BYTES[dtype];
+    if (!size) throw Object.assign(new Error(`decode: unsupported float dtype ${dtype}`), { permanent: true });
+    if (raw.byteLength % size !== 0) {
+        throw Object.assign(new Error(`decode(${dtype}): byte length ${raw.byteLength} is not a multiple of ${size}`), { permanent: true });
+    }
     const aligned = raw.byteOffset % size === 0
         ? raw : new Uint8Array(raw);                 // a copy starts at offset 0
     const count = raw.byteLength / size;

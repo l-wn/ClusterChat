@@ -14,13 +14,14 @@
 // It cannot see weights edited in place under an unchanged layout; a host
 // that does that is not one to load from.
 
-import { Shards } from './safetensors.js';
+import { Shards, abortedError } from './safetensors.js';
 import { openModel, asSource } from './source.js';
-import { encodeRepoPath, readRangeResponse } from './repo.js';
+import { encodeRepoPath, readRangeResponse, sleep } from './repo.js';
 
 const DTYPE = /:(f32|f16|q8)$/;
 const PRINT = /@([0-9a-f]{16})$/;
 const MAX_REDIRECTS = 5;
+const RANGE_MS = 120000;
 
 export function parseRawRef(ref) {
     let s = String(ref).replace(/^raw:/i, '');
@@ -58,7 +59,8 @@ export function setRawOrigin(o) { origin = o ? String(o).replace(/\/$/, '') : nu
 const absolute = (url) => (url.startsWith('/')
     ? `${origin ?? globalThis.location?.origin ?? ''}${url}` : url);
 
-export function urlRepo(url, { fetch: fetcher = globalThis.fetch, retries = 4, allowedOrigins = null } = {}) {
+export function urlRepo(url, { fetch: fetcher = globalThis.fetch, retries = 4, allowedOrigins = null,
+                               timeoutMs = RANGE_MS, signal: repoSignal = null } = {}) {
     const base = absolute(url);
     const allowedSet = allowedOrigins ? new Set([...allowedOrigins].map((o) => new URL(o).origin)) : null;
     const memo = new Map();
@@ -66,13 +68,14 @@ export function urlRepo(url, { fetch: fetcher = globalThis.fetch, retries = 4, a
     // Enforce per-hop origin checks only when an explicit origin allowlist is
     // supplied (server-side visitor opens). Browser and operator opens pass no
     // allowlist and follow redirects normally (e.g. to CDNs / signed storage).
-    async function fetchChecked(target, headers) {
+    async function fetchChecked(target, headers, signal) {
         if (!allowedSet) {
-            return fetcher(target, headers ? { headers } : undefined);
+            const init = headers ? { headers, signal } : { signal };
+            return fetcher(target, init);
         }
         let current = target;
         for (let hop = 0; ; hop++) {
-            const init = headers ? { headers, redirect: 'manual' } : { redirect: 'manual' };
+            const init = headers ? { headers, redirect: 'manual', signal } : { redirect: 'manual', signal };
             const r = await fetcher(current, init);
             if (r.type === 'opaqueredirect') {
                 await r.body?.cancel?.().catch(() => {});
@@ -106,47 +109,73 @@ export function urlRepo(url, { fetch: fetcher = globalThis.fetch, retries = 4, a
         }
     }
 
-    async function get(path, headers) {
-        const target = `${base}/${encodeRepoPath(path)}`;
+    async function withRetry(path, fn, callSignal = null) {
+        const extSignals = [repoSignal, callSignal].filter(Boolean);
         let last;
         for (let attempt = 0; attempt <= retries; attempt++) {
+            for (const s of extSignals) if (s.aborted) throw abortedError(s);
+            const ac = new AbortController();
+            let timedOut = false;
+            const onExtAbort = () => ac.abort();
+            for (const s of extSignals) s.addEventListener('abort', onExtAbort, { once: true });
+            const timer = setTimeout(() => { timedOut = true; ac.abort(); }, timeoutMs);
             try {
-                const r = await fetchChecked(target, headers);
-                if (r.status < 500 && r.status !== 429) return r;
-                last = Object.assign(new Error(`${target}: ${r.status}`), { status: r.status });
-                await r.body?.cancel?.().catch(() => {});
+                return await fn(ac.signal);
             } catch (e) {
+                for (const s of extSignals) if (s.aborted) throw abortedError(s);
                 if (e.permanent) throw e;
-                last = e;
+                last = timedOut ? new Error(`${base}/${path}: no answer in ${timeoutMs} ms`) : e;
+            } finally {
+                clearTimeout(timer);
+                for (const s of extSignals) s.removeEventListener('abort', onExtAbort);
             }
-            if (attempt < retries) await new Promise((res) => setTimeout(res, 500 * 2 ** attempt));
+            if (attempt < retries) await sleep(500 * 2 ** attempt, extSignals);
         }
         throw last;
     }
-    const small = async (path) => {
-        const r = await get(path);
-        if (r.status === 404) { await r.body?.cancel?.().catch(() => {}); return null; }
-        if (!r.ok) throw Object.assign(new Error(`${base}/${path}: ${r.status}`), { status: r.status, permanent: true });
-        return r;
+
+    const smallRead = async (path, asJson) => {
+        const target = `${base}/${encodeRepoPath(path)}`;
+        const text = await withRetry(path, async (signal) => {
+            const r = await fetchChecked(target, undefined, signal);
+            if (r.status === 404) { await r.body?.cancel?.().catch(() => {}); return null; }
+            if (!r.ok) {
+                await r.body?.cancel?.().catch(() => {});
+                throw Object.assign(new Error(`${base}/${path}: ${r.status}`),
+                    { status: r.status, permanent: r.status < 500 && r.status !== 429 });
+            }
+            return await r.text();
+        });
+        if (text === null || !asJson) return text;
+        try {
+            return JSON.parse(text);
+        } catch (e) {
+            throw Object.assign(new Error(`${base}/${path}: invalid JSON (${e.message})`), { permanent: true });
+        }
     };
+
     return {
         id: url, revision: null,
         json(path) {
             if (!memo.has(path)) {
-                const p = small(path).then((r) => r?.json() ?? null);
+                const p = smallRead(path, true);
                 p.catch(() => memo.delete(path));
                 memo.set(path, p);
             }
             return memo.get(path);
         },
-        async text(path) { return (await small(path))?.text() ?? null; },
-        async range(path, from, to) {
-            const r = await get(path, { Range: `bytes=${from}-${to}` });
-            if (!r.ok) {
-                await r.body?.cancel?.().catch(() => {});
-                throw Object.assign(new Error(`${base}/${path}: ${r.status}`), { status: r.status, permanent: r.status < 500 });
-            }
-            return await readRangeResponse(r, from, to, `${base}/${path}`);
+        async text(path) { return smallRead(path, false); },
+        async range(path, from, to, { signal: callSignal = null } = {}) {
+            const target = `${base}/${encodeRepoPath(path)}`;
+            return withRetry(path, async (signal) => {
+                const r = await fetchChecked(target, { Range: `bytes=${from}-${to}` }, signal);
+                if (!r.ok) {
+                    await r.body?.cancel?.().catch(() => {});
+                    throw Object.assign(new Error(`${base}/${path}: ${r.status}`),
+                        { status: r.status, permanent: r.status < 500 && r.status !== 429 });
+                }
+                return await readRangeResponse(r, from, to, `${base}/${path}`);
+            }, callSignal);
         },
     };
 }
@@ -172,10 +201,10 @@ export const rawProvider = {
 
 // Opens a raw: reference. `repo` is the transport to read it over: plain HTTP
 // by default, a directory for a process that has the checkpoint on disk.
-export async function openRaw(ref, repo = null, { allowedOrigins = null } = {}) {
+export async function openRaw(ref, repo = null, { allowedOrigins = null, signal = null } = {}) {
     {
         const { url, fingerprint: want, dtype } = parseRawRef(ref);
-        repo ??= urlRepo(url, { allowedOrigins });
+        repo ??= urlRepo(url, { allowedOrigins, signal });
         const name = rawProvider.name(ref);
         const refuse = (why) => Object.assign(new Error(`${name} cannot be loaded: ${why}`),
             { permanent: true, reasons: [why] });

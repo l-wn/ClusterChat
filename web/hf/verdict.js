@@ -126,7 +126,8 @@ export function headline({ id = '', config = null, copy = null, reasons = [], fi
             null, archToo ? `architecture ${type} not supported by the kernels` : null);
     }
     if (type && !known) {
-        return out('architecture', `A new architecture (${type}) these kernels do not run yet.`, FAR[type] ?? null);
+        return out('architecture', `A new architecture (${type}) these kernels do not run yet.`,
+            Object.hasOwn(FAR, type) ? FAR[type] : null);
     }
     if (known && reasons.length) {
         return out('variant', `A ${family ?? type} model with settings these kernels do not run.`);

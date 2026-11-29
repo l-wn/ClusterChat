@@ -12,15 +12,36 @@
 
 import { evictions, DEFAULT_BUDGET } from './cache-policy.js';
 
-const safe = (key) => key.replace(/\//g, '__').replace(/[^\w.-]/g, '_');
+async function sha256hex(text) {
+    const subtle = globalThis.crypto?.subtle ?? (await import('node:crypto')).webcrypto.subtle;
+    const hash = new Uint8Array(await subtle.digest('SHA-256', new TextEncoder().encode(text)));
+    return [...hash].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+const dirName = async (key) => (await sha256hex(String(key))).slice(0, 32);
 
 export function opfsCache({ root = 'clusterchat-hf', budget = DEFAULT_BUDGET } = {}) {
     const top = async (create) => (await navigator.storage.getDirectory()).getDirectoryHandle(root, { create });
-    const dirOf = async (key, create) => (await top(create)).getDirectoryHandle(safe(key), { create });
-    const touch = async (dir) => {
-        const w = await (await dir.getFileHandle('used', { create: true })).createWritable();
-        await w.write(String(Date.now()));
-        await w.close();
+    // Detect FileSystemFileHandle.prototype.move without creating a probe file
+    // in browsers; in non-browser mocks without the global constructor, probe once.
+    let moveSupported = typeof globalThis.FileSystemFileHandle === 'function'
+        ? typeof globalThis.FileSystemFileHandle.prototype?.move === 'function'
+        : null;
+    const touchQueues = new Map();
+    const touch = (id, dir) => {
+        const prev = touchQueues.get(id) ?? Promise.resolve();
+        const next = prev.then(async () => {
+            const w = await (await dir.getFileHandle('used', { create: true })).createWritable();
+            try {
+                await w.write(String(Date.now()));
+                await w.close();
+            } catch {
+                await w.abort().catch(() => {});
+            }
+        }).catch(() => {});
+        touchQueues.set(id, next);
+        next.finally(() => { if (touchQueues.get(id) === next) touchQueues.delete(id); });
+        return next;
     };
 
     // Every cached model: its directory name, size and when it was last used.
@@ -31,10 +52,15 @@ export function opfsCache({ root = 'clusterchat-hf', budget = DEFAULT_BUDGET } =
         for await (const [key, dir] of t.entries()) {
             if (dir.kind !== 'directory') continue;
             let bytes = 0, used = 0;
-            for await (const [name, h] of dir.entries()) {
-                if (h.kind !== 'file') continue;
-                const f = await h.getFile();
-                if (name === 'used') used = f.lastModified; else bytes += f.size;
+            try {
+                for await (const [name, h] of dir.entries()) {
+                    if (h.kind !== 'file') continue;
+                    let f;
+                    try { f = await h.getFile(); } catch { continue; }
+                    if (name === 'used') used = f.lastModified; else bytes += f.size;
+                }
+            } catch {
+                continue;
             }
             out.push({ key, bytes, used });
         }
@@ -47,9 +73,9 @@ export function opfsCache({ root = 'clusterchat-hf', budget = DEFAULT_BUDGET } =
         return quota ? Math.min(budget, quota / 2) : budget;
     }
 
-    async function trim(keep) {
+    async function trim(keep, needed = 0) {
         const t = await top(true);
-        for (const key of evictions(await list(), await allowance(), keep)) {
+        for (const key of evictions(await list(), await allowance(), keep, needed)) {
             await t.removeEntry(key, { recursive: true }).catch(() => {});
         }
     }
@@ -57,31 +83,67 @@ export function opfsCache({ root = 'clusterchat-hf', budget = DEFAULT_BUDGET } =
     return {
         async open(key, name, size) {
             try {
-                const dir = await dirOf(key, false);
+                const id = await dirName(key);
+                const dir = await (await top(false)).getDirectoryHandle(id, { create: false });
                 await dir.getFileHandle(`${name}.ok`);
                 const file = await (await dir.getFileHandle(name)).getFile();
                 if (file.size !== size) return null;
-                touch(dir).catch(() => {});
+                touch(id, dir);
                 return { read: async (from, to) => new Uint8Array(await file.slice(from, to).arrayBuffer()) };
             } catch {
                 return null;        // not cached, or no OPFS here
             }
         },
-        async create(key, name) {
-            const dir = await dirOf(key, true);
-            await touch(dir);
-            await trim(safe(key));
-            await dir.removeEntry(`${name}.ok`).catch(() => {});
-            const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
+        async create(key, name, size = 0) {
+            const id = await dirName(key);
+            const dir = await (await top(true)).getDirectoryHandle(id, { create: true });
+            await touch(id, dir);
+            await trim(id, size);
+            let partName = null, partHandle = null;
+            if (moveSupported !== false) {
+                partName = `${name}.${Math.random().toString(36).slice(2, 10)}.part`;
+                partHandle = await dir.getFileHandle(partName, { create: true });
+                if (moveSupported === null) moveSupported = typeof partHandle.move === 'function';
+                if (!moveSupported) {
+                    await dir.removeEntry(partName).catch(() => {});
+                    partName = null;
+                    partHandle = null;
+                }
+            }
+            const canMove = Boolean(partHandle);
+            const targetHandle = canMove ? partHandle : await dir.getFileHandle(name, { create: true });
+            let w;
+            try {
+                w = await targetHandle.createWritable();
+            } catch (e) {
+                if (canMove) await dir.removeEntry(partName).catch(() => {});
+                throw e;
+            }
             return {
                 write: (chunk) => w.write(chunk),
                 async close() {
-                    await w.close();
-                    await (await (await dir.getFileHandle(`${name}.ok`, { create: true })).createWritable()).close();
+                    if (canMove) {
+                        await w.close();
+                        try {
+                            await partHandle.move(name);
+                        } catch {
+                            await dir.removeEntry(name).catch(() => {});
+                            await partHandle.move(name);
+                        }
+                    } else {
+                        // createWritable() already buffers in a browser-managed swap file;
+                        // commit directly without copying multi-GB files a second time.
+                        await dir.removeEntry(`${name}.ok`).catch(() => {});
+                        await w.close();
+                    }
+                    const okW = await (await dir.getFileHandle(`${name}.ok`, { create: true })).createWritable();
+                    await okW.close();
+                    await touch(id, dir);
+                    await trim(id);
                 },
                 async abort() {
                     await w.abort().catch(() => {});
-                    await dir.removeEntry(name).catch(() => {});
+                    if (canMove) await dir.removeEntry(partName).catch(() => {});
                 },
             };
         },

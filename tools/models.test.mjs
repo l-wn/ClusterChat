@@ -13,6 +13,8 @@ import path from 'node:path';
 import { webcrypto } from 'node:crypto';
 import { makeModelStore, openModelRef, truncateUtf8 } from '../signal-models.js';
 import { setHub, setToken } from '../web/hf/repo.js';
+import { dirRepo } from '../web/hf/dir-repo.js';
+import { openSource, forgetSources } from '../web/model/sources.js';
 import { buildFixtures } from './hf-fixture.mjs';
 
 globalThis.crypto ??= webcrypto;    // Node 18
@@ -272,6 +274,185 @@ console.log('SSRF protection: MODEL_ORIGINS normalization, ref hardening, and re
         await new Promise((r) => allowedSrv.close(r));
         await new Promise((r) => internalSrv.close(r));
     }
+}
+
+console.log('Issue #17: cache bypass, dirRepo dedup/close, timeout abort & store concurrency');
+{
+    // 1. openSource / hfModel cache: false does not retain models in module-level Maps
+    let apiHits = 0;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-m17-'));
+    const dirs = buildFixtures(path.join(tmp, 'weights'));
+    fs.writeFileSync(path.join(dirs.llama, 'tokenizer.json'), JSON.stringify({
+        model: { type: 'BPE', vocab: { a: 0 }, merges: [] }, pre_tokenizer: { type: 'ByteLevel' },
+    }));
+    const hubSrv = http.createServer((req, res) => {
+        if (req.url.startsWith('/api/models/')) {
+            apiHits++;
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({
+                sha: SHA, gated: false, private: false,
+                siblings: fs.readdirSync(dirs.llama).map((f) => ({ rfilename: f })),
+            }));
+            return;
+        }
+        const m = /^\/[^/]+\/[^/]+\/resolve\/[^/]+\/(.+)$/.exec(req.url);
+        if (m) {
+            const p = path.join(dirs.llama, m[1]);
+            if (!fs.existsSync(p)) { res.writeHead(404); res.end(); return; }
+            const data = fs.readFileSync(p);
+            const r = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '');
+            if (r) {
+                const from = Number(r[1]), to = Math.min(Number(r[2]), data.length - 1);
+                res.writeHead(206, { 'content-length': to - from + 1 });
+                res.end(data.subarray(from, to + 1));
+                return;
+            }
+            res.writeHead(200, { 'content-length': data.length });
+            res.end(data);
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+    await new Promise((r) => hubSrv.listen(0, '127.0.0.1', r));
+    setHub(`http://127.0.0.1:${hubSrv.address().port}`);
+    forgetSources();
+    try {
+        const ref = `hf:test/llama@${SHA}:q8`;
+        await openSource(ref, { cache: false });
+        await openSource(ref, { cache: false });
+        ok('openSource(..., { cache: false }) bypasses module-level opened cache', apiHits === 2, `apiHits=${apiHits}`);
+
+        apiHits = 0;
+        await openModelRef(ref);
+        await openModelRef(ref);
+        ok('openModelRef defaults to cache: false and does not retain Source objects', apiHits === 2, `apiHits=${apiHits}`);
+    } finally {
+        setHub(null);
+        forgetSources();
+        await new Promise((r) => hubSrv.close(r));
+    }
+
+    // 2. dirRepo deduplicates concurrent fs.promises.open calls and closes handles in openModelRef
+    {
+        const origOpen = fs.promises.open;
+        let openCalls = 0, openHandles = 0;
+        fs.promises.open = async (...args) => {
+            openCalls++;
+            openHandles++;
+            const fh = await origOpen(...args);
+            const origClose = fh.close.bind(fh);
+            fh.close = async () => { openHandles--; return origClose(); };
+            return fh;
+        };
+        try {
+            const r = dirRepo(dirs.llama);
+            const shard = fs.readdirSync(dirs.llama).find((f) => f.endsWith('.safetensors'));
+            await Promise.all([r.range(shard, 0, 7), r.range(shard, 0, 7), r.range(shard, 0, 7)]);
+            ok('dirRepo deduplicates concurrent fs.promises.open calls for the same file', openCalls === 1, `openCalls=${openCalls}`);
+            await r.close();
+            ok('dirRepo.close() closes all opened file handles', openHandles === 0, `openHandles=${openHandles}`);
+
+            openHandles = 0;
+            const localSrc = await openModelRef('raw:/weights/llama:q8', { root: tmp });
+            ok('openModelRef closes dirRepo file handles in finally while manifest remains usable',
+                openHandles === 0 && (await localSrc.manifest()).n_layer === 2, `openHandles=${openHandles}`);
+        } finally {
+            fs.promises.open = origOpen;
+        }
+    }
+
+    // 3. openModelRef aborts in-flight requests on timeout and causes no unhandled rejections
+    {
+        let serverReqClosed = false;
+        let unhandled = 0;
+        const onUnhandled = () => { unhandled++; };
+        process.on('unhandledRejection', onUnhandled);
+        const hangSrv = http.createServer((req, res) => {
+            req.on('close', () => { serverReqClosed = true; });
+            // Intentionally hang until aborted
+        });
+        await new Promise((r) => hangSrv.listen(0, '127.0.0.1', r));
+        const port = hangSrv.address().port;
+        try {
+            const err = await openModelRef(`raw:http://127.0.0.1:${port}/m:q8`, { timeoutMs: 50 }).then(() => null, (e) => e);
+            await new Promise((r) => setTimeout(r, 40));
+            ok('openModelRef times out cleanly, aborts in-flight fetch, and leaves no unhandled rejections',
+                Boolean(err) && /did not answer in time/.test(err.message) && serverReqClosed && unhandled === 0,
+                `err=${err?.message}, closed=${serverReqClosed}, unhandled=${unhandled}`);
+        } finally {
+            process.off('unhandledRejection', onUnhandled);
+            await new Promise((r) => hangSrv.close(r));
+        }
+    }
+
+    // 4. makeModelStore.get() re-enforces max on eviction race and guards replacement identity
+    {
+        let releaseFirst;
+        const firstGate = new Promise((r) => { releaseFirst = r; });
+        const store = makeModelStore({
+            geometry, max: 2,
+            open: async (ref) => {
+                if (ref.includes('slow')) await firstGate;
+                return source(ref);
+            },
+        });
+        const slowRef = `hf:test/slow@${SHA}:q8`;
+        const pSlow = store.get(slowRef);
+        // Evict slowRef while it is in flight
+        await store.get(`hf:test/a@${SHA}:q8`);
+        await store.get(`hf:test/b@${SHA}:q8`);
+        // Second caller attaches while slowRef is still in-flight? No, let's test caller awaiting hit that gets evicted:
+        const pSlow2 = store.get(`hf:test/c@${SHA}:q8`);
+        releaseFirst();
+        await Promise.all([pSlow, pSlow2]);
+        ok('makeModelStore stays bounded to max after concurrent evictions', store.size() <= 2, `size=${store.size()}`);
+
+        // Directly exercise the evicted-hit re-insertion path: caller A & B start on r1,
+        // then r2 & r3 evict r1 before A & B finish awaiting hit.result.
+        let rel1;
+        const gate1 = new Promise((r) => { rel1 = r; });
+        const store2 = makeModelStore({
+            geometry, max: 2,
+            open: async (ref) => {
+                if (ref.includes('r1')) await gate1;
+                return source(ref);
+            },
+        });
+        const r1 = `hf:test/r1@${SHA}:q8`;
+        const p1a = store2.get(r1);
+        const p1b = store2.get(r1); // hits `held.get(r1)` and awaits `hit.result`
+        await store2.get(`hf:test/r2@${SHA}:q8`);
+        await store2.get(`hf:test/r3@${SHA}:q8`); // evicts r1 while p1b is awaiting hit.result
+        rel1();
+        await Promise.all([p1a, p1b]);
+        ok('re-inserting an evicted in-flight hit still enforces held.size <= max', store2.size() <= 2, `size=${store2.size()}`);
+
+        // Concurrent retries after failMs must share one replacement entry and not clobber it
+        let clock = 0, opens = 0, relRetry;
+        const retryGate = new Promise((r) => { relRetry = r; });
+        const store3 = makeModelStore({
+            geometry, max: 4, failMs: 100, now: () => clock,
+            open: async (ref) => {
+                opens++;
+                if (opens === 1) throw new Error('transient net');
+                await retryGate;
+                return source(ref);
+            },
+        });
+        const fl = `hf:test/flaky-race@${SHA}:q8`;
+        await store3.get(fl); // transient failure at clock=0
+        clock = 500;
+        const [rA, rB] = await Promise.all([
+            store3.get(fl),
+            store3.get(fl),
+            (async () => { await new Promise((r) => setTimeout(r, 10)); relRetry(); })(),
+        ]);
+        ok('concurrent retries of an expired transient entry share one replacement without clobbering',
+            opens === 2 && Boolean(rA.model) && rA.model === rB.model, `opens=${opens}`);
+    }
+
+    fs.rmSync(tmp, { recursive: true, force: true });
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

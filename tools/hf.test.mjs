@@ -20,15 +20,17 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { execFileSync } from 'node:child_process';
-import { parseModelRef, setHub, setToken, httpRepo, baseModels, strippedName, RANGE_200_MAX } from '../web/hf/repo.js';
-import { Shards, readHeader, HEADER_MAX, MAX_SHARDS, INTS_MAX } from '../web/hf/safetensors.js';
+import { parseModelRef, setHub, setToken, httpRepo, baseModels, strippedName, RANGE_200_MAX, tokenizerFacts, reupload, hasSafetensors } from '../web/hf/repo.js';
+import { Shards, readHeader, decode, HEADER_MAX, MAX_SHARDS, INTS_MAX } from '../web/hf/safetensors.js';
 import { parseRawRef, urlRepo } from '../web/hf/url-repo.js';
 import * as tokenizer from '../web/model/tokenizer.js';
 import { openModel, hfModel, quickCheck, resolveModel, CONVERT_VERSION } from '../web/hf/source.js';
 import { headline, suggest, notChat, formatOf, paramsLabel, badge, matchKnown, countLabel } from '../web/hf/verdict.js';
 import { diskCache } from '../cli/hf-cache.js';
 import { evictions } from '../web/hf/cache-policy.js';
-import { quantizeQ8 } from '../web/hf/convert.js';
+import { opfsCache } from '../web/hf/opfs-cache.js';
+import { quantizeQ8, fileBytes } from '../web/hf/convert.js';
+import { describe, reasons } from '../web/hf/ingest.js';
 import { checkConfig, withDefaults } from '../web/hf/config.js';
 import { loadManifest, loadFile, loadFileInto } from '../web/model/loader.js';
 import { dirRepo } from './hf-dir.mjs';
@@ -1121,6 +1123,798 @@ print("PY_OK")
         const pyOut = execFileSync(pyBin, ['-c', pyTest], { encoding: 'utf8' });
         ok('tools/convert_hf.py validates shard paths (incl. symlinked dirs & non-strings) and protects out-of-tree symlink targets on delete',
             pyOut.includes('PY_OK'), pyOut.trim());
+    }
+}
+
+console.log('Issue #29 & #46: MoE, 429 backoff, OPFS hardening, validation, safetensors, coalescing, timeouts, tokenizer, MTP & parity');
+{
+    const makeSafetensors = (headerObj, dataBytes = 0) => {
+        const json = Buffer.from(JSON.stringify(headerObj));
+        const head = Buffer.alloc(8);
+        head.writeBigUInt64LE(BigInt(json.length));
+        return Buffer.concat([head, json, Buffer.alloc(dataBytes)]);
+    };
+
+    // 1. Non-hybrid, non-QK-norm MoE (e.g. Qwen2-MoE style) converts cleanly without dense FFN crash
+    {
+        const H = 64, nHead = 4, nKv = 2, D = 16, V = 128, L = 1, nExp = 4, inter = 32, shared = 32;
+        const cfg = {
+            model_type: 'qwen2', hidden_size: H, num_hidden_layers: L,
+            num_attention_heads: nHead, num_key_value_heads: nKv, vocab_size: V,
+            hidden_act: 'silu', max_position_embeddings: 512, rms_norm_eps: 1e-6, rope_theta: 1e6,
+            num_experts: nExp, num_experts_per_tok: 2, moe_intermediate_size: inter,
+            shared_expert_intermediate_size: shared, norm_topk_prob: false, tie_word_embeddings: true,
+        };
+        const p = 'model.layers.0';
+        const specs = [
+            ['model.embed_tokens.weight', [V, H]],
+            ['model.norm.weight', [H]],
+            [`${p}.input_layernorm.weight`, [H]],
+            [`${p}.post_attention_layernorm.weight`, [H]],
+            [`${p}.self_attn.q_proj.weight`, [nHead * D, H]],
+            [`${p}.self_attn.k_proj.weight`, [nKv * D, H]],
+            [`${p}.self_attn.v_proj.weight`, [nKv * D, H]],
+            [`${p}.self_attn.o_proj.weight`, [H, nHead * D]],
+            [`${p}.self_attn.q_proj.bias`, [nHead * D]],
+            [`${p}.self_attn.k_proj.bias`, [nKv * D]],
+            [`${p}.self_attn.v_proj.bias`, [nKv * D]],
+            [`${p}.mlp.gate.weight`, [nExp, H]],
+            [`${p}.mlp.shared_expert_gate.weight`, [1, H]],
+            [`${p}.mlp.shared_expert.gate_proj.weight`, [shared, H]],
+            [`${p}.mlp.shared_expert.up_proj.weight`, [shared, H]],
+            [`${p}.mlp.shared_expert.down_proj.weight`, [H, shared]],
+            [`${p}.mlp.experts.gate_up_proj`, [nExp, 2 * inter, H]],
+            [`${p}.mlp.experts.down_proj`, [nExp, H, inter]],
+        ];
+        const header = { __metadata__: { format: 'pt' } };
+        let at = 0;
+        for (const [name, shape] of specs) {
+            const bytes = shape.reduce((a, b) => a * b, 1) * 2;
+            header[name] = { dtype: 'BF16', shape, data_offsets: [at, at + bytes] };
+            at += bytes;
+        }
+        const q2MoeDir = path.join(tmp, 'qwen2-moe');
+        fs.mkdirSync(q2MoeDir, { recursive: true });
+        fs.writeFileSync(path.join(q2MoeDir, 'config.json'), JSON.stringify(cfg));
+        fs.writeFileSync(path.join(q2MoeDir, 'model.safetensors'), makeSafetensors(header, at));
+        const r = dirRepo(q2MoeDir);
+        const m = await openModel(r, { dtype: 'q8', tokenizer: false });
+        const b0 = m.errors.length === 0 ? await m.buffer('block_00.bin') : null;
+        const e0 = m.errors.length === 0 ? await m.buffer('block_00.experts.bin') : null;
+        await r.close();
+        const b0Names = m.manifest?.files['block_00.bin']?.map((e) => e.name) ?? [];
+        const routerEntry = m.manifest?.files['block_00.bin']?.find((e) => e.name === 'router');
+        ok('non-hybrid non-QK-norm MoE converts cleanly without dense FFN crash and keeps router f32',
+            m.errors.length === 0 && Boolean(b0) && Boolean(e0)
+            && !b0Names.includes('gate_proj') && routerEntry?.dtype === 'f32' && b0Names.includes('q_bias'),
+            m.errors.join('; '));
+    }
+
+    // 2. HTTP 429/5xx backoff in httpRepo.range() and body cancellation on error/404
+    {
+        let attempts = 0, cancelled = 0;
+        const t0 = Date.now();
+        const backoffFetch = async () => {
+            attempts++;
+            if (attempts === 1) {
+                const body = new ReadableStream({ cancel() { cancelled++; } });
+                return new Response(body, { status: 429 });
+            }
+            return new Response(new Uint8Array([1, 2, 3, 4]), { status: 206, headers: { 'content-length': '4' } });
+        };
+        const hr = httpRepo('test/backoff', { fetch: backoffFetch, retries: 1 });
+        const got = await hr.range('model.safetensors', 0, 3);
+        const elapsed = Date.now() - t0;
+        ok('httpRepo.range() backs off on HTTP 429 and cancels the error response body',
+            attempts === 2 && got.byteLength === 4 && cancelled === 1 && elapsed >= 450,
+            `attempts=${attempts}, cancelled=${cancelled}, elapsed=${elapsed}ms`);
+
+        let smallCancelled = 0;
+        const notFoundFetch = async () => new Response(new ReadableStream({ cancel() { smallCancelled++; } }), { status: 404 });
+        const hr404 = httpRepo('test/nf', { fetch: notFoundFetch, retries: 0 });
+        const nfRes = await hr404.text('missing.txt');
+        ok('httpRepo.small() cancels 404 response body', nfRes === null && smallCancelled === 1, `cancelled=${smallCancelled}`);
+    }
+
+    // 3. OPFS cache hardening: evictions(needed), hashed keys, serialized touch, temp-file write, fallback on errors
+    {
+        ok('evictions() accounts for incoming needed bytes',
+            same(evictions([{ key: 'a', bytes: 40, used: 1 }, { key: 'b', bytes: 40, used: 2 }], 90, 'c', 30), ['a']));
+
+        // In-memory OPFS mock with strict single-writer lock on `used` and `move()` support
+        const makeMockOpfs = () => {
+            const dirs = new Map();
+            const makeFileHandle = (dirMap, name) => {
+                const fh = {
+                    kind: 'file',
+                    async getFile() {
+                        const rec = dirMap.get(name);
+                        if (!rec) throw Object.assign(new Error('NotFoundError'), { name: 'NotFoundError' });
+                        return {
+                            size: rec.data.byteLength,
+                            lastModified: rec.mtime,
+                            slice: (lo, hi) => ({ arrayBuffer: async () => rec.data.slice(lo, hi).buffer }),
+                        };
+                    },
+                    async createWritable() {
+                        const existing = dirMap.get(name);
+                        if (existing?.locked) throw Object.assign(new Error('NoModificationAllowedError'), { name: 'NoModificationAllowedError' });
+                        const rec = existing ?? { data: new Uint8Array(0), mtime: Date.now(), locked: false };
+                        rec.locked = true;
+                        dirMap.set(name, rec);
+                        const chunks = [];
+                        return {
+                            async write(chunk) {
+                                const b = chunk instanceof Uint8Array ? chunk : new TextEncoder().encode(String(chunk));
+                                chunks.push(b);
+                            },
+                            async close() {
+                                const total = chunks.reduce((a, c) => a + c.byteLength, 0);
+                                const out = new Uint8Array(total);
+                                let off = 0;
+                                for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+                                rec.data = out;
+                                rec.mtime = Date.now();
+                                rec.locked = false;
+                            },
+                            async abort() { rec.locked = false; },
+                        };
+                    },
+                    async move(newName) {
+                        const rec = dirMap.get(name);
+                        if (!rec) throw new Error('missing source');
+                        dirMap.delete(name);
+                        dirMap.set(newName, rec);
+                    },
+                };
+                return fh;
+            };
+            const makeDirHandle = (dirMap) => ({
+                kind: 'directory',
+                async getFileHandle(name, { create = false } = {}) {
+                    if (!dirMap.has(name) && !create) throw new Error('NotFound');
+                    if (!dirMap.has(name)) dirMap.set(name, { data: new Uint8Array(0), mtime: Date.now(), locked: false });
+                    return makeFileHandle(dirMap, name);
+                },
+                async removeEntry(name) { dirMap.delete(name); },
+                async *entries() {
+                    for (const k of [...dirMap.keys()]) yield [k, makeFileHandle(dirMap, k)];
+                },
+            });
+            const rootHandle = {
+                kind: 'directory',
+                async getDirectoryHandle(name, { create = false } = {}) {
+                    if (!dirs.has(name) && !create) throw new Error('NotFound');
+                    if (!dirs.has(name)) dirs.set(name, new Map());
+                    return makeDirHandle(dirs.get(name));
+                },
+                async removeEntry(name) { dirs.delete(name); },
+                async *entries() {
+                    for (const [k, m] of [...dirs.entries()]) yield [k, makeDirHandle(m)];
+                },
+            };
+            const storage = {
+                async getDirectory() {
+                    return {
+                        async getDirectoryHandle(name, opts) { return rootHandle; },
+                        async removeEntry() { dirs.clear(); },
+                    };
+                },
+                async estimate() { return { quota: 100000 }; },
+            };
+            return { dirs, storage };
+        };
+
+        const mock = makeMockOpfs();
+        const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+        Object.defineProperty(globalThis, 'navigator', { value: { storage: mock.storage }, configurable: true });
+        try {
+            const oc = opfsCache({ budget: 1000 });
+            const longKey = `raw:https://example.org/${'x'.repeat(300)}@0123456789abcdef:q8:c1`;
+            const w1 = await oc.create(longKey, 'block_00.bin', 100);
+            const dirKeys1 = [...mock.dirs.keys()];
+            const hasPartBeforeClose = [...mock.dirs.get(dirKeys1[0]).keys()].some((k) => k.endsWith('.part'));
+            await w1.write(new Uint8Array(100));
+            await w1.close();
+            const dirEntriesAfter = [...mock.dirs.get(dirKeys1[0]).keys()];
+            ok('opfsCache hashes long keys to 32-char SHA-256 names and writes via temp .part file',
+                dirKeys1[0].length === 32 && hasPartBeforeClose
+                && dirEntriesAfter.includes('block_00.bin') && dirEntriesAfter.includes('block_00.bin.ok')
+                && !dirEntriesAfter.some((k) => k.endsWith('.part')),
+                JSON.stringify({ dirKeys1, hasPartBeforeClose, dirEntriesAfter }));
+
+            // Distinct colliding keys a/b vs a__b map to distinct directories
+            const w2 = await oc.create('a/b', 'f.bin', 10); await w2.write(new Uint8Array(10)); await w2.close();
+            const w3 = await oc.create('a__b', 'f.bin', 10); await w3.write(new Uint8Array(10)); await w3.close();
+            ok('opfsCache avoids key collisions (a/b vs a__b)', mock.dirs.size === 3, `dirs=${mock.dirs.size}`);
+
+            // Concurrent open() + create() on same key serialize touch() without NoModificationAllowedError
+            const [hOpen, wConc] = await Promise.all([
+                oc.open(longKey, 'block_00.bin', 100),
+                oc.create(longKey, 'block_01.bin', 10),
+            ]);
+            await wConc.write(new Uint8Array(10));
+            await wConc.close();
+            ok('opfsCache serializes concurrent touch() calls without exclusive-lock contention',
+                Boolean(hOpen) && (await hOpen.read(0, 10)).byteLength === 10);
+
+            // Overwriting an existing file when move() rejects existing destination succeeds via remove+move
+            const wOver = await oc.create(longKey, 'block_00.bin', 12);
+            await wOver.write(new Uint8Array(12).fill(7));
+            await wOver.close();
+            const hOver = await oc.open(longKey, 'block_00.bin', 12);
+            ok('opfsCache overwrites an existing cached file cleanly',
+                Boolean(hOver) && (await hOver.read(0, 1))[0] === 7);
+
+            // Engine without FileSystemFileHandle.move() writes via native createWritable swap without copying
+            const noMoveDirs = new Map();
+            const makeNoMoveFh = (dirMap, name) => ({
+                kind: 'file',
+                async getFile() {
+                    const rec = dirMap.get(name);
+                    if (!rec) throw new Error('NotFound');
+                    return {
+                        size: rec.data.byteLength, lastModified: rec.mtime,
+                        slice: (lo, hi) => ({ arrayBuffer: async () => rec.data.slice(lo, hi).buffer }),
+                    };
+                },
+                async createWritable() {
+                    const chunks = [];
+                    return {
+                        async write(c) { chunks.push(c instanceof Uint8Array ? c : new TextEncoder().encode(String(c))); },
+                        async close() {
+                            const total = chunks.reduce((a, c) => a + c.byteLength, 0);
+                            const out = new Uint8Array(total);
+                            let off = 0;
+                            for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+                            dirMap.set(name, { data: out, mtime: Date.now() });
+                        },
+                        async abort() {},
+                    };
+                },
+            });
+            const noMoveRoot = {
+                kind: 'directory',
+                async getDirectoryHandle(n, { create = false } = {}) {
+                    if (!noMoveDirs.has(n) && !create) throw new Error('NotFound');
+                    if (!noMoveDirs.has(n)) noMoveDirs.set(n, new Map());
+                    const dm = noMoveDirs.get(n);
+                    return {
+                        kind: 'directory',
+                        async getFileHandle(fn, { create: fc = false } = {}) {
+                            if (!dm.has(fn) && !fc) throw new Error('NotFound');
+                            if (!dm.has(fn)) dm.set(fn, { data: new Uint8Array(0), mtime: Date.now() });
+                            return makeNoMoveFh(dm, fn);
+                        },
+                        async removeEntry(fn) { dm.delete(fn); },
+                        async *entries() { for (const k of [...dm.keys()]) yield [k, makeNoMoveFh(dm, k)]; },
+                    };
+                },
+                async removeEntry(n) { noMoveDirs.delete(n); },
+                async *entries() {
+                    for (const k of [...noMoveDirs.keys()]) yield [k, await noMoveRoot.getDirectoryHandle(k)];
+                },
+            };
+            Object.defineProperty(globalThis, 'navigator', {
+                value: { storage: { getDirectory: async () => ({ getDirectoryHandle: async () => noMoveRoot, removeEntry: async () => {} }), estimate: async () => ({ quota: 100000 }) } },
+                configurable: true,
+            });
+            const ocNoMove = opfsCache({ budget: 1000 });
+            const wNm = await ocNoMove.create('nm/model', 'f.bin', 8);
+            await wNm.write(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]));
+            await wNm.close();
+            const nmDir = [...noMoveDirs.values()][0];
+            const wNmAbort = await ocNoMove.create('nm/model', 'f.bin', 8);
+            await wNmAbort.abort();
+            const hNm = await ocNoMove.open('nm/model', 'f.bin', 8);
+            ok('opfsCache without move() commits via native createWritable without .part copy and preserves cache on abort',
+                ![...nmDir.keys()].some((k) => k.endsWith('.part'))
+                && Boolean(hNm) && (await hNm.read(0, 4))[3] === 4);
+        } finally {
+            if (origNav) Object.defineProperty(globalThis, 'navigator', origNav);
+            else delete globalThis.navigator;
+        }
+
+        // source.js falls back cleanly when cache.open / cache.create / write / close throw
+        const repo1 = dirRepo(fixtures.llama);
+        const wantBlock = golden.llama.q8.files['block_00.bin'];
+        for (const [label, failingCache] of [
+            ['cache.create throws SecurityError', {
+                open: async () => null,
+                create: async () => { throw Object.assign(new Error('incognito'), { name: 'SecurityError' }); },
+            }],
+            ['cache write throws QuotaExceededError mid-stream', {
+                open: async () => null,
+                create: async () => ({
+                    write: async () => { throw Object.assign(new Error('quota'), { name: 'QuotaExceededError' }); },
+                    close: async () => {},
+                    abort: async () => {},
+                }),
+            }],
+            ['cache close throws', {
+                open: async () => null,
+                create: async () => ({
+                    write: async () => {},
+                    close: async () => { throw new Error('close boom'); },
+                    abort: async () => {},
+                }),
+            }],
+        ]) {
+            const m = await openModel(repo1, { dtype: 'q8', tokenizer: false, cache: failingCache });
+            const buf = await m.buffer('block_00.bin');
+            ok(`source.js falls back to uncached streaming when ${label}`, sha(buf) === wantBlock);
+        }
+        await repo1.close();
+    }
+
+    // 4. Validation bypasses: dual RoPE, uniform unsupported layer_types, layer 1..n-1 diff, extra layers, non-layer float dtype
+    {
+        const baseCfg = {
+            model_type: 'llama', hidden_size: 64, num_hidden_layers: 2, num_attention_heads: 4,
+            num_key_value_heads: 2, vocab_size: 100, intermediate_size: 128, rms_norm_eps: 1e-6,
+            max_position_embeddings: 512, rope_theta: 10000,
+        };
+        const dualErrs = checkConfig({
+            ...baseCfg,
+            rope_parameters: { rope_theta: 1000000, rope_type: 'default' },
+            rope_scaling: { rope_type: 'yarn', factor: 4 },
+        });
+        ok('checkConfig validates both rope_parameters and rope_scaling when both are present',
+            dualErrs.some((e) => /rope_type 'yarn'/.test(e)), dualErrs.join('; '));
+
+        const r = dirRepo(fixtures.llama);
+        const shards = await Shards.open(r);
+        const table = shards.table();
+        const llamaCfg = await r.json('config.json');
+        await r.close();
+
+        const uniformSlide = reasons({ ...llamaCfg, layer_types: ['sliding_attention', 'sliding_attention'] }, table);
+        ok('checkSupported rejects uniform unsupported layer_types (sliding_attention)',
+            uniformSlide.errors.some((e) => /sliding_attention/.test(e)), uniformSlide.errors.join('; '));
+
+        const layer1Bad = new Map(table);
+        layer1Bad.set('model.layers.1.self_attn.q_proj.bias', { dtype: 'BF16', shape: [72] });
+        const l1Errs = reasons(llamaCfg, layer1Bad);
+        ok('dense non-MoE layer diff catches extra tensors on layer 1 (not just layer 0)',
+            l1Errs.errors.some((e) => /layer 1.*q_proj\.bias/.test(e)), l1Errs.errors.join('; '));
+
+        const extraLayer = new Map(table);
+        extraLayer.set('model.layers.2.input_layernorm.weight', { dtype: 'BF16', shape: [72] });
+        const extraErrs = reasons(llamaCfg, extraLayer);
+        ok('checkSupported rejects extra layers >= num_hidden_layers',
+            extraErrs.errors.some((e) => /beyond num_hidden_layers/.test(e)), extraErrs.errors.join('; '));
+
+        const quantEmbed = new Map(table);
+        quantEmbed.set('model.embed_tokens.weight', { dtype: 'I8', shape: [300, 72] });
+        const qeErrs = reasons(llamaCfg, quantEmbed);
+        ok('checkSupported rejects non-float dtype on embed_tokens (not just model.layers.*)',
+            qeErrs.errors.some((e) => /embed_tokens.*I8/.test(e)), qeErrs.errors.join('; '));
+    }
+
+    // 5. Prototype-property safety on untrusted JSON keys
+    {
+        const crafted = JSON.parse('{"model_type":"constructor","hidden_size":64,"num_hidden_layers":1,"num_attention_heads":4,"vocab_size":100,"intermediate_size":128,"toString":1,"__proto__":1}');
+        const cErrs = checkConfig(crafted);
+        ok('checkConfig handles constructor/toString/__proto__ keys safely without TypeError',
+            cErrs.some((e) => /toString/.test(e)), cErrs.join('; '));
+        const dRes = withDefaults({ model_type: 'constructor', hidden_size: 64 });
+        ok('withDefaults ignores Object.prototype keys like constructor', dRes.errors.length >= 3, dRes.errors.join('; '));
+        const hRes = headline({ config: { model_type: 'toString' }, reasons: ['x'] });
+        ok('headline FAR lookup ignores Object.prototype keys like toString', hRes.kind === 'architecture' && hRes.detail === null);
+        const decErr = (() => { try { decode(new Uint8Array(8), 'toString'); return null; } catch (e) { return e; } })();
+        ok('decode() rejects prototype key toString with permanent error', Boolean(decErr?.permanent), decErr?.message);
+        const intShards = new Shards({ range: async () => new Uint8Array(8) },
+            new Map([['x', { dtype: 'toString', shape: [1], path: 'model.safetensors', at: 64, bytes: 8 }]]));
+        const intErr = await intShards.ints('x').then(() => null, (e) => e);
+        ok('Shards.ints() rejects prototype key toString with permanent error', Boolean(intErr?.permanent), intErr?.message);
+    }
+
+    // 6. Refcounted shards.pin/unpin & partial-range no-pin
+    {
+        const r = dirRepo(fixtures['qwen3.5']);
+        const m = await openModel(r, { dtype: 'q8', tokenizer: false });
+        const sharedKey = 'model.layers.1.self_attn.q_proj.weight';
+        await m.shards.pin(sharedKey);
+        await m.shards.pin(sharedKey);
+        m.shards.unpin([sharedKey]);
+        const stillPinned = m.shards.pinned.has(sharedKey);
+        m.shards.unpin([sharedKey]);
+        const nowUnpinned = !m.shards.pinned.has(sharedKey);
+        ok('Shards.pin/unpin are reference-counted so concurrent streams do not evict each other',
+            stillPinned && nowUnpinned, `stillPinned=${stillPinned}, nowUnpinned=${nowUnpinned}`);
+
+        // Small partial range on block_01.bin must not pin the shared q_proj tensor
+        let sawPin = false;
+        const origPin = m.shards.pin.bind(m.shards);
+        m.shards.pin = async (k, opts) => { sawPin = true; return origPin(k, opts); };
+        await m.buffer('block_01.bin', null, { from: 0, to: 16 });
+        ok('small partial range skips pinning large shared tensors', !sawPin && m.shards.pinned.size === 0);
+        await r.close();
+
+        // Partial pin failure: when pin A rejects while pin B is still in flight, B must not leak in shards.pinned
+        let releasePinB;
+        const pinBGate = new Promise((res) => { releasePinB = res; });
+        const leakRepo = {
+            async range(p) {
+                if (p === 'fail.safetensors') throw new Error('boom A');
+                await pinBGate;
+                return new Uint8Array(16);
+            },
+        };
+        const leakShards = new Shards(leakRepo, new Map([
+            ['tA', { dtype: 'F32', shape: [2, 2], path: 'fail.safetensors', at: 0, bytes: 16 }],
+            ['tB', { dtype: 'F32', shape: [2, 2], path: 'ok.safetensors', at: 0, bytes: 16 }],
+        ]));
+        const leakFile = {
+            kind: 'tensors', size: 64,
+            specs: [
+                { name: 'a1', shape: [1, 2], add: 0, parts: [{ key: 'tA', r0: 0, n: 1 }] },
+                { name: 'a2', shape: [1, 2], add: 0, parts: [{ key: 'tA', r0: 1, n: 1 }] },
+                { name: 'b1', shape: [1, 2], add: 0, parts: [{ key: 'tB', r0: 0, n: 1 }] },
+                { name: 'b2', shape: [1, 2], add: 0, parts: [{ key: 'tB', r0: 1, n: 1 }] },
+            ],
+            entries: [
+                { name: 'a1', offset: 0, size: 8 }, { name: 'a2', offset: 8, size: 8 },
+                { name: 'b1', offset: 16, size: 8 }, { name: 'b2', offset: 24, size: 8 },
+            ],
+        };
+        const fbPromise = (async () => { for await (const _ of fileBytes(leakShards, leakFile, 'f32')) {} })()
+            .then(() => null, (e) => e);
+        setTimeout(() => releasePinB(), 20);
+        const fbErr = await fbPromise;
+        ok('partial pin failure waits for sibling pins to settle and leaks zero pinned tensors',
+            Boolean(fbErr) && /boom A/.test(fbErr.message) && leakShards.pinned.size === 0,
+            `pinned=${leakShards.pinned.size}, err=${fbErr?.message}`);
+
+        // Shared pin signal isolation: caller A aborting must not fail caller B; both aborting cancels underlying fetch
+        let sharedRelease, sharedAborted = false;
+        const sharedGate = new Promise((res) => { sharedRelease = res; });
+        const sigRepo = {
+            async range(p, lo, hi, { signal } = {}) {
+                if (p === 'cancel.safetensors') {
+                    return new Promise((_, rej) => {
+                        signal?.addEventListener('abort', () => { sharedAborted = true; rej(new Error('aborted')); }, { once: true });
+                    });
+                }
+                await sharedGate;
+                return new Uint8Array(16);
+            },
+        };
+        const sigShards = new Shards(sigRepo, new Map([
+            ['s1', { dtype: 'F32', shape: [2, 2], path: 'ok.safetensors', at: 0, bytes: 16 }],
+            ['s2', { dtype: 'F32', shape: [2, 2], path: 'cancel.safetensors', at: 0, bytes: 16 }],
+        ]));
+        const acA = new AbortController(), acB = new AbortController();
+        const pA = sigShards.pin('s1', { signal: acA.signal }).then(() => 'ok', (e) => e.name);
+        const pB = sigShards.pin('s1', { signal: acB.signal });
+        acA.abort();
+        sharedRelease();
+        const [resA, resB] = await Promise.all([pA, pB]);
+        const bPinned = sigShards.pinned.has('s1');
+        sigShards.unpin(['s1']);
+        ok('aborting caller A on a shared pin does not abort caller B',
+            resA === 'AbortError' && resB === true && bPinned && !sigShards.pinned.has('s1'),
+            JSON.stringify({ resA, resB, bPinned, left: sigShards.pinned.size }));
+
+        const acC = new AbortController(), acD = new AbortController();
+        const pC = sigShards.pin('s2', { signal: acC.signal }).catch((e) => e.name);
+        const pD = sigShards.pin('s2', { signal: acD.signal }).catch((e) => e.name);
+        acC.abort();
+        const abortedAfterOne = sharedAborted;
+        acD.abort();
+        await Promise.all([pC, pD]);
+        ok('underlying shared pin fetch cancels only once all callers abort', !abortedAfterOne && sharedAborted);
+
+        // Immediate re-pin after the last caller aborts must start a fresh fetch, not join the dying one
+        let calls = 0;
+        const repinShards = new Shards({
+            async range(p, lo, hi, { signal } = {}) {
+                calls++;
+                if (calls === 1) {
+                    return new Promise((_, rej) => {
+                        signal?.addEventListener('abort', () => setTimeout(() => rej(new Error('slow abort')), 20), { once: true });
+                    });
+                }
+                return new Uint8Array(16);
+            },
+        }, new Map([['r1', { dtype: 'F32', shape: [2, 2], path: 'x.safetensors', at: 0, bytes: 16 }]]));
+        const ac1 = new AbortController();
+        const p1 = repinShards.pin('r1', { signal: ac1.signal }).catch((e) => e.name);
+        ac1.abort();
+        const p2 = repinShards.pin('r1');
+        const [r1, r2] = await Promise.all([p1, p2]);
+        repinShards.unpin(['r1']);
+        ok('re-pinning immediately after last caller aborts starts a fresh fetch instead of joining the dying one',
+            r1 === 'AbortError' && r2 === true && calls === 2, JSON.stringify({ r1, r2, calls }));
+    }
+
+    // 7. Stacked MoE reads are coalesced into PIECE-sized ranges (<= 2 requests for 4 experts)
+    {
+        const inner = dirRepo(fixtures['qwen3-next']);
+        let rangeCalls = 0;
+        const countingRepo = {
+            ...inner,
+            async range(p, from, to, opts) { rangeCalls++; return inner.range(p, from, to, opts); },
+        };
+        const m = await openModel(countingRepo, { dtype: 'q8', tokenizer: false });
+        rangeCalls = 0;
+        const expBuf = await m.buffer('block_00.experts.bin');
+        await inner.close();
+        ok('stacked MoE experts coalesce contiguous spans (<= 2 range calls for 4 experts) with golden-identical bytes',
+            rangeCalls <= 2 && sha(expBuf) === golden['qwen3-next'].q8.files['block_00.experts.bin'],
+            `rangeCalls=${rangeCalls}`);
+    }
+
+    // 8. Safetensors bounds & decode() alignment checks
+    {
+        for (const [label, header] of [
+            ['negative shape dimension', { w: { dtype: 'F32', shape: [-1, 4], data_offsets: [0, 0] } }],
+            ['non-integer shape dimension', { w: { dtype: 'F32', shape: [1.5], data_offsets: [0, 6] } }],
+            ['mismatched byte length vs shape*dtype', { w: { dtype: 'F32', shape: [4], data_offsets: [0, 8] } }],
+            ['non-string dtype', { w: { dtype: 123, shape: [1], data_offsets: [0, 4] } }],
+        ]) {
+            const blob = makeSafetensors(header, 16);
+            const err = await readHeader({ range: async (p, lo, hi) => new Uint8Array(blob.subarray(lo, hi + 1)) }, 'model.safetensors')
+                .then(() => null, (e) => e);
+            ok(`readHeader rejects ${label} as permanent`, Boolean(err?.permanent), err?.message);
+        }
+        const misErr = (() => { try { decode(new Uint8Array(3), 'F32'); return null; } catch (e) { return e; } })();
+        ok('decode() rejects unaligned byteLength as permanent', Boolean(misErr?.permanent), misErr?.message);
+    }
+
+    // 9. urlRepo timeout + body retry, ReadAhead abort, held.close() on early exit & buffer({ keep: false })
+    {
+        let timedOutAborted = false;
+        const hangRepo = urlRepo('https://models.example/m', {
+            timeoutMs: 40, retries: 0,
+            fetch: (u, init) => new Promise((_, rej) => {
+                init.signal.addEventListener('abort', () => { timedOutAborted = true; rej(new Error('aborted')); });
+            }),
+        });
+        const tErr = await hangRepo.range('model.safetensors', 0, 7).then(() => null, (e) => e);
+        ok('urlRepo enforces request timeout and aborts hanging fetches',
+            timedOutAborted && Boolean(tErr) && /no answer in 40 ms/.test(tErr.message), tErr?.message);
+
+        let bodyAttempts = 0;
+        const dropBodyRepo = urlRepo('https://models.example/m', {
+            retries: 1,
+            fetch: async () => {
+                bodyAttempts++;
+                if (bodyAttempts === 1) {
+                    return new Response(new ReadableStream({
+                        start(c) { c.enqueue(new Uint8Array([1, 2])); c.error(new Error('stream reset')); },
+                    }), { status: 206, headers: { 'content-length': '4' } });
+                }
+                return new Response(new Uint8Array([1, 2, 3, 4]), { status: 206, headers: { 'content-length': '4' } });
+            },
+        });
+        const retryBuf = await dropBodyRepo.range('model.safetensors', 0, 3);
+        ok('urlRepo.range() retries mid-stream body failures inside the retry loop',
+            bodyAttempts === 2 && retryBuf.byteLength === 4, `attempts=${bodyAttempts}`);
+
+        let htmlAttempts = 0;
+        const htmlRepo = urlRepo('https://models.example/m', {
+            retries: 4,
+            fetch: async () => {
+                htmlAttempts++;
+                return new Response('<html>404 Not Found</html>', { status: 200, headers: { 'content-type': 'text/html' } });
+            },
+        });
+        const htmlErr = await htmlRepo.json('config.json').then(() => null, (e) => e);
+        ok('urlRepo.json() does not retry invalid JSON / HTML 200 responses',
+            htmlAttempts === 1 && Boolean(htmlErr?.permanent) && /invalid JSON/.test(htmlErr.message),
+            `attempts=${htmlAttempts}, err=${htmlErr?.message}`);
+
+        // ReadAhead aborts in-flight range signals when fileBytes iterator exits early
+        const rInner = dirRepo(fixtures.llama);
+        const sInner = await Shards.open(rInner);
+        const cfgInner = await rInner.json('config.json');
+        const descInner = describe(cfgInner, sInner.table(), { model: 'test', dtype: 'q8' });
+        let abortedCount = 0;
+        const slowShards = new Shards({
+            async range(p, lo, hi, { signal } = {}) {
+                if (p === sInner.info('model.layers.0.input_layernorm.weight').path && lo === sInner.info('model.layers.0.input_layernorm.weight').at) {
+                    return rInner.range(p, lo, hi);
+                }
+                return new Promise((res, rej) => {
+                    const t = setTimeout(() => rInner.range(p, lo, hi).then(res, rej), 200);
+                    signal?.addEventListener('abort', () => {
+                        abortedCount++;
+                        clearTimeout(t);
+                        rej(new Error('aborted'));
+                    }, { once: true });
+                });
+            },
+        }, sInner.tensors);
+        const it = fileBytes(slowShards, descInner.files['block_00.bin'], 'q8')[Symbol.asyncIterator]();
+        await it.next();
+        await it.return();
+        ok('ReadAhead aborts in-flight range requests on early cancellation', abortedCount > 0, `aborted=${abortedCount}`);
+        await rInner.close();
+
+        // source.js calls held.close() on early iterator return AND forwards keep: false in buffer()
+        const rSrc = dirRepo(fixtures.llama);
+        let heldClosed = false, created = 0;
+        const spyCache = {
+            async open() {
+                return {
+                    read: async (lo, hi) => new Uint8Array(hi - lo),
+                    close: async () => { heldClosed = true; },
+                };
+            },
+            async create() { created++; return { write: async () => {}, close: async () => {}, abort: async () => {} }; },
+        };
+        const mHeld = await openModel(rSrc, { dtype: 'q8', tokenizer: false, cache: spyCache });
+        const itH = mHeld.stream('block_00.bin')[Symbol.asyncIterator]();
+        await itH.next();
+        await itH.return();
+        ok('source.js closes cached handle in try/finally on early exit', heldClosed === true);
+
+        const spyKeep = {
+            open: async () => null,
+            create: async () => { created++; return { write: async () => {}, close: async () => {}, abort: async () => {} }; },
+        };
+        const mKeep = await openModel(rSrc, { dtype: 'q8', tokenizer: false, cache: spyKeep });
+        await mKeep.buffer('block_00.bin', null, { keep: false });
+        ok('source.js buffer() forwards keep: false and skips cache.create()', created === 0, `created=${created}`);
+        await rSrc.close();
+    }
+
+    // 10. Strict tokenizerFacts() & hasSafetensors index detection
+    {
+        const tokRepo = (tok) => ({
+            json: async (p) => (p === 'tokenizer.json' ? tok : null),
+            text: async () => null,
+        });
+        const badToks = [
+            ['Metaspace pre_tokenizer', { model: { type: 'BPE', vocab: {}, merges: [] }, pre_tokenizer: { type: 'Sequence', pretokenizers: [{ type: 'Metaspace' }] } }],
+            ['ByteLevel add_prefix_space', { model: { type: 'BPE', vocab: {}, merges: [] }, pre_tokenizer: { type: 'ByteLevel', add_prefix_space: true } }],
+            ['non-Isolated Split', { model: { type: 'BPE', vocab: {}, merges: [] }, pre_tokenizer: { type: 'Sequence', pretokenizers: [{ type: 'Split', behavior: 'Removed', pattern: { Regex: '\\s+' } }, { type: 'ByteLevel', use_regex: false }] } }],
+            ['missing vocab/merges', { model: { type: 'BPE' }, pre_tokenizer: { type: 'ByteLevel' } }],
+        ];
+        for (const [label, tok] of badToks) {
+            const facts = await tokenizerFacts(tokRepo(tok));
+            ok(`tokenizerFacts rejects ${label}`, facts.problems.length > 0, JSON.stringify(facts.problems));
+        }
+        ok('hasSafetensors detects model.safetensors.index.json with non-model-* shard names and rejects unindexed shards',
+            hasSafetensors(['config.json', 'model.safetensors.index.json', 'consolidated-01.safetensors'])
+            && reupload({ id: 'org/x', files: ['config.json', 'model.safetensors.index.json', 'consolidated-01.safetensors'] }) === null
+            && !hasSafetensors(['config.json', 'model-00001-of-00002.safetensors']));
+    }
+
+    // 11. Optional MTP handling (MoE MTP / missing qwen4 dims) & describe() returning { errors }
+    {
+        // Hybrid MoE with mtp.fc.weight + MoE mtp.layers.0 (no dense gate_proj) skips MTP cleanly
+        const r = dirRepo(fixtures['qwen3.5-moe']);
+        const shards = await Shards.open(r);
+        const cfg = await r.json('config.json');
+        await r.close();
+        const t = shards.table();
+        const H = cfg.text_config.hidden_size;
+        t.set('mtp.fc.weight', { dtype: 'BF16', shape: [H, 2 * H] });
+        t.set('mtp.layers.0.mlp.gate.weight', { dtype: 'BF16', shape: [4, H] });
+        const dMoeMtp = describe({ ...cfg, text_config: { ...cfg.text_config, mtp_num_hidden_layers: 1 } }, t, { model: 'x', dtype: 'q8' });
+        ok('hybrid MoE with MoE MTP skips optional MTP cleanly with a visible warning',
+            dMoeMtp.errors.length === 0 && !dMoeMtp.manifest.mtp
+            && dMoeMtp.warnings.some((w) => /skipped optional MTP draft head/.test(w)),
+            JSON.stringify({ errors: dMoeMtp.errors, warnings: dMoeMtp.warnings }));
+
+        // Hybrid non-MoE with mtp.fc_embedding.weight (no moe/hc/indexer) skips qwen4 MTP cleanly with warning
+        const r35 = dirRepo(fixtures['qwen3.5']);
+        const s35 = await Shards.open(r35);
+        const c35 = await r35.json('config.json');
+        await r35.close();
+        const t35 = new Map([...s35.table()].filter(([k]) => !k.startsWith('mtp.')));
+        t35.set('mtp.fc_embedding.weight', { dtype: 'BF16', shape: [64, 64] });
+        const dNoMoeQ4Mtp = describe(c35, t35, { model: 'x', dtype: 'q8' });
+        ok('hybrid non-MoE with mtp.fc_embedding.weight skips optional qwen4 MTP with a visible warning',
+            dNoMoeQ4Mtp.errors.length === 0 && !dNoMoeQ4Mtp.manifest.mtp
+            && dNoMoeQ4Mtp.warnings.some((w) => /skipped optional MTP draft head/.test(w)),
+            JSON.stringify({ errors: dNoMoeQ4Mtp.errors, warnings: dNoMoeQ4Mtp.warnings }));
+
+        // Wrong-shaped mtp.fc.weight on hybrid skips optional MTP and warns
+        const tBadFc = s35.table();
+        tBadFc.set('mtp.fc.weight', { dtype: 'BF16', shape: [64, 64] });
+        const dBadFc = describe(c35, tBadFc, { model: 'x', dtype: 'q8' });
+        ok('wrong-shaped mtp.fc.weight skips optional MTP and emits a warning naming mtp.fc.weight',
+            dBadFc.errors.length === 0 && !dBadFc.manifest.mtp
+            && dBadFc.warnings.some((w) => /skipped optional MTP draft head.*mtp\.fc\.weight/.test(w)),
+            JSON.stringify({ errors: dBadFc.errors, warnings: dBadFc.warnings }));
+
+        // Corrupt tensor shape (K not divisible by 4 for q8) returns { errors } instead of throwing
+        const rL = dirRepo(fixtures.llama);
+        const sL = await Shards.open(rL);
+        const cL = await rL.json('config.json');
+        await rL.close();
+        const badShape = sL.table();
+        badShape.set('model.layers.0.self_attn.q_proj.weight', { dtype: 'BF16', shape: [72, 71] });
+        const dBad = describe(cL, badShape, { model: 'x', dtype: 'q8' });
+        ok('describe() returns { errors } on invalid tensor layout/shape instead of throwing',
+            Array.isArray(dBad.errors) && dBad.errors.length > 0 && /divisible by 4/.test(dBad.errors[0]),
+            JSON.stringify(dBad.errors));
+    }
+
+    // 12. tools/convert_hf.py parity: num_local_experts, top-level partial_rotary_factor, dual RoPE, uniform layer_types, layer 1 & extra layers
+    {
+        const pyBin = fs.existsSync('.venv/bin/python') ? '.venv/bin/python' : 'python3';
+        const pyParity = `
+import sys, types
+sys.path.insert(0, "tools")
+for mod, attrs in (
+    ("numpy", {"float32": object, "float16": object}),
+    ("torch", {}),
+    ("transformers", {"AutoConfig": object, "AutoModelForCausalLM": object, "AutoTokenizer": object}),
+    ("safetensors", {"safe_open": object}),
+):
+    try:
+        __import__(mod)
+    except ModuleNotFoundError:
+        m = types.ModuleType(mod)
+        for k, v in attrs.items():
+            setattr(m, k, v)
+        sys.modules[mod] = m
+import convert_hf
+
+# 1. num_local_experts recognized only when moe_intermediate_size is set
+cfg_q3 = types.SimpleNamespace(num_local_experts=8, moe_intermediate_size=64, num_experts_per_tok=2)
+assert convert_hf.moe_dims(cfg_q3)["n_exp"] == 8, "num_local_experts with moe_intermediate_size"
+cfg_mix = types.SimpleNamespace(num_local_experts=8, num_experts_per_tok=2)
+assert convert_hf.moe_dims(cfg_mix) is None, "Mixtral num_local_experts without moe_intermediate_size"
+
+# 2. Top-level partial_rotary_factor propagated in rope_settings
+cfg_prf = types.SimpleNamespace(rope_theta=10000.0, partial_rotary_factor=0.25)
+_, _, rope = convert_hf.rope_settings(cfg_prf)
+assert rope.get("partial_rotary_factor") == 0.25, f"expected 0.25, got {rope}"
+
+# 3. check_supported: dual rope_parameters + rope_scaling, uniform sliding_attention, layer 1 diff, extra layer
+base_sd = {
+    "model.embed_tokens.weight": None,
+    "model.norm.weight": None,
+}
+for i in range(2):
+    for _, s in convert_hf.BLOCK_TENSORS:
+        base_sd[f"model.layers.{i}.{s}"] = None
+
+cfg_base = types.SimpleNamespace(
+    model_type="llama", hidden_size=64, num_hidden_layers=2, num_attention_heads=4,
+    num_key_value_heads=2, tie_word_embeddings=True, rope_theta=10000.0,
+)
+assert convert_hf.check_supported(cfg_base, base_sd, 2, 16) == []
+
+cfg_dual = types.SimpleNamespace(**vars(cfg_base),
+    rope_parameters={"rope_theta": 1e6, "rope_type": "default"},
+    rope_scaling={"rope_type": "yarn", "factor": 4})
+assert any("yarn" in e for e in convert_hf.check_supported(cfg_dual, base_sd, 2, 16)), "dual rope must reject yarn"
+
+assert any("sliding_attention" in e for e in convert_hf.check_supported(cfg_base, base_sd, 2, 16, ["sliding_attention", "sliding_attention"])), "uniform sliding_attention must be rejected"
+
+sd_l1 = dict(base_sd)
+sd_l1["model.layers.1.self_attn.q_proj.bias"] = None
+assert any("layer 1" in e for e in convert_hf.check_supported(cfg_base, sd_l1, 2, 16)), "layer 1 extra tensor must be caught"
+
+sd_extra = dict(base_sd)
+sd_extra["model.layers.2.input_layernorm.weight"] = None
+assert any("beyond num_hidden_layers" in e for e in convert_hf.check_supported(cfg_base, sd_extra, 2, 16)), "extra layer >= n_layer must be caught"
+
+# 4. export_mtp() skips incompatible optional MTP heads cleanly (parity with web/hf/ingest.js)
+orig_ac = convert_hf.AutoConfig if hasattr(convert_hf, "AutoConfig") else None
+import transformers
+transformers.AutoConfig = types.SimpleNamespace(
+    from_pretrained=lambda m: types.SimpleNamespace(mtp_num_hidden_layers=1, hidden_size=64))
+orig_shards = convert_hf.Shards
+try:
+    convert_hf.Shards = lambda m: {"mtp.fc.weight": None, "mtp.layers.0.mlp.gate.weight": None}
+    assert convert_hf.export_mtp("dummy", "/tmp", "q8", 64) is None, "MoE MTP should be skipped cleanly"
+    convert_hf.Shards = lambda m: {"mtp.fc_embedding.weight": None}
+    assert convert_hf.export_mtp("dummy", "/tmp", "q8", 64) is None, "qwen4 MTP without moe/hc/indexer should be skipped cleanly"
+finally:
+    convert_hf.Shards = orig_shards
+
+print("PARITY_OK")
+`;
+        const pyOut = execFileSync(pyBin, ['-c', pyParity], { encoding: 'utf8' });
+        ok('tools/convert_hf.py parity: num_local_experts, partial_rotary_factor, dual RoPE, uniform layer_types, layer 1 & extra layers',
+            pyOut.includes('PARITY_OK'), pyOut.trim());
     }
 }
 

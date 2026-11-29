@@ -12,7 +12,8 @@ async function node() {
 }
 
 export function dirRepo(dir, id = dir) {
-    const handles = new Map();
+    const handles = new Map();       // file → Promise<FileHandle>
+    let epoch = 0;
     const resolveSafe = async (file) => {
         assertSafeRepoPath(file);
         await node();
@@ -54,20 +55,37 @@ export function dirRepo(dir, id = dir) {
         text: read,
         async range(file, from, to) {
             const target = await resolveSafe(file);
-            let fh = handles.get(file);
-            if (!fh) {
-                try {
-                    fh = await fs.promises.open(target, 'r');
-                } catch (e) {
+            const gen = epoch;
+            let pending = handles.get(file);
+            if (!pending) {
+                const opening = fs.promises.open(target, 'r').then((fh) => {
+                    if (epoch !== gen) {
+                        fh.close().catch(() => {});
+                        throw new Error('checkpoint directory repository was closed during open');
+                    }
+                    return fh;
+                }, (e) => {
+                    if (handles.get(file) === opening) handles.delete(file);
                     if (e.code === 'ENOENT') e.status = 404;
                     throw e;
-                }
-                handles.set(file, fh);
+                });
+                handles.set(file, opening);
+                pending = opening;
             }
+            const fh = await pending;
             const buf = Buffer.allocUnsafe(to - from + 1);
             const { bytesRead } = await fh.read(buf, 0, buf.length, from);
             return new Uint8Array(buf.buffer, buf.byteOffset, bytesRead);
         },
-        async close() { for (const fh of handles.values()) await fh.close(); handles.clear(); },
+        async close() {
+            epoch++;
+            const pending = [...handles.values()];
+            handles.clear();
+            await Promise.all(pending.map(async (p) => {
+                let fh;
+                try { fh = await p; } catch { return; }
+                await fh.close().catch(() => {});
+            }));
+        },
     };
 }

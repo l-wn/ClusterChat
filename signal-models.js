@@ -79,21 +79,30 @@ function normalizeOrigin(o) {
 
 // Opens a reference with no policy applied: for the operator's own catalog,
 // and for the store below once a visitor's reference has passed. Defaults to
-// `token: null` so global hub credentials are never attached implicitly.
-export async function openModelRef(ref, { root, timeoutMs = 30000, token = null, allowedOrigins = null } = {}) {
+// `token: null` and `cache: false` so global hub credentials are never attached
+// implicitly and heavy Source/tokenizer objects are not retained permanently.
+export async function openModelRef(ref, { root, timeoutMs = 30000, token = null, allowedOrigins = null, cache = false } = {}) {
     const dir = schemeOf(ref) === 'raw' ? localDir(ref, root) : null;
     if (dir === false) throw Object.assign(new Error('not a path under /weights/'), { permanent: true });
-    const opening = dir
-        ? openRaw(ref, dirRepo(dir, parseRawRef(ref).url))
-        : openSource(ref, { token, ...(allowedOrigins ? { allowedOrigins } : {}) });
+    const ac = new AbortController();
+    const localRepo = dir ? dirRepo(dir, parseRawRef(ref).url) : null;
+    const opening = localRepo
+        ? openRaw(ref, localRepo, { signal: ac.signal })
+        : openSource(ref, { token, cache, signal: ac.signal, ...(allowedOrigins ? { allowedOrigins } : {}) });
+    // Prevent an unhandled rejection if the timeout fires before `opening` settles.
+    opening.catch(() => {});
     let timer;
     const late = new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('the model source did not answer in time')), timeoutMs);
+        timer = setTimeout(() => {
+            ac.abort();
+            reject(new Error('the model source did not answer in time'));
+        }, timeoutMs);
     });
     try {
         return await Promise.race([opening, late]);
     } finally {
         clearTimeout(timer);
+        if (localRepo) await localRepo.close();
     }
 }
 
@@ -124,7 +133,7 @@ export function makeModelStore({ sources = ['hf'], origins = [], root = '.', geo
 
     async function load(ref) {
         try {
-            const source = await open(ref, { root, token: null, allowedOrigins: hosts });
+            const source = await open(ref, { root, token: null, cache: false, allowedOrigins: hosts });
             if (source.ref !== ref) return { refuse: brief(`this link names a copy; the model is ${source.ref}`) };
             const manifest = await source.manifest();
             return { model: Object.freeze({ id: ref, name: manifest.model ?? ref, url: source.ref,
@@ -145,14 +154,22 @@ export function makeModelStore({ sources = ['hf'], origins = [], root = '.', geo
         async get(ref) {
             const no = barred(ref);
             if (no) return { refuse: no };
-            const hit = held.get(ref);
-            if (hit) {
+            for (;;) {
+                const hit = held.get(ref);
+                if (!hit) break;
                 const r = await hit.result;
                 if (!(r.transient && now() - hit.at > failMs)) {
-                    held.delete(ref); held.set(ref, hit);          // most recently used last
+                    if (held.get(ref) === hit || !held.has(ref)) {
+                        held.delete(ref);
+                        held.set(ref, hit);          // most recently used last
+                        while (held.size > max) held.delete(held.keys().next().value);
+                    }
                     return r;
                 }
-                held.delete(ref);
+                if (held.get(ref) === hit) {
+                    held.delete(ref);
+                    break;
+                }
             }
             const entry = { at: now(), result: load(ref) };
             held.set(ref, entry);
