@@ -78,11 +78,14 @@ export function sourceName(ref) {
 }
 
 // One open per reference for the life of the page or process. A failure is
-// not remembered: it may have been the network.
+// not remembered: it may have been the network. Callers that pass an explicit
+// `token` option (including `null` for unauthenticated visitor opens) bypass
+// the shared cache so authenticated and unauthenticated opens never collide.
 const opened = new Map();
-export function openSource(ref) {
+export function openSource(ref, opts) {
     const scheme = schemeOf(ref);
     if (!scheme) throw new Error(`${ref}: not a source reference (a URL is read by the loader itself)`);
+    if (opts?.token !== undefined) return providers.get(scheme).open(ref, opts);
     if (!opened.has(ref)) {
         const p = providers.get(scheme).open(ref);
         p.catch(() => { if (opened.get(ref) === p) opened.delete(ref); });

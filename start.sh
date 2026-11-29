@@ -50,10 +50,14 @@ logs() { journalctl --user -u clusterchat-signal -u clusterchat-caddy -u cluster
 
 # Values are read literally, not sourced: a bcrypt hash contains `$`.
 load_env() {
-    local k v
-    while IFS='=' read -r k v; do
-        [[ $k =~ ^[A-Z_][A-Z0-9_]*$ ]] && export "$k=$v"
+    local line
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        if [[ $line =~ ^([A-Z_][A-Z0-9_]*)=(.*)$ ]]; then
+            export "${BASH_REMATCH[1]}=${BASH_REMATCH[2]}"
+        fi
     done < "$HOME/.config/clusterchat/env"
+    return 0
 }
 
 # The dev signaling server is separate from the deploy's, so dev tabs do not
@@ -63,7 +67,7 @@ dev() {
     load_env
     PORT=8081 node signal-server.js &
     local sig=$!
-    trap 'kill $sig 2>/dev/null' EXIT
+    trap "kill $sig 2>/dev/null || true" EXIT
     echo "dev: http://localhost:8001/ (the chat: http://localhost:8001/chat?direct=1)"
     caddy run --config Caddyfile.dev
 }

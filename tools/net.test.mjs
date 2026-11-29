@@ -1383,7 +1383,26 @@ console.log('\nsignal-server: have, the holding inside the claim');
     eq('and shrinking a full range changes nothing',
         k.msgs.filter((m) => m.type === 'roster').length, 0);
 
-    g.close(); h.close(); k.close();
+    // Non-integer `have` values must be ignored so they cannot corrupt `depths()`
+    // or promote a fractional `hi`/`cap` via `shrink`.
+    const f = connect();
+    const wf = await f.next((m) => m.type === 'welcome');
+    f.send({ type: 'capacity', cap: 10, lo: 0, hi: 10 });
+    await f.next(isAssign);
+    f.msgs.length = 0;
+    for (const badHave of [5.5, '5.5', null, true, NaN, Infinity]) {
+        f.send({ type: 'have', have: badHave });
+    }
+    f.send({ type: 'shrink' });
+    await new Promise((r) => setTimeout(r, 200));
+    eq('non-integer have values are ignored and cannot shrink to a fraction',
+        f.msgs.filter((m) => m.type === 'roster').length, 0);
+    f.send({ type: 'have', have: 4 });
+    const fis = (m) => m.peers.find((p) => p.id === wf.id);
+    eq('a subsequent integer have still works cleanly',
+        fis(await f.next((m) => m.type === 'roster' && fis(m)?.have === 4)).have, 4);
+
+    g.close(); h.close(); k.close(); f.close();
 }
 
 console.log('\nsignal-server: grow, a claim widening in either direction');
@@ -1853,6 +1872,16 @@ console.log('\nsignal-server: people chatting');
     const t = (await openRoom(newSecret())).joinToken;
     const priv = connect(t);
     eq('a private mesh has no limit on people', (await priv.next((m) => m.type === 'welcome')).maxPeople, null);
+    const enteredPriv = await enter(priv);
+    eq('entering a private mesh succeeds and reports an accurate people count',
+        [enteredPriv.ok, enteredPriv.people, enteredPriv.maxPeople], [true, 1, null]);
+    ok('chatting in a private mesh works', (await ask(priv)).ok === true);
+    priv.send({ type: 'chat-end' });
+    // Wait past PEOPLE_IDLE_MS (400 ms): private rooms must never emit idle evictions.
+    await sleep(600);
+    eq('a private mesh never sends idle eviction notices',
+        priv.msgs.filter((m) => m.type === 'idle').length, 0);
+    eq('and keeps the peer counted after idleMs elapses', (await enter(priv)).people, 1);
     for (const p of [b, c, d, e, priv]) p.close();
     await sleep(150);
 }
@@ -1971,6 +2000,48 @@ console.log('\nsignal-server: the model a private cluster runs');
     eq('a model the server does not offer is refused', await unknown.closed, 4003);
     const odd = connect((await openRoom(newSecret())).joinToken, { model: { id: 'test-small' } });
     eq('and so is a model that is not a string', await odd.closed, 4003);
+    await sleep(150);
+}
+
+console.log('\nsignal-server: crash-vector hardening');
+{
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    // 1. Oversized frame (> 64 KiB maxPayload) must not crash the server.
+    {
+        const ws = new WS('ws://localhost:8099');
+        const code = await new Promise((resolve) => {
+            ws.on('open', () => ws.send('x'.repeat(70 * 1024)));
+            ws.on('error', () => {});
+            ws.on('close', (c) => resolve(c));
+        });
+        ok('an oversized frame closes the client without crashing the server', code === 1009 || code === 1006, String(code));
+    }
+
+    // 2. Oversized non-integer protocol version must not throw RangeError on ws.close().
+    {
+        const ws = new WS('ws://localhost:8099');
+        const res = await new Promise((resolve) => {
+            ws.on('open', () => ws.send(JSON.stringify({ type: 'join', v: 'x'.repeat(200), room: null })));
+            ws.on('error', () => {});
+            ws.on('close', (code, reason) => resolve({ code, reason: reason.toString('utf8') }));
+        });
+        ok('an oversized protocol version closes cleanly with <= 123-byte reason',
+            res.code === 4001 && Buffer.byteLength(res.reason, 'utf8') <= 123 && res.reason.includes('invalid'),
+            JSON.stringify(res));
+    }
+
+    // 3. Malformed model refs matching isModelRef must be refused cleanly, not throw.
+    for (const badModel of ['hf:bad', 'raw:http://[']) {
+        const p = connect((await openRoom(newSecret())).joinToken, { model: badModel });
+        eq(`malformed model ref "${badModel}" closes with CLOSE_MODEL`, await p.closed, 4003);
+    }
+
+    // Confirm the server is still healthy after all three attack vectors.
+    const probe = connect((await openRoom(newSecret())).joinToken);
+    const wp = await probe.next((m) => m.type === 'welcome');
+    ok('server stays alive and serves new joins after malformed frames', wp.private === true);
+    probe.close();
     await sleep(150);
 }
 
@@ -2359,6 +2430,267 @@ console.log('\na private link with no model runs the checkpoint the server runs'
             /is not the checkpoint this server runs/.test(out), '');
     } finally {
         proc.kill('SIGKILL');
+    }
+}
+
+console.log('\nsignal-server: remote manifest timeout and Cloudflare TURN refresh deduplication');
+{
+    const { spawn } = await import('node:child_process');
+    const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { pathToFileURL } = await import('node:url');
+
+    const dir = mkdtempSync(join(tmpdir(), 'clusterchat-cf-'));
+    const preload = join(dir, 'fetch-stub.mjs');
+    // Stub fetch before signal-server.js imports: verifies AbortSignal on both
+    // remote manifest.json and Cloudflare TURN calls, and delays TURN minting
+    // so concurrent joins prove single-flight deduplication.
+    writeFileSync(preload, `
+        let turnCalls = 0;
+        let manifestSignal = false;
+        let turnSignal = false;
+        globalThis.fetch = async (url, init = {}) => {
+            const s = String(url);
+            if (s.endsWith('/manifest.json')) {
+                manifestSignal = init.signal instanceof AbortSignal;
+                return {
+                    ok: true, status: 200,
+                    json: async () => ({ model: 'remote-test', n_layer: 4, hidden: 256, n_head: 4,
+                        n_kv_head: 2, head_dim: 64, ffn: 512, vocab: 1000, n_pos: 4096, dtype: 'f16' }),
+                };
+            }
+            if (s.includes('rtc.live.cloudflare.com')) {
+                turnCalls++;
+                turnSignal = init.signal instanceof AbortSignal;
+                console.log('TEST_STATS ' + JSON.stringify({ turnCalls, manifestSignal, turnSignal }));
+                await new Promise((r) => setTimeout(r, 120));
+                return {
+                    ok: true, status: 200,
+                    json: async () => ({ iceServers: [{ urls: 'turn:cf.example:3478', username: 'u', credential: 'p' }] }),
+                };
+            }
+            return { ok: false, status: 404, text: async () => '' };
+        };
+    `);
+
+    const port = 8102;
+    const env = { ...process.env, PORT: String(port), WEIGHTS_URL: 'https://weights.test/m',
+                  TURN_KEY_ID: 'k1', TURN_API_TOKEN: 't1', MIN_BLOCKS: '1' };
+    delete env.TURN_SECRET;
+    delete env.TURN_URLS;
+    delete env.N_LAYER;
+    delete env.MANIFEST;
+    delete env.CHECKPOINT;
+    const proc = spawn('node', ['--import', pathToFileURL(preload).href, 'signal-server.js'], {
+        cwd: new URL('..', import.meta.url).pathname,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    proc.stdout.on('data', (d) => { out += d; });
+    proc.stderr.on('data', (d) => { out += d; });
+    try {
+        for (let i = 0; i < 100 && !/signaling on/.test(out); i++) {
+            await new Promise((r) => setTimeout(r, 50));
+        }
+        const joinOnce = () => new Promise((resolve, reject) => {
+            const ws = new WS(`ws://localhost:${port}`);
+            const t = setTimeout(() => { ws.close(); reject(new Error('no welcome')); }, 3000);
+            ws.on('open', () => ws.send(JSON.stringify({ type: 'join', v: PROTOCOL, room: null })));
+            ws.on('message', (d) => {
+                const m = JSON.parse(d);
+                if (m.type !== 'welcome') return;
+                clearTimeout(t); ws.close(); resolve(m);
+            });
+            ws.on('error', reject);
+        });
+        const welcomes = await Promise.all(Array.from({ length: 5 }, joinOnce));
+        const statsLines = out.split('\n').filter((l) => l.startsWith('TEST_STATS '))
+            .map((l) => JSON.parse(l.slice('TEST_STATS '.length)));
+        const last = statsLines.at(-1);
+        eq('all 5 concurrent joins receive the minted Cloudflare TURN server',
+            welcomes.every((w) => w.ice.some((s) => s.urls === 'turn:cf.example:3478')), true);
+        eq('concurrent joins coalesce into a single Cloudflare TURN API request',
+            statsLines.length, 1);
+        ok('readManifest() passes an AbortSignal timeout to fetch()', last?.manifestSignal === true, JSON.stringify(last));
+        ok('iceServers() passes an AbortSignal timeout to fetch()', last?.turnSignal === true, JSON.stringify(last));
+    } finally {
+        proc.kill('SIGKILL');
+        rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+console.log('\nsignal-server: aborted slow brought-model joins do not leak rooms or exhaust MAX_ROOMS');
+{
+    const { spawn } = await import('node:child_process');
+    const { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
+    const http = await import('node:http');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { buildFixtures } = await import('./hf-fixture.mjs');
+    const { openModelRef } = await import('../signal-models.js');
+
+    const dir = mkdtempSync(join(tmpdir(), 'clusterchat-orphan-'));
+    const dirs = buildFixtures(join(dir, 'weights'));
+    writeFileSync(join(dirs.llama, 'tokenizer.json'), JSON.stringify({
+        model: { type: 'BPE', vocab: { a: 0 }, merges: [] }, pre_tokenizer: { type: 'ByteLevel' },
+    }));
+    mkdirSync(join(dir, 'weights', 'global'), { recursive: true });
+    writeFileSync(join(dir, 'weights', 'global', 'manifest.json'), JSON.stringify({
+        model: 'test-global', n_layer: 4, hidden: 256, n_head: 4, n_kv_head: 2,
+        head_dim: 64, ffn: 512, vocab: 1000, n_pos: 4096, dtype: 'f16',
+    }));
+    writeFileSync(join(dir, 'checkpoint.json'), JSON.stringify({ url: '/weights/global' }));
+
+    const localSrc = await openModelRef('raw:/weights/llama:q8', { root: dir });
+    const fp = /@([0-9a-f]{16}):q8$/.exec(localSrc.ref)[1];
+
+    // Serve the checkpoint over HTTP with a 250ms delay on config.json so clients
+    // can close cleanly while `await modelFor(m.model)` is still in flight.
+    let releaseConfig;
+    const configRequested = new Promise((resolve) => { releaseConfig = resolve; });
+    const srv = http.createServer((req, res) => {
+        const rel = (req.url ?? '').replace(/^\/m\//, '');
+        const file = join(dirs.llama, rel);
+        let data;
+        try { data = readFileSync(file); } catch { res.writeHead(404); res.end(); return; }
+        const respond = () => {
+            const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '');
+            if (range) {
+                const from = Number(range[1]), to = Math.min(Number(range[2]), data.byteLength - 1);
+                res.writeHead(206, {
+                    'content-range': `bytes ${from}-${to}/${data.byteLength}`,
+                    'content-length': to - from + 1,
+                });
+                res.end(data.subarray(from, to + 1));
+                return;
+            }
+            res.writeHead(200, { 'content-length': data.byteLength });
+            res.end(data);
+        };
+        if (rel === 'config.json') {
+            releaseConfig();
+            setTimeout(respond, 250);
+        } else {
+            respond();
+        }
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const stubPort = srv.address().port;
+    const slowRef = `raw:http://127.0.0.1:${stubPort}/m@${fp}:q8`;
+
+    const port = 8103;
+    const env = {
+        ...process.env,
+        PORT: String(port),
+        CHECKPOINT: join(dir, 'checkpoint.json'),
+        MAX_ROOMS: '2',
+        MODEL_SOURCES: 'raw',
+        MODEL_ORIGINS: `http://127.0.0.1:${stubPort}`,
+    };
+    delete env.WEIGHTS_URL;
+    delete env.N_LAYER;
+    delete env.MANIFEST;
+    const proc = spawn('node', ['signal-server.js'], {
+        cwd: new URL('..', import.meta.url).pathname,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    proc.stdout.on('data', (d) => { out += d; });
+    proc.stderr.on('data', (d) => { out += d; });
+    try {
+        for (let i = 0; i < 100 && !/signaling on/.test(out); i++) {
+            await new Promise((r) => setTimeout(r, 50));
+        }
+
+        // Open 3 private joins (> MAX_ROOMS=2) against the slow brought model,
+        // wait until the server starts fetching config.json, then close all 3
+        // sockets before the fetch completes.
+        const sockets = [];
+        for (let i = 0; i < 3; i++) {
+            const token = (await openRoom(newSecret(), { model: slowRef })).joinToken;
+            const ws = new WS(`ws://localhost:${port}`);
+            ws.on('error', () => {});
+            await new Promise((resolve) => ws.on('open', resolve));
+            ws.send(JSON.stringify({ type: 'join', v: PROTOCOL, room: token, model: slowRef }));
+            sockets.push(ws);
+        }
+        await configRequested;
+        await Promise.all(sockets.map((ws) => new Promise((resolve) => {
+            ws.on('close', resolve);
+            ws.terminate();
+        })));
+        // Let the delayed config.json response and BROUGHT.get() finish settling.
+        await new Promise((r) => setTimeout(r, 450));
+
+        // On unfixed code, the aborted joins permanently leaked MAX_ROOMS=2 empty
+        // rooms, causing this fresh private join to fail with CLOSE_FULL (4002).
+        const freshToken = (await openRoom(newSecret())).joinToken;
+        const result = await new Promise((resolve) => {
+            const ws = new WS(`ws://localhost:${port}`);
+            const t = setTimeout(() => { ws.close(); resolve({ timeout: true }); }, 3000);
+            ws.on('open', () => ws.send(JSON.stringify({ type: 'join', v: PROTOCOL, room: freshToken })));
+            ws.on('message', (d) => {
+                const m = JSON.parse(d);
+                if (m.type !== 'welcome') return;
+                clearTimeout(t); ws.close(); resolve({ welcome: m });
+            });
+            ws.on('close', (code) => { clearTimeout(t); resolve({ code }); });
+            ws.on('error', () => {});
+        });
+        ok('fresh private join succeeds after aborted slow brought-model joins',
+            result.welcome?.private === true, JSON.stringify(result));
+        eq('aborted joins never opened any leaked room',
+            out.split('\n').filter((l) => l.includes('opened, model')).length, 1);
+    } finally {
+        proc.kill('SIGKILL');
+        await new Promise((r) => srv.close(r));
+        rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+console.log('\nsignal-server: listen conflict exits non-zero');
+{
+    const { spawn } = await import('node:child_process');
+    const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+    const net = await import('node:net');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+
+    const dir = mkdtempSync(join(tmpdir(), 'clusterchat-bind-'));
+    mkdirSync(join(dir, 'weights', 'global'), { recursive: true });
+    writeFileSync(join(dir, 'weights', 'global', 'manifest.json'), JSON.stringify({
+        model: 'test-global', n_layer: 4, hidden: 256, n_head: 4, n_kv_head: 2,
+        head_dim: 64, ffn: 512, vocab: 1000, n_pos: 4096, dtype: 'f16',
+    }));
+    writeFileSync(join(dir, 'checkpoint.json'), JSON.stringify({ url: '/weights/global' }));
+
+    const blocker = net.createServer();
+    await new Promise((r) => blocker.listen(0, '127.0.0.1', r));
+    const takenPort = blocker.address().port;
+    const env = { ...process.env, HOST: '127.0.0.1', PORT: String(takenPort), CHECKPOINT: join(dir, 'checkpoint.json') };
+    delete env.WEIGHTS_URL;
+    delete env.N_LAYER;
+    delete env.MANIFEST;
+    try {
+        const proc = spawn('node', ['signal-server.js'], {
+            cwd: new URL('..', import.meta.url).pathname,
+            env,
+            stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let errOut = '';
+        proc.stderr.on('data', (d) => { errOut += d; });
+        const exitCode = await new Promise((resolve) => {
+            const t = setTimeout(() => { proc.kill('SIGKILL'); resolve('timeout'); }, 5000);
+            proc.on('exit', (code) => { clearTimeout(t); resolve(code); });
+        });
+        eq('port conflict at boot exits with code 1', exitCode, 1);
+        ok('port conflict logs EADDRINUSE to stderr', /EADDRINUSE/.test(errOut), errOut.trim());
+    } finally {
+        await new Promise((r) => blocker.close(r));
+        rmSync(dir, { recursive: true, force: true });
     }
 }
 

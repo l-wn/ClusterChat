@@ -80,6 +80,23 @@ console.log('\ndepths / minDepth / covers: the whole health of the network');
         d[4] < d[8], `open ${d[4]}, border ${d[8]}`);
     ok("peer 1's open (right) side reads shallower than its shared border",
         d[11] < d[7], `open ${d[11]}, border ${d[7]}`);
+
+    // Non-integer or out-of-range endpoints must never corrupt the Int32Array
+    // difference array (TypedArray ignores non-integer/negative indices).
+    eq('fractional hi floors cleanly without leaking +1 to the rest of the line',
+        arr(depths([P(0, 0, 5.5)], 10)),
+        [1, 1, 1, 1, 1, 0, 0, 0, 0, 0]);
+    ok('fractional hi does not falsely report coverage',
+        covers([P(0, 0, 5.5)], 10) === false);
+    eq('fractional lo and hi floor cleanly',
+        arr(depths([P(0, 1.9, 4.1)], 6)),
+        [0, 1, 1, 1, 0, 0]);
+    eq('a range collapsing to empty after flooring adds nothing',
+        arr(depths([P(0, 2, 2.5)], 6)),
+        [0, 0, 0, 0, 0, 0]);
+    eq('intervals completely below 0 or above L add nothing',
+        arr(depths([P(0, -5, -1), P(1, -3, 0), P(2, 6, 10)], 6)),
+        [0, 0, 0, 0, 0, 0]);
 }
 
 // --- size: the floor ---

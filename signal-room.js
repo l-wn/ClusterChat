@@ -174,8 +174,10 @@ export class Room {
     }
 
     // Free the spots of people who have not sent a message for `idleMs`, and
-    // tell them. signal-server.js calls this on a timer.
+    // tell them. signal-server.js calls this on a timer. Rooms without a
+    // people cap (private meshes) do not evict idle peers.
     sweep(now = Date.now()) {
+        if (!Number.isFinite(this.maxPeople)) return;
         let changed = false;
         for (const [id, at] of this.people) {
             const p = this.peers.get(id);
@@ -253,7 +255,8 @@ export class Room {
         // only understate a peer.
         if (m.type === 'have') {
             if (me.lo == null) return;
-            const h = Math.max(me.have ?? me.lo, Math.min(Number(m.have) || 0, me.hi));
+            if (!Number.isInteger(m.have)) return;
+            const h = Math.max(me.have ?? me.lo, Math.min(m.have, me.hi));
             if (h === me.have) return;
             me.have = h;
             this.log(`  peer ${id} holds ${this.where({ lo: me.lo, hi: me.have })}`

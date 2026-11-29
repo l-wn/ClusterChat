@@ -33,8 +33,26 @@ import { isModelRef } from './web/room.js';
 import { parseRawRef, openRaw } from './web/hf/url-repo.js';
 import { dirRepo } from './web/hf/dir-repo.js';
 
-// A WebSocket close reason is at most 123 bytes.
-const brief = (why) => (why.length > 110 ? `${why.slice(0, 107)}...` : why);
+// A WebSocket close reason is at most 123 UTF-8 bytes. Truncate by UTF-8 byte
+// length on valid Unicode code-point boundaries so multi-byte characters never
+// exceed the frame limit or split a surrogate pair.
+export function truncateUtf8(str, maxBytes, ellipsis = '') {
+    const s = String(str ?? '');
+    if (Buffer.byteLength(s, 'utf8') <= maxBytes) return s;
+    const suffixBytes = Buffer.byteLength(ellipsis, 'utf8');
+    const budget = Math.max(0, maxBytes - suffixBytes);
+    let out = '';
+    let bytes = 0;
+    for (const ch of s) {
+        const n = Buffer.byteLength(ch, 'utf8');
+        if (bytes + n > budget) break;
+        out += ch;
+        bytes += n;
+    }
+    return budget > 0 ? out + ellipsis : out;
+}
+
+const brief = (why) => truncateUtf8(why, 110, '...');
 
 // A raw: reference to a rooted path is a directory beside this server.
 function localDir(ref, root) {
@@ -46,11 +64,12 @@ function localDir(ref, root) {
 }
 
 // Opens a reference with no policy applied: for the operator's own catalog,
-// and for the store below once a visitor's reference has passed.
-export async function openModelRef(ref, { root, timeoutMs = 30000 } = {}) {
+// and for the store below once a visitor's reference has passed. Defaults to
+// `token: null` so global hub credentials are never attached implicitly.
+export async function openModelRef(ref, { root, timeoutMs = 30000, token = null } = {}) {
     const dir = schemeOf(ref) === 'raw' ? localDir(ref, root) : null;
     if (dir === false) throw Object.assign(new Error('not a path under /weights/'), { permanent: true });
-    const opening = dir ? openRaw(ref, dirRepo(dir, parseRawRef(ref).url)) : openSource(ref);
+    const opening = dir ? openRaw(ref, dirRepo(dir, parseRawRef(ref).url)) : openSource(ref, { token });
     let timer;
     const late = new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error('the model source did not answer in time')), timeoutMs);
@@ -74,28 +93,31 @@ export function makeModelStore({ sources = ['hf'], origins = [], root = '.', geo
         if (!isModelRef(ref) || !isSource(ref)) return 'unknown model';
         const scheme = schemeOf(ref);
         if (!allowed.has(scheme)) return allowed.size ? `this server does not load ${scheme}: models` : 'this server runs only its own models';
-        if (!isPinned(ref)) return 'the link does not pin its model to a commit; make it again';
-        if (scheme === 'raw') {
-            const { url } = parseRawRef(ref);
-            if (url.startsWith('/')) return localDir(ref, root) === false ? 'not a model this server holds' : null;
-            if (!hosts.has(new URL(url).origin)) return 'this server does not load models from that address';
+        try {
+            if (!isPinned(ref)) return 'the link does not pin its model to a commit; make it again';
+            if (scheme === 'raw') {
+                const { url } = parseRawRef(ref);
+                if (url.startsWith('/')) return localDir(ref, root) === false ? 'not a model this server holds' : null;
+                if (!hosts.has(new URL(url).origin)) return 'this server does not load models from that address';
+            }
+        } catch {
+            return 'invalid model reference';
         }
         return null;
     }
 
     async function load(ref) {
-        let source;
         try {
-            source = await open(ref, { root });
+            const source = await open(ref, { root, token: null });
+            if (source.ref !== ref) return { refuse: brief(`this link names a copy; the model is ${source.ref}`) };
+            const manifest = await source.manifest();
+            return { model: Object.freeze({ id: ref, name: manifest.model ?? ref, url: source.ref,
+                                            unverified: Boolean(source.warnings?.length), ...geometry(manifest) }) };
         } catch (e) {
             // A reason the source gave (the model cannot run) is an answer.
             // Anything else may be the network and is not remembered for long.
-            return { refuse: brief(e.reasons?.[0] ?? e.message), transient: !e.permanent };
+            return { refuse: brief(e?.reasons?.[0] ?? e?.message ?? 'could not load model'), transient: !e?.permanent };
         }
-        if (source.ref !== ref) return { refuse: brief(`this link names a copy; the model is ${source.ref}`) };
-        const manifest = await source.manifest();
-        return { model: Object.freeze({ id: ref, name: manifest.model ?? ref, url: source.ref,
-                                        unverified: Boolean(source.warnings?.length), ...geometry(manifest) }) };
     }
 
     return {

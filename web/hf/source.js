@@ -220,26 +220,28 @@ export async function quickCheck(id, { fetch: fetcher, token } = {}) {
 const opened = new Map();
 
 export function hfModel(ref, opts = {}) {
+    const open = () => (async () => {
+        const { id, repo, dtype, redirect, info } = await resolveModel(ref, opts);
+        const model = await openModel(repo, { dtype, model: id });
+        // The reference every peer of a mesh should be handed: the
+        // original, at the commit that was opened.
+        Object.assign(model, { redirect, ref: modelRef(id, repo.revision, dtype) });
+        if (model.errors.length) {
+            const err = new Error(`${id} cannot run on these kernels: ${model.errors.join('; ')}`);
+            err.reasons = model.errors;
+            err.permanent = true;
+            // openModel read the config already (repo.json memoizes).
+            const config = await repo.json('config.json').catch(() => null);
+            Object.assign(err, { config, info,
+                verdict: headline({ id, config, reasons: model.errors, files: info.files,
+                                    gated: false }) });
+            throw err;
+        }
+        return model;
+    })();
+    if (opts.token !== undefined || opts.fetch !== undefined) return open();
     if (!opened.has(ref)) {
-        const p = (async () => {
-            const { id, repo, dtype, redirect, info } = await resolveModel(ref, opts);
-            const model = await openModel(repo, { dtype, model: id });
-            // The reference every peer of a mesh should be handed: the
-            // original, at the commit that was opened.
-            Object.assign(model, { redirect, ref: modelRef(id, repo.revision, dtype) });
-            if (model.errors.length) {
-                const err = new Error(`${id} cannot run on these kernels: ${model.errors.join('; ')}`);
-                err.reasons = model.errors;
-                err.permanent = true;
-                // openModel read the config already (repo.json memoizes).
-                const config = await repo.json('config.json').catch(() => null);
-                Object.assign(err, { config, info,
-                    verdict: headline({ id, config, reasons: model.errors, files: info.files,
-                                        gated: false }) });
-                throw err;
-            }
-            return model;
-        })();
+        const p = open();
         // A failure is not remembered: it may have been the network.
         p.catch(() => { if (opened.get(ref) === p) opened.delete(ref); });
         opened.set(ref, p);
@@ -272,8 +274,8 @@ export function asSource(model, { ref, name, notice = null }) {
 export const hfProvider = {
     pinned: (ref) => /^[0-9a-f]{40}$/.test(parseModelRef(ref).revision ?? ''),
     name: (ref) => parseModelRef(ref).id,
-    async open(ref) {
-        const model = await hfModel(ref);
+    async open(ref, opts) {
+        const model = await hfModel(ref, opts);
         return asSource(model, { ref: model.ref, name: model.manifest.model, notice: model.redirect?.why ?? null });
     },
 };

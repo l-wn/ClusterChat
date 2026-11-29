@@ -7,10 +7,12 @@
 // policy and the cache, not the providers (tools/hf.test.mjs has those).
 
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { webcrypto } from 'node:crypto';
-import { makeModelStore, openModelRef } from '../signal-models.js';
+import { makeModelStore, openModelRef, truncateUtf8 } from '../signal-models.js';
+import { setHub, setToken } from '../web/hf/repo.js';
 import { buildFixtures } from './hf-fixture.mjs';
 
 globalThis.crypto ??= webcrypto;    // Node 18
@@ -105,6 +107,102 @@ console.log('a checkpoint beside the server');
     ok('and a visitor may name it, pinned', got.model?.url === src.ref && got.model.blocks === 2, got.refuse);
     ok('a stale fingerprint is refused', /has changed since/.test((await store.get('raw:/weights/llama@0123456789abcdef:q8')).refuse));
     fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+console.log('malformed refs, manifest/geometry errors, and UTF-8 close-reason bounds');
+{
+    const store = makeModelStore({
+        geometry, sources: ['hf', 'raw'], origins: ['https://models.example'],
+        open: async (ref) => source(ref),
+    });
+    for (const badRef of ['hf:bad', 'hf:org/name@bad!rev', 'raw:http://[@0123456789abcdef', 'raw:not-a-url@0123456789abcdef']) {
+        const res = await store.get(badRef);
+        ok(`malformed ref "${badRef}" is refused without throwing`, typeof res.refuse === 'string' && res.refuse.length > 0, JSON.stringify(res));
+    }
+
+    const badManifest = makeModelStore({
+        geometry,
+        open: async (ref) => source(ref, { manifest: async () => { throw new Error('manifest boom'); } }),
+    });
+    const mr = await badManifest.get(REF);
+    ok('manifest() failure is caught and returned as a refusal', /manifest boom/.test(mr.refuse) && mr.transient === true, JSON.stringify(mr));
+
+    const badGeom = makeModelStore({
+        geometry: () => { throw new Error('geometry boom'); },
+        open: async (ref) => source(ref),
+    });
+    const gr = await badGeom.get(REF);
+    ok('geometry() failure is caught and returned as a refusal', /geometry boom/.test(gr.refuse), JSON.stringify(gr));
+
+    const emojiStore = makeModelStore({
+        geometry,
+        open: async () => { throw Object.assign(new Error('🔥'.repeat(50)), { permanent: true }); },
+    });
+    const er = await emojiStore.get(REF);
+    ok('multi-byte refusal fits inside 110 UTF-8 bytes without splitting surrogate pairs',
+        Buffer.byteLength(er.refuse, 'utf8') <= 110 && Buffer.from(er.refuse, 'utf8').toString('utf8') === er.refuse,
+        `${Buffer.byteLength(er.refuse, 'utf8')} B`);
+    const cjk = truncateUtf8('中'.repeat(60), 123);
+    ok('truncateUtf8 caps 3-byte characters at <= 123 UTF-8 bytes cleanly',
+        Buffer.byteLength(cjk, 'utf8') <= 123 && Buffer.from(cjk, 'utf8').toString('utf8') === cjk,
+        `${Buffer.byteLength(cjk, 'utf8')} B`);
+}
+
+console.log('HF token isolation: visitor opens never inherit global hubToken or operator cache');
+{
+    const seenAuth = [];
+    const srv = http.createServer((req, res) => {
+        seenAuth.push(req.headers.authorization ?? null);
+        if (req.headers.authorization !== 'Bearer op-secret') {
+            res.writeHead(401);
+            res.end('unauthorized');
+            return;
+        }
+        // Minimal response for info() to prove operator token reached the hub.
+        if (req.url.startsWith('/api/models/')) {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ sha: SHA, gated: true, private: true, siblings: [] }));
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const { port } = srv.address();
+    setHub(`http://127.0.0.1:${port}`);
+    setToken('op-secret');
+    try {
+        let passedToken = 'unset';
+        const store = makeModelStore({
+            geometry,
+            open: async (ref, opts) => { passedToken = opts.token; return source(ref); },
+        });
+        await store.get(REF);
+        ok('makeModelStore explicitly passes token: null to open()', passedToken === null, String(passedToken));
+
+        seenAuth.length = 0;
+        const visitorStore = makeModelStore({ geometry });
+        const v1 = await visitorStore.get(`hf:org/gated@${SHA}:q8`);
+        ok('visitor open fails on gated repo and sends no Authorization header even if global hubToken is set',
+            typeof v1.refuse === 'string' && seenAuth.length > 0 && seenAuth.every((a) => a === null),
+            JSON.stringify({ refuse: v1.refuse, seenAuth }));
+
+        seenAuth.length = 0;
+        // Operator open with explicit token sends Authorization header.
+        await openModelRef(`hf:org/gated@${SHA}:q8`, { token: 'op-secret' }).catch(() => {});
+        ok('operator openModelRef with explicit token sends Authorization header',
+            seenAuth.some((a) => a === 'Bearer op-secret'), JSON.stringify(seenAuth));
+
+        seenAuth.length = 0;
+        // Subsequent visitor open (token: null) still sends no Authorization header.
+        await openModelRef(`hf:org/gated@${SHA}:q8`, { token: null }).catch(() => {});
+        ok('subsequent unauthenticated openModelRef sends no Authorization header',
+            seenAuth.length > 0 && seenAuth.every((a) => a === null), JSON.stringify(seenAuth));
+    } finally {
+        setToken(null);
+        setHub(null);
+        await new Promise((r) => srv.close(r));
+    }
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

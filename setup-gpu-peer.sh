@@ -278,7 +278,8 @@ tab_ids() {
     curl -fs "http://127.0.0.1:$PORT/json/list" | grep -o '"id": *"[^"]*"' | cut -d'"' -f4
 }
 open_tab() {
-    curl -fs -X PUT "http://127.0.0.1:$PORT/json/new?$(urlencode "$1")" \
+    printf 'url = "http://127.0.0.1:%s/json/new?%s"\n' "$PORT" "$(urlencode "$1")" \
+        | curl -fs -X PUT -K - \
         | grep -o '"id": *"[^"]*"' | cut -d'"' -f4
 }
 
@@ -360,14 +361,14 @@ start() {
     done
 
     if [ -n "${REMOTE_DRIVEN:-}" ]; then
-        echo "Chrome is running (pid $(cat "$PIDFILE")) on $url"
+        echo "Chrome is running (pid $(cat "$PIDFILE")) on $(url_summary "$url")"
         return
     fi
 
     local host
     host=$(hostname -f 2>/dev/null || hostname 2>/dev/null || echo '<this machine>')
     cat <<EOF
-Chrome is running (pid $(cat "$PIDFILE")) on $url
+Chrome is running (pid $(cat "$PIDFILE")) on $(url_summary "$url")
 It is waiting on the welcome popup. Answer it here:
 
   ./setup-gpu-peer.sh answer           lend as much as the slider allows
@@ -590,6 +591,7 @@ JS = r"""
   const locked = handle.getAttribute('aria-disabled') === 'true';
   if (!act) {
     return { state: 'ready', locked, disabled: !!go.disabled,
+             gb: Number(handle.getAttribute('aria-valuenow')) || 0,
              why: (go.textContent ?? '').trim(),
              line: (document.getElementById('lendOut')?.textContent ?? '').trim() };
   }
@@ -665,7 +667,7 @@ while True:
     if state == 'ready':
         if probe.get('locked'):
             cannot_lend(probe)
-        if probe.get('disabled'):
+        if probe.get('disabled') and (want == 0 or probe.get('gb', 0) > 0):
             waiting('the cluster is full ("%s")' % probe.get('why', ''))
         elif ready_at is None:
             ready_at = time.time() + SETTLE      # let canLend() have its say

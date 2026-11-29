@@ -22,8 +22,7 @@ import { costDims, floorBlocks, blockBytes, positions, headPos, SESSIONS, PROTOC
 import { Room } from './signal-room.js';
 import { LEGACY_MODEL, isModelRef } from './web/room.js';
 import { isSource } from './web/model/sources.js';
-import { setToken as setHubToken } from './web/hf/repo.js';
-import { makeModelStore, openModelRef } from './signal-models.js';
+import { makeModelStore, openModelRef, truncateUtf8 } from './signal-models.js';
 
 const PORT = Number(process.env.PORT ?? 8080);
 
@@ -110,12 +109,14 @@ const localManifest = (url) =>
 // headers, no weights) and pinned: `pinned` maps what the file says to the
 // exact reference peers are handed, so they all load the same commit.
 const pinned = new Map();
-if (process.env.HF_TOKEN) setHubToken(process.env.HF_TOKEN);
 
 async function readManifest(url, file = localManifest(url)) {
     if (isSource(url)) {
         try {
-            const source = await openModelRef(url, { root: dirname(CHECKPOINT) });
+            const source = await openModelRef(url, {
+                root: dirname(CHECKPOINT),
+                token: process.env.HF_TOKEN || null,
+            });
             pinned.set(url, source.ref);
             if (source.notice) console.warn(`  ${source.notice}`);
             return await source.manifest();
@@ -130,7 +131,7 @@ async function readManifest(url, file = localManifest(url)) {
         } catch { /* not on disk; try the weight host */ }
     }
     try {
-        const r = await fetch(`${url}/manifest.json`);
+        const r = await fetch(`${url}/manifest.json`, { signal: AbortSignal.timeout(10000) });
         if (r.ok) return await r.json();
         console.warn(`${url}/manifest.json: ${r.status}`);
     } catch (e) {
@@ -272,6 +273,7 @@ const TURN_TTL = 86400;
 
 const STUN = [{ urls: 'stun:stun.l.google.com:19302' }];
 let cached = { ice: STUN, until: 0 };
+let iceRefresh = null;
 
 // A coturn credential in the TURN REST API scheme (`use-auth-secret`): the
 // username is `<expiry, unix seconds>:<name>` and the password is base64
@@ -287,25 +289,33 @@ export function coturnCredential(secret, urls, name, ttl = TURN_TTL, now = Date.
 async function iceServers(id) {
     if (OWN_TURN) return STUN.concat(coturnCredential(TURN_SECRET, TURN_URLS, id));
     if (!TURN_KEY || !TURN_TOKEN || Date.now() < cached.until) return cached.ice;
-    try {
-        const r = await fetch(
-            `https://rtc.live.cloudflare.com/v1/turn/keys/${TURN_KEY}/credentials/generate-ice-servers`,
-            {
-                method: 'POST',
-                headers: { authorization: `Bearer ${TURN_TOKEN}`, 'content-type': 'application/json' },
-                body: JSON.stringify({ ttl: TURN_TTL }),
-            });
-        if (!r.ok) throw new Error(`${r.status} ${(await r.text()).slice(0, 200)}`);
-        const { iceServers } = await r.json();
-        // Re-minted at half the TTL, so a credential outlives any link opened
-        // with it.
-        cached = { ice: STUN.concat(iceServers), until: Date.now() + TURN_TTL * 500 };
-        console.log('minted TURN credentials');
-    } catch (e) {
-        console.warn(`TURN unavailable, peers get STUN only: ${e.message}`);
-        cached = { ice: STUN, until: Date.now() + 60000 };
+    if (!iceRefresh) {
+        iceRefresh = (async () => {
+            try {
+                const r = await fetch(
+                    `https://rtc.live.cloudflare.com/v1/turn/keys/${TURN_KEY}/credentials/generate-ice-servers`,
+                    {
+                        method: 'POST',
+                        headers: { authorization: `Bearer ${TURN_TOKEN}`, 'content-type': 'application/json' },
+                        body: JSON.stringify({ ttl: TURN_TTL }),
+                        signal: AbortSignal.timeout(10000),
+                    });
+                if (!r.ok) throw new Error(`${r.status} ${(await r.text()).slice(0, 200)}`);
+                const { iceServers } = await r.json();
+                // Re-minted at half the TTL, so a credential outlives any link opened
+                // with it.
+                cached = { ice: STUN.concat(iceServers), until: Date.now() + TURN_TTL * 500 };
+                console.log('minted TURN credentials');
+            } catch (e) {
+                console.warn(`TURN unavailable, peers get STUN only: ${e.message}`);
+                cached = { ice: STUN, until: Date.now() + 60000 };
+            } finally {
+                iceRefresh = null;
+            }
+            return cached.ice;
+        })();
     }
-    return cached.ice;
+    return iceRefresh;
 }
 
 // --- Rooms ---
@@ -395,6 +405,12 @@ let nextId = 0;
 
 const send = (ws, msg) => ws.readyState === 1 && ws.send(JSON.stringify(msg));
 
+// RFC 6455 caps close reasons at 123 UTF-8 bytes; ws throws RangeError above that.
+function safeClose(ws, code, reason = '') {
+    if (ws.readyState === ws.CLOSING || ws.readyState === ws.CLOSED) return;
+    ws.close(code, truncateUtf8(reason, 123));
+}
+
 // Cloudflare closes an idle WebSocket after about 100 seconds, and a socket
 // can die without a close frame, leaving the tab with a stale roster. So the
 // server pings every 30s and drops a peer that misses two. The ping is an
@@ -470,6 +486,13 @@ const http = createServer((req, res) => {
     res.writeHead(426, { 'content-type': 'text/plain' });
     res.end('upgrade required');
 });
+http.on('error', (err) => {
+    if (!http.listening || err.syscall === 'listen') {
+        console.error(`fatal http error: ${err.message}`);
+        process.exit(1);
+    }
+    console.warn(`http error: ${err.message}`);
+});
 http.listen(PORT, HOST);
 
 const wss = new WebSocketServer({
@@ -480,6 +503,13 @@ const wss = new WebSocketServer({
         if (ip && (conns.get(ip) ?? 0) >= MAX_CONN_PER_IP) return done(false, 429, 'too many connections');
         done(true);
     },
+});
+wss.on('error', (err) => {
+    if (!http.listening || err.syscall === 'listen') {
+        console.error(`fatal wss error: ${err.message}`);
+        process.exit(1);
+    }
+    console.warn(`wss error: ${err.message}`);
 });
 const per = dims ? ` (${(blockBytes(dims, { nMax: MESH_CTX }) / 2 ** 20).toFixed(0)} MiB each on average, `
     + `with KV at ${MESH_CTX} tokens)` : '';
@@ -516,17 +546,13 @@ if (!OWN_TURN && !(TURN_KEY && TURN_TOKEN)) console.warn('no TURN (TURN_SECRET/T
 if (!dims) console.warn('no manifest, falling back to a flat 10-block floor. '
     + 'Set MIN_BLOCKS if that is wrong for this model.');
 
-// The room a `join` names, created if new, or a close code if it is refused.
-// `chats`, `sessions`, `snaps` and `ctx` are the creator's choices, read only when
-// this join creates the room. `model` comes from the invite link and is sent
-// by every join, so whoever arrives first after a restart recreates the room
-// with its model. It is also part of the join token (web/room.js), so a
-// mismatch here is a bug, refused all the same.
-async function roomFor(token, chats, sessions, snaps, ctx, modelId) {
-    if (token == null) return { key: GLOBAL, room: rooms.get(GLOBAL) };
-    if (typeof token !== 'string' || !TOKEN_RE.test(token)) return { refuse: CLOSE_BAD_JOIN };
-    const { model, refuse } = await modelFor(modelId);
-    if (!model) return { refuse: CLOSE_MODEL, why: refuse ?? 'unknown model' };
+// The private room a `join` names, created if new, or a close code if it is
+// refused. `chats`, `sessions`, `snaps` and `ctx` are the creator's choices,
+// read only when this join creates the room. `model` comes from the invite link
+// and is resolved before this synchronous call so a room is never inserted for
+// a socket that closed during an async model lookup, and concurrent first joins
+// for the same token share one Room.
+function roomFor(token, chats, sessions, snaps, ctx, model) {
     const key = createHash('sha256').update(token).digest('hex');
     let room = rooms.get(key);
     // By what it runs, not by object: a brought model's entry can leave the
@@ -548,6 +574,7 @@ async function roomFor(token, chats, sessions, snaps, ctx, modelId) {
             ? Math.min(snaps, MAX_PRIVATE_SNAPS) : Math.min(MESH_SNAPS, MAX_PRIVATE_SNAPS);
         room = makeRoom(model, `room ${key.slice(0, 6)} `, Math.min(asked, MAX_PRIVATE_CHATS), kept,
                         prefixes, windowCtx);
+        if (room.full) return { refuse: CLOSE_FULL, why: 'this mesh is full' };
         rooms.set(key, room);
         // clusterDash (rooms-dashboard.mjs) reads this line as `opened, `
         // followed by the creator's choices, one per `, `-separated part, and
@@ -571,64 +598,85 @@ async function roomFor(token, chats, sessions, snaps, ctx, modelId) {
 // Nothing is sent to it before then, including the global roster, which a tab
 // joining a private mesh should not see.
 wss.on('connection', (ws, req) => {
+    ws.on('error', (err) => console.warn(`ws error: ${err.message}`));
     let joined = null;            // { id, key, room } once joined
     let joining = false;          // a join is being answered
-    const timer = setTimeout(() => ws.close(CLOSE_BAD_JOIN, 'no join'), JOIN_TIMEOUT_MS);
+    const timer = setTimeout(() => safeClose(ws, CLOSE_BAD_JOIN, 'no join'), JOIN_TIMEOUT_MS);
     const ip = req.headers['cf-connecting-ip'];
     if (ip) conns.set(ip, (conns.get(ip) ?? 0) + 1);
 
     ws.on('message', async (data) => {
-        let m;
-        try { m = JSON.parse(data); } catch { return; }
-        if (m === null || typeof m !== 'object') return;
-        if (joined) return joined.room.handle(joined.id, m);
+        try {
+            let m;
+            try { m = JSON.parse(data); } catch { return; }
+            if (m === null || typeof m !== 'object') return;
+            if (joined) return joined.room.handle(joined.id, m);
 
-        if (m.type !== 'join') return ws.close(CLOSE_BAD_JOIN, 'join first');
-        if (joining) return;                      // one join, even while it waits
-        joining = true;
-        clearTimeout(timer);
-        if (m.v !== PROTOCOL) return ws.close(CLOSE_BAD_JOIN, `protocol ${m.v}, not ${PROTOCOL}`);
-        // Awaited before anything is attached: a model named by reference may
-        // need the server to read its source first. Messages a peer sends
-        // meanwhile are dropped, and a peer sends none before its welcome.
-        const { key, room, refuse, why } = await roomFor(m.room, m.chats, m.sessions, m.snaps, m.ctx,
-                                                         m.model);
-        if (ws.readyState !== ws.OPEN) return;
-        if (refuse) return ws.close(refuse, why ?? 'bad join');
-        if (room.full) {
-            if (!room.size) rooms.delete(key);
-            return ws.close(CLOSE_FULL, 'this mesh is full');
+            if (m.type !== 'join') return safeClose(ws, CLOSE_BAD_JOIN, 'join first');
+            if (joining) return;                      // one join, even while it waits
+            joining = true;
+            clearTimeout(timer);
+            if (m.v !== PROTOCOL) {
+                const v = Number.isInteger(m.v) ? m.v : 'invalid';
+                return safeClose(ws, CLOSE_BAD_JOIN, `protocol ${v}, not ${PROTOCOL}`);
+            }
+
+            let key, room;
+            if (m.room == null) {
+                key = GLOBAL;
+                room = rooms.get(GLOBAL);
+            } else {
+                if (typeof m.room !== 'string' || !TOKEN_RE.test(m.room)) {
+                    return safeClose(ws, CLOSE_BAD_JOIN, 'bad join');
+                }
+                // Awaited before anything is attached: a model named by reference may
+                // need the server to read its source first. Messages a peer sends
+                // meanwhile are dropped, and a peer sends none before its welcome.
+                const { model, refuse: modelRefuse } = await modelFor(m.model);
+                if (ws.readyState !== ws.OPEN) return;
+                if (!model) return safeClose(ws, CLOSE_MODEL, modelRefuse ?? 'unknown model');
+                const res = roomFor(m.room, m.chats, m.sessions, m.snaps, m.ctx, model);
+                if (res.refuse) return safeClose(ws, res.refuse, res.why ?? 'bad join');
+                ({ key, room } = res);
+            }
+            if (room.full) {
+                if (key !== GLOBAL && !room.size) rooms.delete(key);
+                return safeClose(ws, CLOSE_FULL, 'this mesh is full');
+            }
+
+            const id = nextId++;
+            joined = { id, key, room };
+            room.add(id, ws, clientName(m.client));
+
+            // Handlers are attached before this await: minting can take a round
+            // trip to Cloudflare, and an offer arriving meanwhile must be handled.
+            const ice = await iceServers(id);
+            if (!room.peers.has(id)) return;          // left during the mint
+            send(ws, {
+                type: 'welcome', id, blocks: room.model.blocks, positions: room.model.positions,
+                minBlocks: room.model.minBlocks,
+                weightsUrl: room.model.url,       // the checkpoint this mesh runs
+                model: room.model.id,             // its id, null in the global mesh
+                // The kind of mesh this socket is in. The page compares it with
+                // the kind it asked for and stops if they differ.
+                private: key !== GLOBAL,
+                // Replies that may generate at once here, or null for no limit.
+                maxChats: room.chatLimit,
+                // Chats each peer keeps in memory here.
+                sessions: room.sessions,
+                // Shared prefix slots each peer keeps here.
+                snaps: room.snaps,
+                // The context window of every chat here, in tokens.
+                ctx: room.ctx,
+                // People chatting here and the limit on them (null for none).
+                ...room.crowd(),
+                ice, peers: room.roster(),
+            });
+            room.broadcast();
+        } catch (err) {
+            console.warn(`message handler error: ${err?.message ?? err}`);
+            if (!joined) safeClose(ws, CLOSE_BAD_JOIN, 'bad join');
         }
-
-        const id = nextId++;
-        joined = { id, key, room };
-        room.add(id, ws, clientName(m.client));
-
-        // Handlers are attached before this await: minting can take a round
-        // trip to Cloudflare, and an offer arriving meanwhile must be handled.
-        const ice = await iceServers(id);
-        if (!room.peers.has(id)) return;          // left during the mint
-        send(ws, {
-            type: 'welcome', id, blocks: room.model.blocks, positions: room.model.positions,
-            minBlocks: room.model.minBlocks,
-            weightsUrl: room.model.url,       // the checkpoint this mesh runs
-            model: room.model.id,             // its id, null in the global mesh
-            // The kind of mesh this socket is in. The page compares it with
-            // the kind it asked for and stops if they differ.
-            private: key !== GLOBAL,
-            // Replies that may generate at once here, or null for no limit.
-            maxChats: room.chatLimit,
-            // Chats each peer keeps in memory here.
-            sessions: room.sessions,
-            // Shared prefix slots each peer keeps here.
-            snaps: room.snaps,
-            // The context window of every chat here, in tokens.
-            ctx: room.ctx,
-            // People chatting here and the limit on them (null for none).
-            ...room.crowd(),
-            ice, peers: room.roster(),
-        });
-        room.broadcast();
     });
 
     ws.on('close', () => {

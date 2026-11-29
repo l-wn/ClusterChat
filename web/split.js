@@ -646,8 +646,11 @@ export function depths(peers, L) {
     const diff = new Int32Array(L + 1);
     for (const p of peers) {
         if (!holding(p)) continue;
-        diff[Math.max(0, p.lo)]++;
-        diff[Math.min(L, p.hi)]--;
+        const lo = Math.min(L, Math.max(0, Math.floor(p.lo)));
+        const hi = Math.min(L, Math.max(0, Math.floor(p.hi)));
+        if (hi <= lo) continue;
+        diff[lo]++;
+        diff[hi]--;
     }
     const d = new Int32Array(L);
     let run = 0;
