@@ -63,13 +63,29 @@ function localDir(ref, root) {
     return join(root, `.${path}`);
 }
 
+// Normalizes a configured MODEL_ORIGINS entry to a canonical `scheme://host[:port]` origin.
+function normalizeOrigin(o) {
+    let u;
+    try {
+        u = new URL(o);
+    } catch {
+        throw new Error(`invalid MODEL_ORIGINS entry "${o}" (expected an http:// or https:// origin)`);
+    }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+        throw new Error(`invalid MODEL_ORIGINS entry "${o}" (expected an http:// or https:// origin)`);
+    }
+    return u.origin;
+}
+
 // Opens a reference with no policy applied: for the operator's own catalog,
 // and for the store below once a visitor's reference has passed. Defaults to
 // `token: null` so global hub credentials are never attached implicitly.
-export async function openModelRef(ref, { root, timeoutMs = 30000, token = null } = {}) {
+export async function openModelRef(ref, { root, timeoutMs = 30000, token = null, allowedOrigins = null } = {}) {
     const dir = schemeOf(ref) === 'raw' ? localDir(ref, root) : null;
     if (dir === false) throw Object.assign(new Error('not a path under /weights/'), { permanent: true });
-    const opening = dir ? openRaw(ref, dirRepo(dir, parseRawRef(ref).url)) : openSource(ref, { token });
+    const opening = dir
+        ? openRaw(ref, dirRepo(dir, parseRawRef(ref).url))
+        : openSource(ref, { token, ...(allowedOrigins ? { allowedOrigins } : {}) });
     let timer;
     const late = new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error('the model source did not answer in time')), timeoutMs);
@@ -85,7 +101,7 @@ export async function openModelRef(ref, { root, timeoutMs = 30000, token = null 
 export function makeModelStore({ sources = ['hf'], origins = [], root = '.', geometry,
                                  open = openModelRef, max = 64, failMs = 60000, now = Date.now } = {}) {
     const allowed = new Set(sources.map((s) => s.toLowerCase()));
-    const hosts = new Set(origins.map((o) => o.replace(/\/$/, '')));
+    const hosts = new Set(origins.map(normalizeOrigin));
     const held = new Map();       // ref → { at, result: Promise<{ model } | { refuse }> }
 
     // What can be said before fetching anything, or null to go ahead.
@@ -108,7 +124,7 @@ export function makeModelStore({ sources = ['hf'], origins = [], root = '.', geo
 
     async function load(ref) {
         try {
-            const source = await open(ref, { root, token: null });
+            const source = await open(ref, { root, token: null, allowedOrigins: hosts });
             if (source.ref !== ref) return { refuse: brief(`this link names a copy; the model is ${source.ref}`) };
             const manifest = await source.manifest();
             return { model: Object.freeze({ id: ref, name: manifest.model ?? ref, url: source.ref,

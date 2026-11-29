@@ -85,7 +85,9 @@ const opened = new Map();
 export function openSource(ref, opts) {
     const scheme = schemeOf(ref);
     if (!scheme) throw new Error(`${ref}: not a source reference (a URL is read by the loader itself)`);
-    if (opts?.token !== undefined) return providers.get(scheme).open(ref, opts);
+    if (opts?.token !== undefined || opts?.allowedOrigins !== undefined) {
+        return providers.get(scheme).open(ref, opts);
+    }
     if (!opened.has(ref)) {
         const p = providers.get(scheme).open(ref);
         p.catch(() => { if (opened.get(ref) === p) opened.delete(ref); });

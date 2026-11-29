@@ -7,7 +7,7 @@
 // file is made of.
 
 import { Shards } from './safetensors.js';
-import { describe, textConfig, PLE_HASH } from './ingest.js';
+import { describe, reasons, textConfig, PLE_HASH } from './ingest.js';
 import { fileBytes } from './convert.js';
 import { tokenizerFacts, parseModelRef, httpRepo, reupload, modelRef } from './repo.js';
 import { checkConfig } from './config.js';
@@ -55,12 +55,17 @@ export async function openModel(repo, { dtype = 'q8', model = repo.id, tokenizer
             'only safetensors checkpoints can be read by range'] };
     }
     const tok = await tokenizerFacts(repo);
+    const table = shards.table();
+    const checked = reasons(config, table, dtype);
+    const earlyErrors = [...checked.errors, ...(tokenizer ? tok.problems : [])];
+    if (earlyErrors.length) return { errors: earlyErrors };
     // A qwen4_exp checkpoint's PLE hash parameters are integer buffers that
-    // go into the manifest: a few hundred bytes, read here. The multipliers
-    // pass 2^53, so they travel as decimal strings.
+    // go into the manifest: a few hundred bytes, read here only after config
+    // and tensor checks pass. The multipliers are 64-bit bigints past 2^53, so
+    // the manifest carries them as decimal strings.
     let buffers = null;
     const pleLayer = textConfig(config).ple_layer_ids?.[0];
-    if (pleLayer) {
+    if (Number.isInteger(pleLayer) && pleLayer >= 1) {
         const p = `model.layers.${pleLayer - 1}.ple.ple_embedding`;
         if (PLE_HASH.every((n) => shards.has(`${p}.${n}`))) {
             const [mult, offsets, sizes] = await Promise.all(PLE_HASH.map((n) => shards.ints(`${p}.${n}`)));
@@ -68,7 +73,7 @@ export async function openModel(repo, { dtype = 'q8', model = repo.id, tokenizer
                         ngram_heads_vocab_sizes: sizes.map(Number) };
         }
     }
-    const out = describe(config, shards.table(), { model, dtype, tok, buffers });
+    const out = describe(config, table, { model, dtype, tok, buffers });
     const errors = [...out.errors, ...(tokenizer ? tok.problems : [])];
     if (errors.length) return { errors };
     const { manifest, files, warnings } = out;

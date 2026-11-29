@@ -17,8 +17,29 @@ import { fromF16 } from '../f16.js';
 // header costs one request.
 const HEADER_GUESS = 256 * 1024;
 
-// A header larger than this is not a checkpoint this code should parse.
-const HEADER_MAX = 256 * 1024 * 1024;
+// Bounds on untrusted safetensors metadata and small integer buffers.
+export const HEADER_MAX = 16 * 1024 * 1024;
+export const HEADER_TOTAL_MAX = 64 * 1024 * 1024;
+export const MAX_SHARDS = 512;
+export const INTS_MAX = 64 * 1024;
+
+// Validates a relative file path inside a repository or local checkpoint
+// directory: rejects absolute paths, traversal segments, backslashes, URL
+// query/fragment delimiters, Windows drive prefixes, and control characters.
+export function assertSafeRepoPath(p) {
+    if (typeof p !== 'string' || !p.length) {
+        throw Object.assign(new Error(`invalid repository path: ${JSON.stringify(p)}`), { permanent: true });
+    }
+    if (/[\x00-\x1f\x7f\\?#]/.test(p) || p.startsWith('/') || p.endsWith('/') || /^[A-Za-z]:/.test(p)) {
+        throw Object.assign(new Error(`unsafe repository path: ${p}`), { permanent: true });
+    }
+    for (const seg of p.split('/')) {
+        if (!seg || seg === '.' || seg === '..') {
+            throw Object.assign(new Error(`unsafe repository path: ${p}`), { permanent: true });
+        }
+    }
+    return p;
+}
 
 // Source dtypes the converter reads. Everything is widened to f32, exactly.
 const BYTES = { F32: 4, F16: 2, BF16: 2, F64: 8 };
@@ -32,31 +53,55 @@ const PARALLEL = 6;
 // projections). Above this size its parts are read one range at a time.
 const PIN_MAX = 512 * 1024 * 1024;
 
-export async function readHeader(repo, path) {
+export async function readHeader(repo, path, { maxBytes = HEADER_MAX, budget = null } = {}) {
+    assertSafeRepoPath(path);
     let head = await repo.range(path, 0, HEADER_GUESS - 1);
-    if (head.byteLength < 8) throw new Error(`${path}: too short to be safetensors`);
+    if (head.byteLength < 8) throw Object.assign(new Error(`${path}: too short to be safetensors`), { permanent: true });
     const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
-    const n = Number(view.getBigUint64(0, true));
-    if (!(n > 0 && n <= HEADER_MAX)) throw new Error(`${path}: implausible safetensors header length ${n}`);
+    const rawLen = view.getBigUint64(0, true);
+    if (rawLen === 0n || rawLen > BigInt(maxBytes)) {
+        throw Object.assign(new Error(`${path}: implausible safetensors header length ${rawLen}`), { permanent: true });
+    }
+    const n = Number(rawLen);
+    if (budget) {
+        budget.used += n;
+        if (budget.used > budget.max) {
+            throw Object.assign(new Error(`${path}: cumulative safetensors header size exceeds ${budget.max} bytes`), { permanent: true });
+        }
+    }
     if (head.byteLength < 8 + n) {
+        const need = 8 + n - head.byteLength;
         const rest = await repo.range(path, head.byteLength, 8 + n - 1);
+        if (rest.byteLength < need) {
+            throw new Error(`${path}: truncated safetensors header (got ${head.byteLength + rest.byteLength} of ${8 + n} bytes)`);
+        }
         const all = new Uint8Array(8 + n);
         all.set(head, 0);
-        all.set(rest, head.byteLength);
+        all.set(rest.subarray(0, need), head.byteLength);
         head = all;
     }
     let json;
     try {
         json = JSON.parse(new TextDecoder().decode(head.subarray(8, 8 + n)));
     } catch (e) {
-        throw new Error(`${path}: safetensors header is not JSON (${e.message})`);
+        throw Object.assign(new Error(`${path}: safetensors header is not JSON (${e.message})`), { permanent: true });
+    }
+    if (!json || typeof json !== 'object' || Array.isArray(json)) {
+        throw Object.assign(new Error(`${path}: safetensors header is not an object`), { permanent: true });
     }
     const tensors = new Map();
     for (const [name, t] of Object.entries(json)) {
         if (name === '__metadata__') continue;
+        if (!t || typeof t !== 'object' || !Array.isArray(t.data_offsets) || t.data_offsets.length !== 2) {
+            throw Object.assign(new Error(`${path}: malformed tensor entry ${name}`), { permanent: true });
+        }
+        const [lo, hi] = t.data_offsets;
+        if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || lo < 0 || hi < lo) {
+            throw Object.assign(new Error(`${path}: invalid data_offsets for ${name}`), { permanent: true });
+        }
         tensors.set(name, { dtype: t.dtype, shape: t.shape, path,
-                            at: 8 + n + t.data_offsets[0],
-                            bytes: t.data_offsets[1] - t.data_offsets[0] });
+                            at: 8 + n + lo,
+                            bytes: hi - lo });
     }
     return tensors;
 }
@@ -76,12 +121,38 @@ export class Shards {
 
     // Every shard's header. A sharded checkpoint lists its files in
     // model.safetensors.index.json; a small one is a single model.safetensors.
-    static async open(repo) {
+    static async open(repo, { maxShards = MAX_SHARDS, maxHeaderBytes = HEADER_MAX,
+                              maxTotalHeaderBytes = HEADER_TOTAL_MAX, concurrency = PARALLEL } = {}) {
         const index = await repo.json('model.safetensors.index.json');
-        const paths = index ? [...new Set(Object.values(index.weight_map))].sort()
-                            : ['model.safetensors'];
+        let paths;
+        if (index) {
+            if (typeof index !== 'object' || !index.weight_map || typeof index.weight_map !== 'object' || Array.isArray(index.weight_map)) {
+                throw Object.assign(new Error('model.safetensors.index.json: missing or invalid weight_map'), { permanent: true });
+            }
+            paths = [...new Set(Object.values(index.weight_map))];
+            if (!paths.length) {
+                throw Object.assign(new Error('model.safetensors.index.json: weight_map is empty'), { permanent: true });
+            }
+            for (const p of paths) assertSafeRepoPath(p);
+            paths.sort();
+            if (paths.length > maxShards) {
+                throw Object.assign(new Error(`checkpoint lists ${paths.length} shards (max ${maxShards})`), { permanent: true });
+            }
+        } else {
+            paths = ['model.safetensors'];
+        }
+        const budget = { used: 0, max: maxTotalHeaderBytes };
+        const headers = new Array(paths.length);
+        let next = 0;
+        const worker = async () => {
+            for (;;) {
+                const i = next++;
+                if (i >= paths.length) return;
+                headers[i] = await readHeader(repo, paths[i], { maxBytes: maxHeaderBytes, budget });
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(Math.max(1, concurrency), paths.length) }, worker));
         const tensors = new Map();
-        const headers = await Promise.all(paths.map((p) => readHeader(repo, p)));
         for (const header of headers) {
             for (const [name, t] of header) tensors.set(normalize(name), t);
         }
@@ -140,18 +211,26 @@ export class Shards {
         return out;
     }
 
-    // A small integer tensor's values, as decimal strings when they may not
-    // fit a double (I64/U64) and as numbers otherwise. For buffers a manifest
+    // A small integer tensor's values, as bigints when they may not fit a
+    // double (I64/U64) and as numbers otherwise. For buffers a manifest
     // records (the PLE hash parameters), never for weights.
-    async ints(key) {
+    async ints(key, { maxBytes = INTS_MAX } = {}) {
         const t = this.info(key);
+        const spec = { I64: [8, (v, o) => v.getBigInt64(o, true)], U64: [8, (v, o) => v.getBigUint64(o, true)],
+                       I32: [4, (v, o) => v.getInt32(o, true)], U32: [4, (v, o) => v.getUint32(o, true)] }[t.dtype];
+        if (!spec) throw Object.assign(new Error(`${key}: ${t.dtype} is not an integer buffer this reader takes`), { permanent: true });
+        const [elemBytes, readAt] = spec;
+        if (!Number.isSafeInteger(t.bytes) || t.bytes < 0 || t.bytes > maxBytes) {
+            throw Object.assign(new Error(`${key}: integer buffer is ${t.bytes} bytes (max ${maxBytes})`), { permanent: true });
+        }
+        if (t.bytes % elemBytes !== 0) {
+            throw Object.assign(new Error(`${key}: byte length ${t.bytes} is not a multiple of ${elemBytes}`), { permanent: true });
+        }
+        if (t.bytes === 0) return [];
         const raw = await this.#fetch(t, 0, t.bytes);
         const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-        const read = { I64: [8, (o) => view.getBigInt64(o, true)], U64: [8, (o) => view.getBigUint64(o, true)],
-                       I32: [4, (o) => view.getInt32(o, true)], U32: [4, (o) => view.getUint32(o, true)] }[t.dtype];
-        if (!read) throw new Error(`${key}: ${t.dtype} is not an integer buffer this reader takes`);
         const out = [];
-        for (let o = 0; o < t.bytes; o += read[0]) out.push(read[1](o));
+        for (let o = 0; o < t.bytes; o += elemBytes) out.push(readAt(view, o));
         return out;
     }
 

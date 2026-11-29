@@ -205,5 +205,74 @@ console.log('HF token isolation: visitor opens never inherit global hubToken or 
     }
 }
 
+console.log('SSRF protection: MODEL_ORIGINS normalization, ref hardening, and redirect blocking');
+{
+    let opens = 0;
+    const store = makeModelStore({
+        geometry,
+        sources: ['hf', 'raw'],
+        origins: ['https://MODELS.EXAMPLE:443/', 'http://LOCAL.TEST:80/'],
+        open: async (ref) => { opens++; return source(ref); },
+    });
+    ok('MODEL_ORIGINS normalizes uppercase hosts and explicit default ports',
+        Boolean((await store.get('raw:https://models.example/m@0123456789abcdef:q8')).model)
+        && Boolean((await store.get('raw:http://local.test/m@0123456789abcdef:q8')).model)
+        && opens === 2);
+
+    const beforeOpens = opens;
+    for (const bad of [
+        'raw://evil.example/m@0123456789abcdef:q8',
+        'raw:https://models.example/m?foo=bar@0123456789abcdef:q8',
+        'raw:https://models.example/m#frag@0123456789abcdef:q8',
+        `hf:../..@${SHA}:q8`,
+    ]) {
+        const res = await store.get(bad);
+        ok(`unsafe ref "${bad}" is refused before fetching`, typeof res.refuse === 'string' && opens === beforeOpens, JSON.stringify(res));
+    }
+
+    // End-to-end redirect SSRF test: allowlisted origin redirects to internal server on another port.
+    let internalHits = 0;
+    const internalSrv = http.createServer((req, res) => {
+        internalHits++;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"secret":"internal"}');
+    });
+    await new Promise((r) => internalSrv.listen(0, '127.0.0.1', r));
+    const internalPort = internalSrv.address().port;
+
+    const allowedSrv = http.createServer((req, res) => {
+        res.writeHead(302, { location: `http://127.0.0.1:${internalPort}/internal-meta` });
+        res.end();
+    });
+    await new Promise((r) => allowedSrv.listen(0, '127.0.0.1', r));
+    const allowedPort = allowedSrv.address().port;
+
+    try {
+        let badOriginErr = null;
+        try { makeModelStore({ geometry, origins: ['models.example.com'] }); } catch (e) { badOriginErr = e; }
+        ok('invalid MODEL_ORIGINS entry throws a clear error naming MODEL_ORIGINS and the entry',
+            Boolean(badOriginErr) && /MODEL_ORIGINS/.test(badOriginErr.message) && /models\.example\.com/.test(badOriginErr.message),
+            badOriginErr?.message);
+
+        const ssrfStore = makeModelStore({
+            geometry,
+            sources: ['raw'],
+            origins: [`http://127.0.0.1:${allowedPort}/`],
+        });
+        const res = await ssrfStore.get(`raw:http://127.0.0.1:${allowedPort}/m@0123456789abcdef:q8`);
+        ok('3xx redirect from allowlisted origin to disallowed host/port is blocked without contacting target',
+            typeof res.refuse === 'string' && /disallowed origin/.test(res.refuse) && internalHits === 0,
+            JSON.stringify({ refuse: res.refuse, internalHits }));
+
+        // Operator openModelRef (no allowedOrigins policy) follows cross-origin redirects normally (e.g. to CDN).
+        await openModelRef(`raw:http://127.0.0.1:${allowedPort}/m:q8`).catch(() => {});
+        ok('operator openModelRef without allowedOrigins follows cross-origin redirects',
+            internalHits > 0, `internalHits=${internalHits}`);
+    } finally {
+        await new Promise((r) => allowedSrv.close(r));
+        await new Promise((r) => internalSrv.close(r));
+    }
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

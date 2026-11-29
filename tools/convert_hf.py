@@ -801,6 +801,65 @@ def qwen4_mtp_tensors(sd, cfg, embed, lm_head, draft_vocab=MTP_DRAFT_VOCAB):
     ]
 
 
+_UNSAFE_SHARD_RE = re.compile(r"[\x00-\x1f\x7f\\?#]")
+_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _validate_shard_path(base_dir, shard):
+    """Validate that a shard path from model.safetensors.index.json is a safe
+    relative path contained inside `base_dir`, and return its resolved path."""
+    if not isinstance(shard, str) or not shard:
+        raise ValueError(f"invalid shard path: {shard!r}")
+    if (_UNSAFE_SHARD_RE.search(shard) or shard.startswith("/") or shard.endswith("/")
+            or _DRIVE_RE.match(shard)):
+        raise ValueError(f"unsafe shard path: {shard!r}")
+    parts = shard.split("/")
+    if any(not seg or seg in (".", "..") for seg in parts):
+        raise ValueError(f"unsafe shard path: {shard!r}")
+    base_abs = os.path.abspath(base_dir)
+    target_abs = os.path.abspath(os.path.join(base_abs, *parts))
+    try:
+        inside = os.path.commonpath([base_abs, target_abs]) == base_abs and target_abs != base_abs
+    except ValueError:
+        inside = False
+    if not inside:
+        raise ValueError(f"shard path escapes checkpoint directory: {shard!r}")
+    # Also ensure no intermediate symlinked directory escapes base_dir
+    # (while still allowing leaf symlinks into the HF Hub cache blobs dir).
+    base_real = os.path.realpath(base_dir)
+    parent_real = os.path.realpath(os.path.dirname(target_abs))
+    try:
+        parent_inside = os.path.commonpath([base_real, parent_real]) == base_real
+    except ValueError:
+        parent_inside = False
+    if not parent_inside:
+        raise ValueError(f"shard directory escapes checkpoint directory: {shard!r}")
+    return target_abs
+
+
+def _is_safe_symlink_delete_target(base_dir, real_target):
+    """Return True if `real_target` is inside `base_dir` itself or, for an HF
+    Hub cache snapshot (`<model_cache>/snapshots/<rev>`), inside its sibling
+    `<model_cache>/blobs` directory."""
+    base_real = os.path.realpath(base_dir)
+    target_real = os.path.realpath(real_target)
+    try:
+        if os.path.commonpath([base_real, target_real]) == base_real and target_real != base_real:
+            return True
+    except ValueError:
+        pass
+    snapshots_dir = os.path.dirname(base_real)
+    if os.path.basename(snapshots_dir) == "snapshots":
+        blobs_dir = os.path.realpath(os.path.join(os.path.dirname(snapshots_dir), "blobs"))
+        if os.path.isdir(blobs_dir):
+            try:
+                if os.path.commonpath([blobs_dir, target_real]) == blobs_dir and target_real != blobs_dir:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
 class Shards:
     """Tensors read one at a time from a checkpoint's safetensors shards, by
     name. Originally for the MTP head; --stream drives the whole conversion
@@ -821,7 +880,16 @@ class Shards:
                      f"safetensors shards from disk; download them first, e.g.\n"
                      f"  huggingface-cli download {model}")
         with open(os.path.join(path, "model.safetensors.index.json")) as f:
-            self.where = json.load(f)["weight_map"]
+            index = json.load(f)
+        weight_map = index.get("weight_map") if isinstance(index, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise ValueError("model.safetensors.index.json: missing or invalid weight_map")
+        self.shard_paths = {}
+        for shard in weight_map.values():
+            if isinstance(shard, str) and shard in self.shard_paths:
+                continue
+            self.shard_paths[shard] = _validate_shard_path(path, shard)
+        self.where = dict(weight_map)
         # A composite VLM checkpoint nests the text stack under
         # model.language_model. (qwen4_exp). The converter addresses tensors
         # by the text backbone's names — the same names AutoModelForCausalLM
@@ -857,7 +925,7 @@ class Shards:
     def _handle(self, key):
         shard = self.where[key]
         if shard not in self.handles:
-            self.handles[shard] = self.open(os.path.join(self.path, shard), framework="pt")
+            self.handles[shard] = self.open(self.shard_paths[shard], framework="pt")
         return self.handles[shard]
 
     def consume(self, key):
@@ -871,13 +939,18 @@ class Shards:
         self.left[shard] -= 1
         if self.left[shard] <= 0:
             self.handles.pop(shard, None)
-            path = os.path.join(self.path, shard)
+            path = self.shard_paths[shard]
             try:
                 # The HF hub cache stores shards as symlinks into its blob
                 # dir; removing only the link would free nothing while
-                # claiming to, so the blob goes first.
+                # claiming to, so the blob goes first — only when the target
+                # resides inside this checkpoint or its HF cache blobs dir.
                 if os.path.islink(path):
-                    os.remove(os.path.realpath(path))
+                    real_target = os.path.realpath(path)
+                    if _is_safe_symlink_delete_target(self.path, real_target):
+                        os.remove(real_target)
+                    else:
+                        print(f"  skipped deleting out-of-tree symlink target for {shard}")
                 os.remove(path)
                 print(f"  freed {shard}")
             except OSError as e:
