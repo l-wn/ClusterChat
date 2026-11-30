@@ -113,7 +113,9 @@ function drawDashboard() {
     const running = [...pinned].map((p) => `${indent}${p.line(spin).replace(/^ {3}/, '')}`);
     const used = head.reduce((n, l) => n + tall(l), 0);
     const room = Math.max(0, rows - used - foot.length);
-    const body = [...log.map((l) => `${indent}${l.replace(/^ {3}/, '')}`), ...running].slice(-room);
+    const body = room
+        ? [...log.map((l) => `${indent}${l.replace(/^ {3}/, '')}`), ...running].slice(-room)
+        : [];
     if (!body.length && dash.empty && room) body.push(`${indent}${c.dim(dash.empty)}`);
     while (body.length < room) body.push('');
     const lines = [...head, ...body, ...foot];

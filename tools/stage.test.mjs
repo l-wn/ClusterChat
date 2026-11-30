@@ -3118,6 +3118,43 @@ console.log('\nBucket 06: PLE speculative replay, forwardIds readback, conv1d/QS
             ok('Issue #40: waiting timeout rejects busy and does not leak into Runner.cuts',
                 waitErr?.busy === true && !rWait.cuts.has('waiter') && rWait.cuts.size === 1);
         }
+
+        // --- Issue #32: clearRecurrent zeroes every recurrent GPU buffer (S, histQ/K/V, pleRing) ---
+        {
+            const gpu = makeGpu();
+            const cleared = [];
+            let submits = 0;
+            const origEnc = gpu.device.createCommandEncoder.bind(gpu.device);
+            gpu.device.createCommandEncoder = (desc) => {
+                const enc = origEnc(desc);
+                enc.clearBuffer = (buf) => { cleared.push(buf); };
+                return enc;
+            };
+            const origSubmit = gpu.device.queue.submit.bind(gpu.device.queue);
+            gpu.device.queue.submit = (cbs) => { submits++; origSubmit(cbs); };
+
+            const DH = {
+                ...D,
+                n_layer: 2,
+                hybrid: true,
+                layer_types: ['linear_attention', 'full_attention'],
+                linear: { nK: 2, nV: 2, Dk: 4, Dv: 4, K4: 4, keyDim: 8, valueDim: 8, group: 1 },
+                ple: { layer: 0, conv_kernel: 3, dilation: 1, hidden: 8 },
+            };
+            const hybridCache = M.makeCache(gpu.device, DH, 16);
+            M.clearRecurrent(gpu.device, hybridCache);
+            const rc0 = hybridCache.recurrent[0];
+            ok('Issue #32: clearRecurrent clears S, histQ, histK, histV, and pleRing',
+                [rc0.S, rc0.histQ, rc0.histK, rc0.histV, rc0.pleRing].every((b) => cleared.includes(b)));
+            eq('Issue #32: clearRecurrent submits once for hybrid cache', submits, 1);
+
+            // Attention-only cache submits nothing.
+            cleared.length = 0;
+            submits = 0;
+            const attnCache = M.makeCache(gpu.device, D, 16);
+            M.clearRecurrent(gpu.device, attnCache);
+            eq('Issue #32: clearRecurrent is a no-op on non-hybrid cache', [cleared.length, submits], [0, 0]);
+        }
     }
 }
 

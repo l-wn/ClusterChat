@@ -25,7 +25,7 @@
 
 import { readInvite, inviteFrom, inviteExperts, inviteExpertVram } from './room.js';
 import { depths, holding } from './split.js';
-import { lendSlider, previewRange, cellsFor, limitGb, DEFAULT_GB } from './lend.js';
+import { lendSlider, previewRange, cellsFor, limitGb, DEFAULT_GB, MAX_GB } from './lend.js';
 import { moeRows } from './moe-settings.js';
 
 const KEY = 'chattorrent.welcome.v1';
@@ -222,15 +222,21 @@ export function askWelcome() {
         }
     }
 
-    // A first visit starts at 0: chat only, lending is opt-in.
-    const start = saved ? (saved.contribute ? limitGb(saved.limit) ?? DEFAULT_GB : 0) : 0;
+    // A first visit starts at 0: chat only, lending is opt-in. A saved
+    // "No limit" (`limit: ''` with `contribute: true`) starts at MAX_GB rather
+    // than dropping back down to DEFAULT_GB.
+    const start = saved
+        ? (saved.contribute ? (String(saved.limit ?? '').trim() === '' ? MAX_GB : limitGb(saved.limit) ?? DEFAULT_GB) : 0)
+        : 0;
     const slider = lendSlider({
         bar: $('lendBar'), fill: $('lendYou'), handle: $('lendHandle'), out: $('lendOut'),
         value: start, onChange: render,
     });
+    const ac = new AbortController();
+    let answered = false;
     let noGpu = false;
     canLend().then((ok) => {
-        if (ok) return;
+        if (ok || answered) return;
         noGpu = true;
         $('moeAdv').hidden = true;
         slider.lock();
@@ -241,14 +247,13 @@ export function askWelcome() {
         if (!e.detail?.L && !e.detail?.full) return;
         info = e.detail;
         render();
-    });
+    }, { signal: ac.signal });
 
     // Escape would close a modal <dialog> without an answer, so the cancel
     // event is prevented. Before the page has had a click, Chrome closes the
     // dialog without firing cancel, so a close with no answer reopens it.
-    dlg.addEventListener('cancel', (e) => e.preventDefault());
-    let answered = false;
-    dlg.addEventListener('close', () => { if (!answered) dlg.showModal(); });
+    dlg.addEventListener('cancel', (e) => e.preventDefault(), { signal: ac.signal });
+    dlg.addEventListener('close', () => { if (!answered) dlg.showModal(); }, { signal: ac.signal });
 
     return new Promise((resolve) => {
         $('welcomeYes').addEventListener('click', () => {
@@ -259,11 +264,12 @@ export function askWelcome() {
                 ...(info?.moe && !noGpu ? choice : {}),
             };
             answered = true;
+            ac.abort();
             saveChoice(answer);
             try { sessionStorage.setItem(joinedKey(secret), '1'); } catch { /* shown again on reload */ }
             dlg.close();
             resolve({ experts: null, expertGb: null, ...answer });
-        });
+        }, { signal: ac.signal });
         dlg.showModal();
     });
 }

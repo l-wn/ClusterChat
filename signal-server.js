@@ -161,7 +161,7 @@ const count = (v, d) => Number.isInteger(Number(v)) && Number(v) >= 1 ? Number(v
 // does not fit its own manifest, so a wrong N_LAYER is reported immediately.
 function geometry(manifest, { nLayer, minBlocks } = {}) {
     const dims = manifest && costDims(manifest);
-    const blocks = Number(nLayer ?? dims?.n_layer ?? 30);
+    const blocks = count(nLayer, dims?.n_layer ?? 30);
     const line = positions(blocks);
     const ctxFor = (n) => runnerCtx(n, null, manifest?.n_pos);
     const maxPrivateCtx = ctxFor(count(process.env.MAX_PRIVATE_CTX, CONTEXTS.at(-1)));
@@ -340,7 +340,7 @@ const MAX_PRIVATE_CHATS = limit(process.env.MAX_PRIVATE_CHATS);
 // itself needs no spot). 16 by default; 0 for no limit. Private meshes have none.
 // Past it, the join card says the demo is full until a spot frees, and a spot
 // frees when its holder leaves or sends nothing for PEOPLE_IDLE_MS.
-const MAX_PEOPLE = process.env.MAX_PEOPLE == null ? 16 : limit(process.env.MAX_PEOPLE);
+const MAX_PEOPLE = !process.env.MAX_PEOPLE?.trim() ? 16 : limit(process.env.MAX_PEOPLE);
 const PEOPLE_IDLE_MS = Number(process.env.PEOPLE_IDLE_MS) || 600000;
 // A seat whose `chat-end` never came is freed after this long. Longer than a
 // page waits for any one job (route.js's JOB_TIMEOUT, 300 s).

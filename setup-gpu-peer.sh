@@ -155,7 +155,7 @@ install() {
         exit 1
     fi
     $SUDO apt-get update -q
-    $SUDO apt-get install -yq wget ca-certificates libvulkan1 vulkan-tools python3
+    $SUDO apt-get install -yq curl wget ca-certificates libvulkan1 vulkan-tools python3
     if [ -z "$(chrome_bin)" ]; then
         local deb
         deb=$(mktemp --suffix=.deb)
@@ -197,6 +197,7 @@ check_vulkan() {
 # Percent-encode a string for the userinfo part of a URL, so a password
 # containing : @ / # or spaces is preserved.
 urlencode() {
+    local LC_ALL=C
     local s=$1 out= c i
     for ((i = 0; i < ${#s}; i++)); do
         c=${s:i:1}
@@ -917,7 +918,11 @@ tunnel_cmd() {
 tunnels() {
     local pids=() map=() i
     for i in "${!MACHINES[@]}"; do
-        parse_ssh "${MACHINES[i]}" || continue
+        if [ ${#SINGLE_SSH_ARGS[@]} -gt 0 ]; then
+            parse_ssh "${SINGLE_SSH_ARGS[@]}" || continue
+        else
+            parse_ssh "${MACHINES[i]}" || continue
+        fi
         LOCAL_PORT=$((PORT + i))
         ssh -n -N -L "$LOCAL_PORT:localhost:$PORT" \
             ${SSH_OPTS[@]:+"${SSH_OPTS[@]}"} ${SSH_PORT:+-p "$SSH_PORT"} "$SSH_DEST" &
@@ -1024,9 +1029,11 @@ remote() {
     local spec="$*"
 
     # One ssh command, or a file holding several.
+    SINGLE_SSH_ARGS=()
     if [ $# -eq 1 ] && [ -f "$1" ]; then
         read_machines "$1" || exit 1
     else
+        SINGLE_SSH_ARGS=("$@")
         MACHINES=("$*") LABELS=("")
     fi
     if [ ${#MACHINES[@]} -gt 1 ] && [ "$action" = logs ]; then
@@ -1047,8 +1054,14 @@ remote() {
                 "${LABELS[i]:+${LABELS[i]} · }" "$((i + 1))" "${#MACHINES[@]}"
         fi
         # A dead or mistyped machine must not stop the rest of the list.
-        if parse_ssh "${MACHINES[i]}" && run_action "$action"; then
-            ok=$((ok + 1)); continue
+        if [ ${#SINGLE_SSH_ARGS[@]} -gt 0 ]; then
+            if parse_ssh "${SINGLE_SSH_ARGS[@]}" && run_action "$action"; then
+                ok=$((ok + 1)); continue
+            fi
+        else
+            if parse_ssh "${MACHINES[i]}" && run_action "$action"; then
+                ok=$((ok + 1)); continue
+            fi
         fi
         failed+=("${SSH_DEST:-${MACHINES[i]}}")
     done

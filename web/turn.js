@@ -10,7 +10,7 @@
 //
 // No DOM, so tools/mesh.gpu.test.mjs runs the same cut arithmetic as the page.
 
-import { decode } from './model/tokenizer.js';
+import { createStreamDecoder } from './model/tokenizer.js';
 import { wrapTurnParts } from './prompt.js';
 
 // With thinking on, the text up to the first `</think>` is reasoning and the
@@ -81,9 +81,16 @@ export async function runTurn(engine, text, opts, { chat, turnRe, onToken, promp
     // context holds past the cut, whether or not it was yielded.
     let rewound = 0;
     if (cutAt >= 0) {
+        const dec = await createStreamDecoder();
+        const limit = Math.min(inCache, ids.length);
         let keep = 0;
-        while (keep < Math.min(inCache, ids.length)
-            && (await decode(ids.slice(0, keep + 1))).length <= cutAt) keep++;
+        let len = 0;
+        for (let i = 0; i < limit; i++) {
+            const d = dec.push(ids[i]);
+            len += d.length;
+            if (len > cutAt) break;
+            if (d.length > 0) keep = i + 1;
+        }
         rewound = inCache - keep;
         await engine.rewind(rewound);
     }

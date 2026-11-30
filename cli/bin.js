@@ -28,6 +28,7 @@ const VERSION = typeof __VERSION__ !== 'undefined' ? __VERSION__
     : JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
 const PORT = 4747, HOST = '127.0.0.1';
 const GB = 2 ** 30;
+const hostUrl = (host, port) => `http://${host.includes(':') ? `[${host}]` : host}:${port}`;
 
 // The page's defaults (web/chat.html), without the repetition penalties,
 // which fight code that repeats on purpose. A request's temperature wins.
@@ -258,7 +259,7 @@ async function connect(args) {
             session.engine.drop();
             throw err.code === 'EADDRINUSE' ? new Error(`port ${port} is in use. Pick another with --port.`) : err;
         });
-        url = `http://${host.includes(':') ? `[${host}]` : host}:${port}`;
+        url = hostUrl(host, port);
     }
 
     // --- Lending ---
@@ -483,7 +484,7 @@ async function connect(args) {
 // The setup for one tool, with the model and context of the cluster that
 // `connect` is serving on this port.
 async function running(args) {
-    const url = `http://${args.host ?? HOST}:${Number(args.port ?? PORT)}`;
+    const url = hostUrl(args.host ?? HOST, Number(args.port ?? PORT));
     const info = await fetch(`${url}/clusterchat`).then((r) => r.json()).catch(() => {
         throw new Error(`no clusterchat connect is serving ${url}. Start one first, in another terminal: `
             + `npx clusterchat@latest connect '<invite link>'${args.port ? ` --port ${args.port}` : ''}`);
@@ -529,7 +530,7 @@ async function claude(args, rest) {
 
 // What the `connect` on this port is doing, from its /clusterchat.
 async function status(args) {
-    const url = `http://${args.host ?? HOST}:${Number(args.port ?? PORT)}`;
+    const url = hostUrl(args.host ?? HOST, Number(args.port ?? PORT));
     const s = await fetch(`${url}/clusterchat`).then((r) => r.json()).catch(() => {
         throw new Error(`no clusterchat connect is running with a bridge on ${url}`);
     });
@@ -548,8 +549,12 @@ async function cache(args) {
         console.log(`  cleared ${CACHE_DIR}`);
     } else if (args._[1]) throw new Error(`unknown "cache ${args._[1]}". Run clusterchat cache, or clusterchat cache clear.`);
     else {
-        const { bytes, files } = await cacheSize();
-        console.log(`  ${size(bytes)} in ${files} file${files === 1 ? '' : 's'} at ${CACHE_DIR}`
+        const { bytes, files, models } = await cacheSize();
+        const parts = [];
+        if (files) parts.push(`${files} file${files === 1 ? '' : 's'}`);
+        if (models) parts.push(`${models} model${models === 1 ? '' : 's'}`);
+        if (!parts.length) parts.push('0 files');
+        console.log(`  ${size(bytes)} in ${parts.join(' and ')} at ${CACHE_DIR}`
             + (bytes ? '\n  clusterchat cache clear  deletes them; lending downloads them again' : ''));
     }
 }

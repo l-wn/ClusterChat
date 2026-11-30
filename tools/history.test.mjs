@@ -10,7 +10,7 @@
 import { webcrypto } from 'node:crypto';
 globalThis.crypto ??= webcrypto;
 
-import { openHistory, memoryBackend, newRecord, titleFrom, groupByDay, TITLE_MAX,
+import { openHistory, memoryBackend, idbBackend, ConflictError, newRecord, titleFrom, groupByDay, TITLE_MAX,
          exportChats, importChats, idsToBase64, idsFromBase64 } from '../web/history.js';
 
 let pass = 0, fail = 0;
@@ -162,6 +162,121 @@ console.log('\nexport and import');
     ok('and a non-export is refused', (() => {
         try { importChats({ chats: [] }, 'global'); return false; } catch { return true; }
     })());
+}
+
+console.log('\nIssue #47: optimistic rev checks, atomic forgetAll, and idb onversionchange');
+{
+    const backend = memoryBackend();
+    let deleteManyCalls = 0;
+    const origDeleteMany = backend.deleteMany.bind(backend);
+    backend.deleteMany = async (ids) => { deleteManyCalls++; return origDeleteMany(ids); };
+
+    const tabA = openHistory({ mesh: 'global', backend, ...quiet });
+    const tabB = openHistory({ mesh: 'global', backend, ...quiet });
+
+    const rA = await tabA.save(chat('global', 'first'));
+    const rB = await tabB.get(rA.id);
+
+    // Tab A saves a newer revision.
+    rA.messages.push({ role: 'user', text: 'from A', reasoning: null, meta: '', opts: {} });
+    await tabA.save(rA);
+    eq('tab A bumped rev to 2', rA.rev, 2);
+
+    // Tab B still holds rev 1; saving must fail with ConflictError instead of clobbering.
+    const revBefore = rB.rev;
+    rB.messages.push({ role: 'user', text: 'stale from B', reasoning: null, meta: '', opts: {} });
+    const staleErr = await rejects(tabB.save(rB));
+    ok('stale save throws ConflictError', staleErr instanceof ConflictError && staleErr.reason === 'stale');
+    eq('failed save does not mutate caller rev', rB.rev, revBefore);
+    eq('stored record retains tab A edits', (await tabA.get(rA.id)).messages.at(-1).text, 'from A');
+
+    // Tab A deletes the chat; tab B saving its stale copy must not resurrect it.
+    await tabA.remove(rA.id);
+    const delErr = await rejects(tabB.save(rB));
+    ok('saving a chat deleted in another tab throws ConflictError(deleted)',
+        delErr instanceof ConflictError && delErr.reason === 'deleted');
+    eq('deleted chat was not resurrected', await tabA.get(rA.id), null);
+
+    // forgetAll() batches deletes through deleteMany() in one atomic call.
+    await tabA.save(chat('global', 'one'));
+    await tabA.save(chat('global', 'two'));
+    eq('forgetAll deletes both chats', await tabA.forgetAll(), 2);
+    eq('forgetAll used atomic deleteMany once', deleteManyCalls, 1);
+
+    // Mock IndexedDB test verifying idbBackend attaches onversionchange, atomic rev-check, and single-tx deleteMany.
+    const prevIdb = globalThis.indexedDB;
+    const txLog = [];
+    let openCalls = 0;
+    let activeConn = null;
+    const storeMap = new Map();
+    const makeFakeConn = () => {
+        const conn = {
+            closed: false,
+            onversionchange: null,
+            onclose: null,
+            close() { this.closed = true; },
+            transaction(_name, mode) {
+                if (this.closed) throw new Error('InvalidStateError: database connection is closing');
+                txLog.push(mode);
+                const tx = { oncomplete: null, onerror: null, onabort: null, error: null, _aborted: false };
+                tx.abort = () => { tx._aborted = true; queueMicrotask(() => tx.onabort?.()); };
+                const finish = () => queueMicrotask(() => { if (!tx._aborted) tx.oncomplete?.(); });
+                const objStore = {
+                    get(id) {
+                        const req = { result: storeMap.has(id) ? structuredClone(storeMap.get(id)) : undefined };
+                        queueMicrotask(() => req.onsuccess?.());
+                        return req;
+                    },
+                    put(rec) {
+                        storeMap.set(rec.id, structuredClone(rec));
+                        finish();
+                    },
+                    delete(id) {
+                        storeMap.delete(id);
+                        if (!tx._scheduled) { tx._scheduled = true; finish(); }
+                    },
+                };
+                tx.objectStore = () => objStore;
+                return tx;
+            },
+        };
+        return conn;
+    };
+    globalThis.indexedDB = {
+        open() {
+            openCalls++;
+            activeConn = makeFakeConn();
+            const req = { result: activeConn };
+            queueMicrotask(() => req.onsuccess?.());
+            return req;
+        },
+    };
+    try {
+        const ib = idbBackend('test-db');
+        eq('memoryBackend exposes atomicPut capability flag', backend.atomicPut, true);
+        eq('idbBackend exposes atomicPut capability flag', ib.atomicPut, true);
+        const c1 = { id: 'id1', mesh: 'global', rev: 1 };
+        const c2 = { id: 'id2', mesh: 'global', rev: 1 };
+        await ib.put(c1, 0);
+        await ib.put(c2, 0);
+        const idbStale = await rejects(ib.put({ id: 'id1', mesh: 'global', rev: 2 }, 0));
+        ok('idbBackend enforces optimistic rev check inside readwrite transaction',
+            idbStale instanceof ConflictError && idbStale.reason === 'stale');
+        const txBefore = txLog.length;
+        await ib.deleteMany(['id1', 'id2']);
+        eq('idbBackend.deleteMany uses a single readwrite transaction', txLog.length - txBefore, 1);
+        eq('idbBackend.deleteMany removed all requested records', storeMap.size, 0);
+        const firstConn = activeConn;
+        ok('idbBackend attaches onversionchange handler that closes the connection',
+            typeof firstConn.onversionchange === 'function');
+        firstConn.onversionchange();
+        eq('onversionchange closes the IDBDatabase', firstConn.closed, true);
+        await ib.put({ id: 'id3', mesh: 'global', rev: 1 }, 0);
+        eq('subsequent store call after onversionchange reopens a fresh IDB connection', openCalls, 2);
+        eq('...and persists cleanly on the reopened connection', (await ib.get('id3'))?.id, 'id3');
+    } finally {
+        globalThis.indexedDB = prevIdb;
+    }
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

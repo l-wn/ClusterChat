@@ -241,7 +241,13 @@ export class EngineClient {
             try { tokenizerSource(r.weightsUrl); }
             catch (err) { console.warn('tokenizer source:', err.message); }
         }
-        return { manifest: r.manifest, canPrompt: r.canPrompt };
+        return {
+            manifest: r.manifest,
+            canPrompt: r.canPrompt,
+            notice: r.notice ?? null,
+            warnings: r.warnings ?? [],
+            chatTemplate: r.chatTemplate ?? null,
+        };
     }
 
     serve(args = {}) { return this.call('serve', args); }
@@ -354,10 +360,16 @@ export class EngineClient {
         this.#gens.set(id, q);
         this.#worker.postMessage({ t: 'gen', id, text, opts });
         let ended = false;
+        let accum = '';
         try {
             for (;;) {
                 const m = await q.next();
-                if (m.t === 'tok') { yield m.chunk; continue; }
+                if (m.t === 'tok') {
+                    const delta = m.delta ?? '';
+                    accum += delta;
+                    yield { text: accum, delta, tokenId: m.tokenId, trace: m.trace };
+                    continue;
+                }
                 ended = true;
                 if (!m.ok) throw unpackError(m.err);
                 return;

@@ -20,7 +20,8 @@ import { makeExpertStore, expertHostPlan, defaultExpertRam, UPLOAD_COST } from '
 import { ingestExperts, OpfsExpertReader, persistStorage, expertFileName,
          EXPERT_DISK_DIR } from './model/expert-disk.js';
 import { Runner, KEEP_WARM_MS, COALESCE_WINDOW } from './model/stage.js';
-import { encode, decode, source as tokenizerSource } from './model/tokenizer.js';
+import { encode, createStreamDecoder, source as tokenizerSource } from './model/tokenizer.js';
+import { isSource, openSource } from './model/sources.js';
 import { runAllTests } from './dev/kernels.test.js';
 import { smokeForward } from './dev/smoke.js';
 import { ContextFullError } from './errors.js';
@@ -319,7 +320,22 @@ export class Engine {
             return false;
         });
 
-        return { manifest, canPrompt: this.#canPrompt };
+        let notice = null, warnings = [], chatTemplate = null;
+        if (isSource(this.#baseUrl)) {
+            try {
+                const src = await openSource(this.#baseUrl);
+                notice = src.notice ?? null;
+                warnings = Array.isArray(src.warnings) ? [...src.warnings] : [];
+                chatTemplate = await src.chat().catch((err) => {
+                    console.warn('could not read source chat template:', err);
+                    return null;
+                });
+            } catch (err) {
+                console.warn('could not read source metadata:', err);
+            }
+        }
+
+        return { manifest, canPrompt: this.#canPrompt, notice, warnings, chatTemplate };
     }
 
     // --- Serving ---
@@ -1338,7 +1354,7 @@ export class Engine {
         const stream = this.#router.decode(promptIds, opts, { budget, onChunk });
         this.#stream = stream;
         if (this.#stopRequested) stream.halt();
-        const genIds = [];
+        const decoder = await createStreamDecoder();
         try {
             let first = true;
             for await (const a of stream) {
@@ -1346,10 +1362,8 @@ export class Engine {
                 first = false;
                 this.#emit('change');
                 if (!a.fed) continue;          // the answer that ended the stream; not in the reply
-                genIds.push(a.token);
-                // Decode the whole run each time: a UTF-8 sequence is often
-                // split across two tokens.
-                yield { text: await decode(genIds), tokenId: a.token, trace: a.trace };
+                const delta = decoder.push(a.token);
+                yield { text: decoder.text, delta, tokenId: a.token, trace: a.trace };
             }
             this.#lastStopReason = stream.reason === 'eos' ? 'eos'
                 : stream.reason === 'stopped' ? 'stopped' : ceiling;
@@ -1380,18 +1394,15 @@ export class Engine {
         this.#emit('change');
         let answered = performance.now();
 
-        const genIds = [];
+        const decoder = await createStreamDecoder();
         this.#lastStopReason = ceiling;
         for (let n = 0; n < budget; n++) {
             if (this.#stopRequested) { this.#lastStopReason = 'stopped'; return; }
             // The head marks an end-of-text token. The budget is checked here.
             if (eos) { this.#lastStopReason = 'eos'; return; }
 
-            genIds.push(tok);
-            // Decode the whole run each time: a UTF-8 sequence is often split
-            // across two tokens.
-            const shown = await decode(genIds);
-            yield { text: shown, tokenId: tok, trace };
+            const delta = decoder.push(tok);
+            yield { text: decoder.text, delta, tokenId: tok, trace };
 
             const prev = samples.at(-1);
             if (prev) prev.overhead = Math.round((performance.now() - answered) * 100) / 100;
@@ -1446,7 +1457,18 @@ export class Engine {
     // End the active chat and start a new one.
     reset() { this.discard(); }
 
-    drop() { this.#closeReader(); this.#net?.stop(); }
+    drop() {
+        const dev = this.#device;
+        this.#device = null;
+        this.#runner = null;
+        this.#role = 'spectator';
+        const wake = this.#growWake;
+        this.#growWake = null;
+        wake?.();
+        this.#closeReader();
+        this.#net?.stop();
+        dev?.destroy?.();
+    }
 
     // --- Read-only state, for the caller's rendering ---
 

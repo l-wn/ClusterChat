@@ -228,7 +228,10 @@ export class Room {
         // range.
         if (m.type === 'capacity') {
             if (me.ready) return;
-            me.cap = Number(m.cap) || 0;
+            const rawCap = Number(m.cap);
+            me.cap = Number.isFinite(rawCap)
+                ? Math.max(0, Math.min(this.positions, Math.floor(rawCap)))
+                : 0;
             // A requested range (a reconnecting peer keeping the weights in
             // its VRAM, or `?at=`) is granted if valid. Otherwise the peer is
             // placed normally.
@@ -283,7 +286,7 @@ export class Room {
         // either edge. Only for a ready peer and only outward. The new
         // position is servable, so a raised `hi` raises `have` too.
         if (m.type === 'grow') {
-            if (me.lo == null || !me.ready) return;
+            if (me.lo == null || !me.ready || me.have !== me.hi) return;
             const lo = Number(m.lo), hi = Number(m.hi);
             if (!Number.isInteger(lo) || !Number.isInteger(hi)) return;
             if (lo < 0 || hi > this.positions) return;

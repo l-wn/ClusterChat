@@ -471,6 +471,83 @@ console.log('\nIssue #43: O(L log L) BPE, bounded LRU bpeCache, and cold-start l
     eq('retried fetch ran twice total', retryCalls, 2);
 }
 
+console.log('\nIssue #41: createStreamDecoder incremental UTF-8 and added-token parity');
+{
+    const tkJson = makeSyntheticTokenizer({
+        added: [
+            { id: 1000, content: '<|im_start|>', special: true },
+            { id: 1001, content: '<think>', special: false },
+        ],
+    });
+    globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => tkJson });
+    const tk = await import('../web/model/tokenizer.js?issue41-stream-dec');
+    tk.source('/weights/issue41-stream-dec');
+
+    // Multi-byte UTF-8: 4-byte emoji (🚀 = F0 9F 9A 80), 3-byte CJK (中), 2-byte (é), plus added tokens.
+    const sample = '<|im_start|>Hello café 中文 🚀 <think>ok</think>';
+    const ids = await tk.encode(sample, { allowSpecial: true });
+    const expectedFull = await tk.decode(ids);
+    const expectedNoSpec = await tk.decode(ids, { skipSpecial: true });
+
+    const dec1 = await tk.createStreamDecoder();
+    let accum1 = '';
+    for (const id of ids) accum1 += dec1.push(id);
+    accum1 += dec1.flush();
+    eq('createStreamDecoder matches decode() bit-for-bit across split multi-byte UTF-8 and added tokens',
+        accum1, expectedFull);
+    eq('createStreamDecoder.text matches accumulated deltas', dec1.text, expectedFull);
+
+    const dec2 = await tk.createStreamDecoder({ skipSpecial: true });
+    let accum2 = '';
+    for (const id of ids) accum2 += dec2.push(id);
+    accum2 += dec2.flush();
+    eq('createStreamDecoder({ skipSpecial: true }) matches decode({ skipSpecial: true })',
+        accum2, expectedNoSpec);
+
+    // Pushing an incomplete UTF-8 lead byte holds it until the trailing bytes arrive,
+    // and flush() emits replacement char if the stream ends truncated.
+    const emojiIds = await tk.encode('🚀');
+    const decSplit = await tk.createStreamDecoder();
+    const firstPart = decSplit.push(emojiIds[0]);
+    eq('first byte of 4-byte UTF-8 emoji does not emit premature replacement char', firstPart, '');
+    let restPart = '';
+    for (let i = 1; i < emojiIds.length; i++) restPart += decSplit.push(emojiIds[i]);
+    eq('completing bytes emit exact emoji', firstPart + restPart, '🚀');
+
+    const decTrunc = await tk.createStreamDecoder();
+    eq('truncated UTF-8 lead byte buffered before flush', decTrunc.push(emojiIds[0]), '');
+    eq('flush() emits replacement char for dangling incomplete UTF-8 byte', decTrunc.flush(), '\uFFFD');
+
+    // End-to-end runTurn() rewind with a multi-byte stop marker ('€') split
+    // across 3 byte-level tokens: leading UTF-8 bytes past cutAt must be rewound.
+    const defaultTk = await import('../web/model/tokenizer.js');
+    defaultTk.source('/weights/issue41-default-runturn');
+    const prefixIds = await defaultTk.encode('hi');
+    const euroIds = await defaultTk.encode('€');
+    ok('€ splits into multiple byte tokens', euroIds.length > 1);
+    const allIds = [...prefixIds, ...euroIds];
+    let rewoundBy = null;
+    const decStop = await defaultTk.createStreamDecoder();
+    const stopEngine = {
+        ctxLen: 0,
+        lastFed: allIds.length,
+        lastStopReason: 'stopped',
+        lastPromptTokens: 0,
+        async *generate() {
+            for (const id of allIds) {
+                const delta = decStop.push(id);
+                yield { text: decStop.text, delta, tokenId: id, trace: [] };
+            }
+        },
+        async rewind(n) { rewoundBy = n; },
+    };
+    const turn = await runTurn(stopEngine, 'prompt', { chat: true, thinking: false },
+        { chat: 'transcript', turnRe: /€/, prompt: 'prompt' });
+    eq('runTurn() cuts text before multi-byte stop marker €', turn.text, 'hi');
+    eq('runTurn() rewinds all byte tokens of € (none of its leading bytes kept)',
+        [turn.rewound, rewoundBy], [euroIds.length, euroIds.length]);
+}
+
 // --- Real Qwen checkpoint checks (when weights/ are present locally) ---
 for (const path of ['weights/qwen2.5-0.5b-q8/tokenizer/tokenizer.json', 'weights/qwen3.5-4b-q8/tokenizer/tokenizer.json']) {
     if (!existsSync(path)) continue;

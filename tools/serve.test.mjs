@@ -391,11 +391,11 @@ console.log('\nIssue #11: serve-client waits for returned (ignoring premature ge
                     }), 20);
                 } else if (m.t === 'gen') {
                     queueMicrotask(() => {
-                        onMsg?.({ data: { t: 'tok', id: m.id, chunk: { text: 'a', tokenId: 0, trace: [] }, ctxLen: 2 } });
-                        onMsg?.({ data: { t: 'tok', id: m.id, chunk: { text: 'ab', tokenId: 1, trace: [] }, ctxLen: 3 } });
-                        onMsg?.({ data: { t: 'tok', id: m.id, chunk: { text: 'abc', tokenId: 2, trace: [] }, ctxLen: 4 } });
-                        onMsg?.({ data: { t: 'tok', id: m.id, chunk: { text: 'abcd', tokenId: 3, trace: [] }, ctxLen: 5 } });
-                        onMsg?.({ data: { t: 'tok', id: m.id, chunk: { text: 'abcde', tokenId: 4, trace: [] }, ctxLen: 6 } });
+                        onMsg?.({ data: { t: 'tok', id: m.id, delta: 'a', tokenId: 0, trace: [], ctxLen: 2 } });
+                        onMsg?.({ data: { t: 'tok', id: m.id, delta: 'b', tokenId: 1, trace: [], ctxLen: 3 } });
+                        onMsg?.({ data: { t: 'tok', id: m.id, delta: 'c', tokenId: 2, trace: [], ctxLen: 4 } });
+                        onMsg?.({ data: { t: 'tok', id: m.id, delta: 'd', tokenId: 3, trace: [], ctxLen: 5 } });
+                        onMsg?.({ data: { t: 'tok', id: m.id, delta: 'e', tokenId: 4, trace: [], ctxLen: 6 } });
                     });
                 } else if (m.t === 'genreturn') {
                     // Simulate a raced/premature gend with stale lastFed: 0 before settled returned.
@@ -613,10 +613,10 @@ console.log('\nIssues #11, #39, #51: Real serve-host + EngineClient integration'
                 hostGenerating = true;
                 hostLastFed = 0;
                 try {
-                    yield { text: 'a', tokenId: 0, trace: [] };
+                    yield { text: 'a', delta: 'a', tokenId: 0, trace: [] };
                     // Suspend in-flight it.next() until stop() wakes it (simulating closed loop).
                     await new Promise((r) => { releaseNext = r; });
-                    yield { text: 'ab', tokenId: 1, trace: [] };
+                    yield { text: 'ab', delta: 'b', tokenId: 1, trace: [] };
                 } finally {
                     // Simulate async stream.drain() before settling lastFed and #generating.
                     await new Promise((r) => setTimeout(r, 20));
@@ -649,9 +649,72 @@ console.log('\nIssues #11, #39, #51: Real serve-host + EngineClient integration'
                 /drain failed on cut/.test(drainErr?.message ?? ''), drainErr?.message);
 
             Object.defineProperty(Engine.prototype, 'lastFed', origLastFedDesc);
+
+            // Issue #41: serve-host sends O(1) text deltas (not O(N) cumulative strings)
+            // over postMessage, and serve-client accumulates them back into chunk.text.
+            Engine.prototype.generate = async function* () {
+                const words = ['Alpha ', 'beta ', 'gamma ', 'delta ', 'epsilon'];
+                let full = '';
+                for (let i = 0; i < words.length; i++) {
+                    full += words[i];
+                    yield { text: full, delta: words[i], tokenId: i, trace: [] };
+                }
+            };
+            hostPosts.length = 0;
+            const gotChunks = [];
+            for await (const c of client.generate('hi')) gotChunks.push(c);
+            const tokMsgs = hostPosts.filter((m) => m.t === 'tok');
+            eq('Issue #41: serve-host posts delta-only tok messages (no cumulative chunk)',
+                tokMsgs.every((m) => typeof m.delta === 'string' && m.chunk === undefined), true);
+            eq('Issue #41: IPC bytes stay O(N) (sum of deltas equals final reply length)',
+                tokMsgs.reduce((s, m) => s + m.delta.length, 0), gotChunks.at(-1).text.length);
+            eq('Issue #41: serve-client reassembles exact cumulative text from deltas',
+                JSON.stringify(gotChunks.map((c) => c.text)),
+                JSON.stringify(['Alpha ', 'Alpha beta ', 'Alpha beta gamma ', 'Alpha beta gamma delta ', 'Alpha beta gamma delta epsilon']));
+
+            // Issue #47: connect() forwards notice, warnings, and chatTemplate from worker.
+            const origConnect = Engine.prototype.connect;
+            Engine.prototype.connect = async function () {
+                return {
+                    manifest: { model: 'org/demo', n_layer: 2 },
+                    canPrompt: true,
+                    notice: 'Loaded original repo',
+                    warnings: ['unverified family'],
+                    chatTemplate: '<|im_start|>',
+                };
+            };
+            try {
+                const conn = await client.connect({});
+                eq('Issue #47: EngineClient.connect returns source notice', conn.notice, 'Loaded original repo');
+                eq('Issue #47: EngineClient.connect returns source warnings', JSON.stringify(conn.warnings), JSON.stringify(['unverified family']));
+                eq('Issue #47: EngineClient.connect returns source chatTemplate', conn.chatTemplate, '<|im_start|>');
+            } finally {
+                Engine.prototype.connect = origConnect;
+            }
         } finally {
             Engine.prototype.generate = origGenerate;
             Engine.prototype.stop = origStop;
+        }
+
+        // Issue #53: Engine.drop() destroys its attached GPUDevice without triggering gpu-lost.
+        {
+            let destroyed = 0;
+            let lostEvents = 0;
+            let resolveLost;
+            const fakeDev = {
+                lost: new Promise((r) => { resolveLost = r; }),
+                destroy() { destroyed++; resolveLost({ reason: 'destroyed', message: '' }); },
+            };
+            const fakeNet = { stop() {} };
+            const e = Engine.forTest({
+                net: fakeNet,
+                device: fakeDev,
+                onEvent: (t, d) => { if (t === 'status' && d.code === 'gpu-lost') lostEvents++; },
+            });
+            e.drop();
+            await new Promise((r) => setTimeout(r, 10));
+            eq('Issue #53: Engine.drop() destroys GPUDevice', destroyed, 1);
+            eq('Issue #53: Engine.drop() does not emit spurious gpu-lost status', lostEvents, 0);
         }
 
         client.drop();

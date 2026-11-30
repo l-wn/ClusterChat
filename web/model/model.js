@@ -189,6 +189,25 @@ export function makeCache(device, d, N_max, n_layer = d.n_layer, layerLo = 0) {
     return { N_max, K, V, recurrent, qsa, bytes: total };
 }
 
+// Zero every recurrent GPU buffer (`S`, `hist{Q,K,V}`, `pleRing`) in a
+// linear_attention cache. Unlike KV caches, DeltaNet recurrent states ignore
+// `T_past` and accumulate across passes, so starting a new chat or rebuilding
+// after a rewind must clear them explicitly.
+export function clearRecurrent(device, cache) {
+    if (!device || !cache?.recurrent) return;
+    let enc = null;
+    for (const rc of cache.recurrent) {
+        if (!rc) continue;
+        for (const buf of Object.values(rc)) {
+            if (typeof buf?.destroy === 'function') {
+                enc ??= device.createCommandEncoder({ label: 'clear-recurrent' });
+                enc.clearBuffer(buf);
+            }
+        }
+    }
+    if (enc) device.queue.submit([enc.finish()]);
+}
+
 // --- Paged KV ---
 //
 // makeCache() reserves a contiguous `[n_kv, N_max]` run of rows per layer per

@@ -13,11 +13,13 @@
 // The cache has a budget (CLUSTERCHAT_CACHE_GB, default 32). Over it, whole
 // models go, least recently used first (web/hf/cache-policy.js).
 
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, open, readdir, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DIR } from './cache.js';
 import { evictions, DEFAULT_BUDGET } from '../web/hf/cache-policy.js';
+
+let partSeq = 0;
 
 const envBudget = () => {
     const gb = Number(process.env.CLUSTERCHAT_CACHE_GB);
@@ -78,7 +80,7 @@ export function diskCache(root = join(DIR, 'hf'), { budget = envBudget() } = {})
             // looking; its modification time is when the model was last used.
             await writeFile(join(dir, 'KEY'), `${key}\n`);
             await trim(dir.split(/[\\/]/).pop());
-            const part = join(dir, `${name}.${process.pid}.part`);
+            const part = join(dir, `${name}.${process.pid}.${++partSeq}.${randomBytes(4).toString('hex')}.part`);
             const fh = await open(part, 'w');
             return {
                 write: async (chunk) => { await fh.write(chunk); },

@@ -93,9 +93,18 @@ let models = [
 ];
 const state = { model: LEGACY_MODEL, ctx: DEFAULT_CTX, snaps: SNAP_SLOTS, cap: '', expert: 0 };
 
-const k = (n) => `${n / 1024}K`;
+const k = (n) => (n >= 1024 && n % 1024 === 0 ? `${n / 1024}K` : n >= 1024 ? `${+(n / 1024).toFixed(1)}K` : String(n));
 // The chat lengths model `id` can have: the longest is its own limit.
-const ctxsOf = (id) => CONTEXTS.filter((n) => SIZES[id]?.[`${n}_${SNAPS[0]}`] != null);
+const ctxsOf = (id) => {
+    const t = SIZES[id];
+    if (!t) return [];
+    const suffix = `_${SNAPS[0]}`;
+    return Object.keys(t)
+        .filter((key) => key.endsWith(suffix))
+        .map((key) => Number(key.slice(0, -suffix.length)))
+        .filter((n) => Number.isFinite(n) && n > 0)
+        .sort((a, b) => a - b);
+};
 // A model's size at a chat length it may not reach: its longest instead.
 function gb(id, ctx, snaps) {
     const t = SIZES[id];
@@ -263,7 +272,7 @@ function render() {
     cur('ctx', `${k(state.ctx)} tokens`);
     cur('snaps', `${state.snaps} prefixes`);
     cur('cap', state.cap ? `${state.cap} chats` : 'No limit');
-    cur('moe', state.expert ? `At least ${state.expert} GB expert cache` : 'Auto');
+    cur('moe', state.expert ? `${state.expert} GB+ cache` : 'Auto');
     cur('name', $('name').value.trim() || 'Not set');
 }
 
@@ -293,7 +302,7 @@ function renderLend() {
             + 'to hold their part of the model beside its expert cache and working memory.';
         return;
     }
-    const people = Math.ceil(rest / each);
+    const people = rest === 0 ? 0 : Math.ceil(rest / each);
     drawCrowd(lend, people);
     $('cover').innerHTML = rest === 0
         ? '<b>You can run it all yourself.</b> Invite people to make it faster.'
@@ -345,7 +354,9 @@ function sizesOf(man, id) {
     const full = off ? dimsFromManifest(man) : null;
     const N = positions(dims.n_layer);
     let each = 0, fixed0 = 0, pieces = 0;
-    for (const n of CONTEXTS.filter((c) => !man.n_pos || c <= man.n_pos)) {
+    const ctxList = CONTEXTS.filter((c) => !man.n_pos || c <= man.n_pos);
+    const offered = ctxList.length ? ctxList : (man.n_pos > 0 ? [man.n_pos] : [CONTEXTS[0]]);
+    for (const n of offered) {
         for (const s of SNAPS) {
             if (full) {
                 const c = claimCost(full, { ctx: n, sessions, slots, snaps: s, offload: true });
@@ -507,9 +518,12 @@ function mark(i) {
 function showList() {
     if (!results.length) { closeList(); return; }
     list.innerHTML = results.map((r, i) => {
-        const [owner, name] = r.id.split('/');
+        const slash = r.id.indexOf('/');
+        const label = slash >= 0
+            ? `<span class="o-owner">${esc(r.id.slice(0, slash))}/</span>${esc(r.id.slice(slash + 1))}`
+            : esc(r.id);
         return `<li role="option" id="opt${i}" aria-selected="false" data-i="${i}">`
-            + `<span class="o-name"><span class="o-owner">${esc(owner)}/</span>${esc(name)}</span>`
+            + `<span class="o-name">${label}</span>`
             + (r.meta ? `<span class="o-meta">${esc(r.meta)}</span>` : '')
             + `<span class="badge ${r.badge.kind}"${r.badge.original ? ` title="Loads ${esc(r.badge.original)}"` : ''}>${esc(r.badge.label)}</span></li>`;
     }).join('');

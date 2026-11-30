@@ -481,5 +481,138 @@ console.log('\ncount() matches chat() token count and preserves injection protec
     }
 }
 
+console.log('\nIssue #47 & #53: CLI, hf-cache, lend, ui, setup-gpu-peer.sh, create.js, and CSP checks');
+{
+    // 1. cli/hf-cache.js: concurrent create(key, name) calls must not collide on .part filename.
+    const { mkdtempSync, rmSync, mkdirSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { diskCache } = await import('../cli/hf-cache.js');
+    const tmp = mkdtempSync(join(tmpdir(), 'cc-hf-cache-'));
+    try {
+        const cache = diskCache(tmp);
+        const w1 = await cache.create('k1', 'layer0.bin');
+        const w2 = await cache.create('k1', 'layer0.bin');
+        await w1.write(Buffer.from('AAAA'));
+        await w2.write(Buffer.from('BBBBBB'));
+        await w1.close();
+        await w2.close();
+        const r = await cache.open('k1', 'layer0.bin', 6);
+        ok('Issue #53: concurrent hf-cache.create() uses unique .part files without truncation', r !== null);
+        if (r) {
+            const bytes = await r.read(0, 6);
+            await r.close();
+            eq('...and second closed stream content is intact', Buffer.from(bytes).toString(), 'BBBBBB');
+        }
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+
+    // 2. cli/lend.js: gpu-lost clears 1s timer, sets phase='failed', and sets state.note.
+    {
+        const { makeLender } = await import('../cli/lend.js');
+        let clearedIntervals = 0;
+        const origClear = globalThis.clearInterval;
+        globalThis.clearInterval = (id) => { if (id != null) clearedIntervals++; return origClear(id); };
+        try {
+            const fakeEngine = {
+                ran: 10, vramBytes: 2 ** 30, vramLimit: Infinity, runner: null, dims: null,
+                setVramLimit() {},
+                async serve() { return { role: 'worker' }; },
+            };
+            const lender = makeLender(fakeEngine);
+            await lender.start(Infinity);
+            eq('lender enters lending phase', lender.state.phase, 'lending');
+            lender.event('status', {
+                code: 'gpu-lost',
+                text: 'WebGPU device lost',
+                cause: new Error('VK_ERROR_DEVICE_LOST'),
+            });
+            eq('Issue #53: gpu-lost transitions phase to failed', lender.state.phase, 'failed');
+            eq('Issue #53: gpu-lost populates state.note', lender.state.note, 'VK_ERROR_DEVICE_LOST');
+            ok('Issue #53: gpu-lost clears the 1s sampling timer', clearedIntervals >= 1);
+        } finally {
+            globalThis.clearInterval = origClear;
+        }
+    }
+
+    // 3. cli/ui.js: room === 0 does not slice(-0) and dump entire log array.
+    {
+        const uiSrc = readFileSync('cli/ui.js', 'utf8');
+        ok('Issue #53: cli/ui.js guards room === 0 before slice(-room)',
+            uiSrc.includes('const body = room') && !uiSrc.includes('...running].slice(-room);'));
+    }
+
+    // 4. cli/bin.js: IPv6 --host ::1 uses bracketed URL, and cache reports HF models count.
+    {
+        const { spawnSync } = await import('node:child_process');
+        const st = spawnSync(process.execPath, ['cli/bin.js', 'status', '--host', '::1', '--port', '1'], { encoding: 'utf8' });
+        ok('Issue #53: cli status --host ::1 brackets IPv6 URL (no TypeError: Invalid URL)',
+            !/Invalid URL/i.test(st.stderr + st.stdout) && /\[::1\]:1/.test(st.stderr + st.stdout),
+            st.stderr || st.stdout);
+
+        const xdg = mkdtempSync(join(tmpdir(), 'cc-cache-cli-'));
+        try {
+            const hfModelDir = join(xdg, 'clusterchat', 'hf', 'deadbeef');
+            mkdirSync(hfModelDir, { recursive: true });
+            writeFileSync(join(hfModelDir, 'w.bin'), Buffer.alloc(1024));
+            const out = spawnSync(process.execPath, ['cli/bin.js', 'cache'], {
+                encoding: 'utf8', env: { ...process.env, XDG_CACHE_HOME: xdg },
+            });
+            ok('Issue #53: cli cache reports cached HF models count (not 0 files)',
+                /1 model\b/.test(out.stdout) && !/\b0 files\b/.test(out.stdout), out.stdout);
+        } finally {
+            rmSync(xdg, { recursive: true, force: true });
+        }
+    }
+
+    // 5. setup-gpu-peer.sh: curl in apt-get, LC_ALL=C UTF-8 urlencode, and remote/parse_ssh preserving spaces.
+    {
+        const { spawnSync } = await import('node:child_process');
+        const sh = readFileSync('setup-gpu-peer.sh', 'utf8');
+        ok('Issue #53: setup-gpu-peer.sh installs curl via apt-get',
+            /apt-get install[^\n]*\bcurl\b/.test(sh));
+        const enc = spawnSync('bash', ['-c',
+            `source <(sed -n '/^urlencode()/,/^}/p' setup-gpu-peer.sh); LC_ALL=en_US.UTF-8 urlencode 'aé🚀'`],
+            { encoding: 'utf8' });
+        eq('Issue #53: setup-gpu-peer.sh urlencode() emits UTF-8 bytes under UTF-8 locale',
+            enc.stdout, 'a%C3%A9%F0%9F%9A%80');
+        const parsed = spawnSync('bash', ['-c',
+            `source <(sed -n '/^expand_tilde()/,/^}/p; /^parse_ssh()/,/^}/p' setup-gpu-peer.sh); `
+            + `parse_ssh ssh -i "/tmp/my keys/id ed25519" root@1.2.3.4; printf '%s|%s' "$SSH_KEY" "$SSH_DEST"`],
+            { encoding: 'utf8' });
+        eq('Issue #53: parse_ssh preserves spaces in -i key path when passed "$@"',
+            parsed.stdout, '/tmp/my keys/id ed25519|root@1.2.3.4');
+    }
+
+    // 6. Issue #47.7 & #53.10: CSP enforcement, externalized styles/scripts, and Caddyfile.dev ::1.
+    {
+        const caddy = readFileSync('Caddyfile', 'utf8');
+        const caddyDev = readFileSync('Caddyfile.dev', 'utf8');
+        const createHtml = readFileSync('web/create.html', 'utf8');
+        const chatHtml = readFileSync('web/chat.html', 'utf8');
+        ok('Issue #47: Caddyfile enforces Content-Security-Policy (not Report-Only)',
+            caddy.includes('Content-Security-Policy "') && !caddy.includes('Content-Security-Policy-Report-Only'));
+        ok('Issue #47: web/create.html has no inline <style> or style= attributes',
+            !/<style\b/i.test(createHtml) && !/\bstyle="/i.test(createHtml) && createHtml.includes('./create.css'));
+        ok('Issue #47: web/chat.html has no inline <script> body',
+            /<script type="module" src="\.\/chat-start\.js"><\/script>/.test(chatHtml)
+            && !/<script[^>]*>\s*import\b/.test(chatHtml));
+        ok('Issue #53: Caddyfile.dev excludes ::1 from @remote',
+            /@remote\s+not\s+host\s+localhost\s+127\.0\.0\.1\s+::1\b/.test(caddyDev));
+    }
+
+    // 7. Issue #53.7: create.js handles n_pos < 4096, ownerless HF IDs, and rest===0 && each===0.
+    {
+        const createSrc = readFileSync('web/create.js', 'utf8');
+        ok('Issue #53: create.js guards rest === 0 before dividing by each in renderLend()',
+            createSrc.includes('const people = rest === 0 ? 0 : Math.ceil(rest / each);'));
+        ok('Issue #53: create.js handles man.n_pos < 4096 in sizesOf()',
+            createSrc.includes('const offered = ctxList.length ? ctxList : (man.n_pos > 0 ? [man.n_pos] : [CONTEXTS[0]]);'));
+        ok('Issue #53: create.js handles ownerless HF IDs without rendering /undefined',
+            createSrc.includes("const slash = r.id.indexOf('/');") && !createSrc.includes("const [owner, name] = r.id.split('/');"));
+    }
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

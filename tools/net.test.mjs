@@ -3018,6 +3018,72 @@ console.log('\nBucket 09: fragment hardening, reconnect, lifecycle, send safety,
         globalThis.addEventListener = prevAdd;
         globalThis.removeEventListener = prevRem;
     }
+
+    // --- Issue #53: signal-room.js cap sanitization, grow unfilled-gap guard, and signal-server.js env parsing ---
+    console.log('\nIssue #53: signal-room cap sanitization, grow gap guard, and signal-server blank env vars');
+    {
+        const { Room } = await import('../signal-room.js');
+        const makeWs = () => ({ readyState: 1, sent: [], send(s) { this.sent.push(JSON.parse(s)); }, close() {} });
+        const room = new Room({ positions: 10, head: 9, minBlocks: 2, log: () => {} });
+
+        const ws1 = makeWs();
+        const id1 = 1;
+        room.add(id1, ws1);
+        for (const [label, badCap, wantCap] of [
+            ['negative cap clamps to 0', -5, 0],
+            ['Infinity cap clamps to 0', Infinity, 0],
+            ['NaN cap clamps to 0', 'abc', 0],
+            ['float cap floors to integer', 3.9, 3],
+            ['oversized cap clamps to positions', 999, 10],
+        ]) {
+            room.handle(id1, { type: 'capacity', cap: badCap });
+            eq(`signal-room ${label}`, room.peers.get(id1).cap, wantCap);
+        }
+
+        // Grow must be rejected if a ready peer still has an unfilled gap (me.have < me.hi).
+        const ws2 = makeWs();
+        const id2 = 2;
+        room.add(id2, ws2);
+        room.handle(id2, { type: 'capacity', cap: 4, lo: 0, hi: 4 });
+        room.handle(id2, { type: 'have', have: 2 });
+        room.handle(id2, { type: 'ready' });
+        eq('peer 2 is ready with unfilled gap (have=2 < hi=4)',
+            [room.peers.get(id2).ready, room.peers.get(id2).have, room.peers.get(id2).hi], [true, 2, 4]);
+        room.handle(id2, { type: 'grow', lo: 0, hi: 5 });
+        eq('grow rejected while peer still has unfilled gap (have < hi)',
+            [room.peers.get(id2).have, room.peers.get(id2).hi], [2, 4]);
+        // Once have === hi, grow is accepted.
+        room.handle(id2, { type: 'have', have: 4 });
+        room.handle(id2, { type: 'grow', lo: 0, hi: 5 });
+        eq('grow accepted once have === hi',
+            [room.peers.get(id2).have, room.peers.get(id2).hi], [5, 5]);
+        room.remove(id1);
+        room.remove(id2);
+
+        // Spawn signal-server.js briefly with N_LAYER="" and MAX_PEOPLE="" to confirm blank envs don't corrupt defaults.
+        const { spawn } = await import('node:child_process');
+        const srv = spawn(process.execPath, ['signal-server.js'], {
+            env: { ...process.env, PORT: '0', N_LAYER: '', MAX_PEOPLE: '' },
+            stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let srvOut = '';
+        await new Promise((resolve) => {
+            const onData = (d) => {
+                srvOut += d.toString();
+                if (/listening on|ready/i.test(srvOut) || srvOut.includes('blocks')) resolve();
+            };
+            srv.stdout.on('data', onData);
+            srv.stderr.on('data', onData);
+            setTimeout(resolve, 1500);
+        });
+        srv.kill('SIGTERM');
+        await new Promise((resolve) => srv.once('exit', resolve));
+        ok('signal-server with N_LAYER="" does not start with 0 blocks',
+            !/\b0 blocks\b/.test(srvOut) && !/\bpositions\s*=\s*2\b/.test(srvOut), srvOut.trim());
+        const srvSrc = (await import('node:fs')).readFileSync('signal-server.js', 'utf8');
+        ok('signal-server treats empty MAX_PEOPLE="" as default 16 (not Infinity)',
+            srvSrc.includes("!process.env.MAX_PEOPLE?.trim() ? 16 : limit(process.env.MAX_PEOPLE)"));
+    }
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

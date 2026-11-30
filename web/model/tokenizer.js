@@ -404,6 +404,49 @@ export async function decode(ids, opts) {
     return decodeSync(ids, await load(), opts);
 }
 
+// Incremental O(1)-per-token UTF-8 stream decoder. Buffers incomplete trailing
+// multi-byte UTF-8 sequences inside a per-stream TextDecoder so callers never
+// re-decode the entire token prefix on every generated token.
+export async function createStreamDecoder({ skipSpecial = false } = {}) {
+    const c = await load();
+    const dec = new TextDecoder('utf-8', { fatal: false });
+    let text = '';
+    let pending = false;
+
+    return {
+        push(id) {
+            const added = c.addedById.get(id);
+            if (added) {
+                let delta = '';
+                if (pending) {
+                    delta += dec.decode();
+                    pending = false;
+                }
+                if (!skipSpecial || !added.special) delta += added.content;
+                text += delta;
+                return delta;
+            }
+            const t = c.idToToken[id];
+            if (t === undefined) throw new Error(`unknown id ${id}`);
+            const chars = Array.from(t);
+            const bytes = new Uint8Array(chars.length);
+            for (let i = 0; i < chars.length; i++) bytes[i] = c.byteDecoder.get(chars[i]) ?? 0;
+            pending = true;
+            const delta = dec.decode(bytes, { stream: true });
+            text += delta;
+            return delta;
+        },
+        flush() {
+            if (!pending) return '';
+            pending = false;
+            const delta = dec.decode();
+            text += delta;
+            return delta;
+        },
+        get text() { return text; },
+    };
+}
+
 // Round-trips the fixtures in oracle/<slug>/tokenizer_cases.json (ids from the
 // HF tokenizer). The slug is the last path segment of the loaded checkpoint's
 // URL, unless `casesUrl` is given. Returns { rows, ok }.

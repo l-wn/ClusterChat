@@ -59,7 +59,14 @@ export function makeLender(engine, { log = () => {}, onChange = () => {}, downlo
                 }[d.code];
                 if (said) log(said(), { error: /^gpu-(lost|error)$/.test(d.code) });
                 if (/^(whole|limit|ceiling|grow-stopped)$/.test(d.code)) { state.progress = null; state.fraction = null; }
-                if (d.code === 'gpu-lost') state.phase = 'failed';
+                if (d.code === 'gpu-lost') {
+                    clearInterval(timer);
+                    timer = null;
+                    state.progress = null;
+                    state.fraction = null;
+                    state.phase = 'failed';
+                    state.note = d.cause?.message ?? d.text;
+                }
                 onChange();
             } else if (type === 'grow') {
                 log(`grew to ${size(engine.vramBytes)}`);
@@ -99,7 +106,7 @@ export function makeLender(engine, { log = () => {}, onChange = () => {}, downlo
 
         setLimit(bytes) { engine.setVramLimit(bytes); onChange(); },
 
-        stop() { clearInterval(timer); state.phase = 'off'; },
+        stop() { clearInterval(timer); timer = null; state.phase = 'off'; },
 
         // What the status line and /clusterchat show.
         get stats() {

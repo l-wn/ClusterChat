@@ -334,9 +334,14 @@ export function install(post) {
                                              platform });
             track(engine.conversation);
             // `weightsUrl` goes back because the page tokenizes too — see
-            // web/serve-client.js's connect().
+            // web/serve-client.js's connect(). `notice`/`warnings`/`chatTemplate`
+            // come from the source already opened here, so the main thread never
+            // opens it a second time.
             return { manifest: r.manifest, canPrompt: r.canPrompt,
-                     weightsUrl: engine.baseUrl ?? null };
+                     weightsUrl: engine.baseUrl ?? null,
+                     notice: r.notice ?? null,
+                     warnings: r.warnings ?? [],
+                     chatTemplate: r.chatTemplate ?? null };
         },
 
         async serve(args) {
@@ -407,9 +412,16 @@ export function install(post) {
                 for (;;) {
                     const { value, done } = await it.next();
                     if (done || g.returning) break;
-                    // ctxLen is read per token by the page (peer.js's token
-                    // counter), so it rides along rather than forcing a snapshot.
-                    post({ t: 'tok', id, chunk: value, ctxLen: engine.ctxLen });
+                    // Send only the text delta across postMessage so IPC bytes
+                    // stay O(N) over a reply rather than cloning the cumulative
+                    // string on every token. ctxLen rides along for the counter.
+                    post({
+                        t: 'tok', id,
+                        delta: value.delta,
+                        tokenId: value.tokenId,
+                        trace: value.trace,
+                        ctxLen: engine.ctxLen,
+                    });
                 }
                 if (!g.returning) post({ t: 'gend', id, ok: true, snap: snap() });
             } catch (err) {

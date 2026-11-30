@@ -20,6 +20,20 @@ export const VERSION = 1;
 export const FORMAT = 'chattorrent-chats';
 export const TITLE_MAX = 60;
 
+// Thrown by store.save() when another tab modified or deleted the record since
+// it was last read (`reason`: 'stale' | 'deleted', `current`: latest record or null).
+export class ConflictError extends Error {
+    constructor(reason, current = null) {
+        super(reason === 'deleted'
+            ? 'that chat was deleted in another tab'
+            : 'that chat was updated in another tab');
+        this.name = 'ConflictError';
+        this.code = 'CONFLICT';
+        this.reason = reason;
+        this.current = current;
+    }
+}
+
 // --- Records ---
 
 // A chat's title in the list: its first user message on one line, truncated.
@@ -68,10 +82,25 @@ export function groupByDay(recs, now = Date.now()) {
 export function memoryBackend() {
     const recs = new Map();
     return {
+        atomicPut: true,
         async list(mesh) { return [...recs.values()].filter((r) => r.mesh === mesh).map((r) => structuredClone(r)); },
         async get(id) { return recs.has(id) ? structuredClone(recs.get(id)) : null; },
-        async put(rec) { recs.set(rec.id, structuredClone(rec)); },
+        async put(rec, expectedRev) {
+            if (expectedRev !== undefined) {
+                const existing = recs.get(rec.id) ?? null;
+                if (expectedRev === 0) {
+                    if (existing) throw new ConflictError('stale', structuredClone(existing));
+                } else {
+                    if (!existing) throw new ConflictError('deleted', null);
+                    if ((existing.rev ?? 0) !== expectedRev) {
+                        throw new ConflictError('stale', structuredClone(existing));
+                    }
+                }
+            }
+            recs.set(rec.id, structuredClone(rec));
+        },
         async delete(id) { recs.delete(id); },
+        async deleteMany(ids) { for (const id of ids) recs.delete(id); },
         async countNot(mesh) { return [...recs.values()].filter((r) => r.mesh !== mesh).length; },
     };
 }
@@ -82,22 +111,85 @@ const done = (req) => new Promise((resolve, reject) => {
 });
 
 export function idbBackend(name = DB) {
-    const db = new Promise((resolve, reject) => {
-        const req = indexedDB.open(name, 1);
-        req.onupgradeneeded = () => {
-            const store = req.result.createObjectStore(STORE, { keyPath: 'id' });
-            store.createIndex('mesh', 'mesh');
-        };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-        req.onblocked = () => reject(new Error('chat storage is blocked by another tab'));
-    });
-    const store = async (mode) => (await db).transaction(STORE, mode).objectStore(STORE);
+    let db = null;
+    const openDb = () => {
+        if (!db) {
+            const p = new Promise((resolve, reject) => {
+                const req = indexedDB.open(name, 1);
+                req.onupgradeneeded = () => {
+                    const store = req.result.createObjectStore(STORE, { keyPath: 'id' });
+                    store.createIndex('mesh', 'mesh');
+                };
+                req.onsuccess = () => {
+                    const conn = req.result;
+                    conn.onversionchange = () => {
+                        if (db === p) db = null;
+                        conn.close();
+                    };
+                    conn.onclose = () => {
+                        if (db === p) db = null;
+                    };
+                    resolve(conn);
+                };
+                req.onerror = () => {
+                    if (db === p) db = null;
+                    reject(req.error);
+                };
+                req.onblocked = () => {
+                    if (db === p) db = null;
+                    reject(new Error('chat storage is blocked by another tab'));
+                };
+            });
+            db = p;
+        }
+        return db;
+    };
+    const store = async (mode) => (await openDb()).transaction(STORE, mode).objectStore(STORE);
     return {
+        atomicPut: true,
         async list(mesh) { return done((await store('readonly')).index('mesh').getAll(mesh)); },
         async get(id) { return (await done((await store('readonly')).get(id))) ?? null; },
-        async put(rec) { await done((await store('readwrite')).put(rec)); },
+        async put(rec, expectedRev) {
+            const conn = await openDb();
+            return new Promise((resolve, reject) => {
+                const tx = conn.transaction(STORE, 'readwrite');
+                const s = tx.objectStore(STORE);
+                let conflict = null;
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(conflict ?? tx.error);
+                tx.onabort = () => reject(conflict ?? tx.error ?? new Error('transaction aborted'));
+                if (expectedRev === undefined) {
+                    s.put(rec);
+                    return;
+                }
+                const getReq = s.get(rec.id);
+                getReq.onsuccess = () => {
+                    const existing = getReq.result ?? null;
+                    const mismatch = expectedRev === 0
+                        ? existing != null
+                        : (!existing || (existing.rev ?? 0) !== expectedRev);
+                    if (mismatch) {
+                        conflict = new ConflictError(existing ? 'stale' : 'deleted', existing);
+                        tx.abort();
+                        return;
+                    }
+                    s.put(rec);
+                };
+            });
+        },
         async delete(id) { await done((await store('readwrite')).delete(id)); },
+        async deleteMany(ids) {
+            if (!ids.length) return;
+            const conn = await openDb();
+            return new Promise((resolve, reject) => {
+                const tx = conn.transaction(STORE, 'readwrite');
+                const s = tx.objectStore(STORE);
+                for (const id of ids) s.delete(id);
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+                tx.onabort = () => reject(tx.error ?? new Error('transaction aborted'));
+            });
+        },
         async countNot(mesh) {
             const s = await store('readonly');
             const [all, mine] = await Promise.all([done(s.count()), done(s.index('mesh').count(mesh))]);
@@ -142,16 +234,33 @@ export function openHistory({ mesh, backend = idbBackend(), channel = null,
             return mine(rec) ? rec : null;
         },
 
-        // Sets `updated` and `rev` on `rec` itself, so the caller's copy
-        // matches what was stored.
+        // Sets `updated` and `rev` on `rec` itself once persisted, so the
+        // caller's copy matches what was stored. Enforces optimistic
+        // concurrency against `rec.rev`: a stale revision or a record deleted
+        // in another tab rejects with ConflictError instead of clobbering or
+        // resurrecting it.
         async save(rec) {
             if (!mine(rec)) throw new Error(`that chat belongs to another cluster (${rec?.mesh})`);
-            if (rec.title === '') {
-                rec.title = titleFrom(rec.messages.find((m) => m.role === 'user')?.text);
+            const expectedRev = rec.rev ?? 0;
+            const title = rec.title === ''
+                ? titleFrom(rec.messages.find((m) => m.role === 'user')?.text)
+                : rec.title;
+            const next = { ...rec, title, updated: now(), rev: expectedRev + 1 };
+            if (backend.atomicPut) {
+                await backend.put(next, expectedRev);
+            } else {
+                const existing = await backend.get(rec.id);
+                if (expectedRev === 0) {
+                    if (existing) throw new ConflictError('stale', existing);
+                } else {
+                    if (!existing) throw new ConflictError('deleted', null);
+                    if ((existing.rev ?? 0) !== expectedRev) throw new ConflictError('stale', existing);
+                }
+                await backend.put(next);
             }
-            rec.updated = now();
-            rec.rev = (rec.rev ?? 0) + 1;
-            await backend.put(rec);
+            rec.title = next.title;
+            rec.updated = next.updated;
+            rec.rev = next.rev;
             announce(rec.id, rec.rev, 'put');
             // Requested once, on the first save. If refused, the browser may
             // evict the chats under storage pressure.
@@ -173,11 +282,17 @@ export function openHistory({ mesh, backend = idbBackend(), channel = null,
             return true;
         },
 
-        // Delete this mesh's chats. Returns how many were deleted.
+        // Delete this mesh's chats in one atomic transaction when supported.
+        // Returns how many were deleted.
         async forgetAll() {
             const recs = await this.list();
-            for (const r of recs) await backend.delete(r.id);
-            if (recs.length) announce(null, null, 'clear');
+            if (!recs.length) return 0;
+            if (typeof backend.deleteMany === 'function') {
+                await backend.deleteMany(recs.map((r) => r.id));
+            } else {
+                for (const r of recs) await backend.delete(r.id);
+            }
+            announce(null, null, 'clear');
             return recs.length;
         },
 
