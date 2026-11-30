@@ -2400,5 +2400,457 @@ console.log('\n#specSlot and #snapSlot handle concurrent growth during async pop
         staleSnapBufs.length > 0 && staleSnapBufs.every((b) => tr2.destroyed.has(b)));
 }
 
+console.log('\nBucket 06: PLE speculative replay, forwardIds readback, conv1d/QSA, dynamic uniforms, and WGSL guards');
+{
+    const K = await import('../web/model/kernels.js');
+    const M = await import('../web/model/model.js');
+    const G = await import('../web/model/generate.js');
+    const { makeGpuProf } = await import('../web/model/gpuprof.js');
+    const { SPEC_COLS, rowWidth } = await import('../web/split.js');
+
+    // --- Issue #10: PLE replay layer allocation, snapshot/restore order, and cleanup ---
+    {
+        const pleTypes = ['linear_attention', 'linear_attention', 'full_attention',
+                          'linear_attention', 'full_attention', 'full_attention'];
+        const DP = {
+            ...DH,
+            layer_types: pleTypes,
+            ple: { layer: 0, conv_kernel: 4, dilation: 2, embed_dim: 4, ngram_size: 2, heads_per_ngram: 1 },
+        };
+        const pleTensors = {
+            ple_key: marker('ple_key'), ple_norm_key: marker('ple_norm_key'),
+            ple_value: marker('ple_value'), ple_norm_query: marker('ple_norm_query'),
+            ple_norm_conv: marker('ple_norm_conv'), ple_conv: marker('ple_conv'),
+        };
+        const plePiece = (p) => {
+            if (p === 0 || p === N - 1) return pieceFor(p);
+            const b = p - 1;
+            const kind = pleTypes[b];
+            if (kind === 'linear_attention') {
+                const base = hybridPieceFor(1);
+                return b === 0 ? { ...base, ...pleTensors } : base;
+            }
+            return { kind, ...pieceFor(2) };
+        };
+        const pleWeights = (lo, hi) => {
+            const w = { layers: [] };
+            for (let p = Math.max(lo, 1); p < Math.min(hi, N - 1); p++) w.layers.push(plePiece(p));
+            if (lo === 0) w.wte = marker('wte');
+            if (hi === N) { w.norm = marker('norm'); w.lm_head = marker('head'); }
+            return w;
+        };
+
+        const destroyed = new Set();
+        const gpu = makeGpu();
+        const origCreate = gpu.device.createBuffer;
+        gpu.device.createBuffer = (desc) => {
+            const b = origCreate(desc);
+            const origDestroy = b.destroy;
+            b.destroy = () => { destroyed.add(b); origDestroy(); };
+            return b;
+        };
+
+        // Runner holding PLE layer 0: verify allocates pleRing & pleGn in replay slot and counts exact bytes.
+        const r = new Runner(gpu.device, DP, pleWeights(0, 3),
+            { lo: 0, hi: 3, nMax: 16, tMax: 8, slots: 2, sessions: 2, pageTokens: 4, idleMs: 0 });
+        const pleData = (n) => new Float32Array(n * DP.ple.embed_dim);
+        await r.run({ k: 'job', s: 'p1', pos: 0, past: 0, n: 2, ids: [1, 2], drafts: [2], opts: {} },
+                    null, undefined, pleData(2));
+        const slot = r.specLive.get('p1');
+        ok('PLE spec slot layer 0 has pleRing and pleGn', !!slot?.layers[0]?.pleRing && !!slot?.layers[0]?.pleGn);
+        ok('non-PLE linear layer 1 replay omits pleRing', !slot?.layers[1]?.pleRing);
+        eq('PLE spec slot bytes include pleRing and pleGn',
+            slot.bytes, replayLayerBytes(DP, SPEC_COLS, true) + replayLayerBytes(DP, SPEC_COLS, false));
+
+        // Release slot and shrink/grow: verify pleRing and pleGn are destroyed without leaking.
+        const rp0 = slot.layers[0];
+        await r.release('p1');
+        r.growRight();
+        ok('growRight destroyed free PLE replay slot pleRing and pleGn',
+            destroyed.has(rp0.pleRing) && destroyed.has(rp0.pleGn));
+
+        // Direct block() call: verify restorePleSpec runs BEFORE causal_conv1d and snapPleSpec runs on verify.
+        const dispatches = [];
+        const gpu2 = makeGpu();
+        const origEnc = gpu2.device.createCommandEncoder;
+        gpu2.device.createCommandEncoder = (desc) => {
+            const e = origEnc(desc);
+            const origBegin = e.beginComputePass;
+            e.beginComputePass = (pdesc) => {
+                const p = origBegin(pdesc);
+                let lastBufs = null;
+                return {
+                    ...p,
+                    setBindGroup(i, g) { lastBufs = g.__bufs; return p.setBindGroup(i, g); },
+                    dispatchWorkgroups(x, y, z) { dispatches.push({ bufs: lastBufs, x, y, z }); return p.dispatchWorkgroups(x, y, z); },
+                };
+            };
+            return e;
+        };
+        const origBG = gpu2.device.createBindGroup;
+        gpu2.device.createBindGroup = (desc) => {
+            const bg = origBG(desc);
+            bg.__bufs = desc.entries.map((e) => e.resource?.buffer);
+            return bg;
+        };
+
+        const s = M.makeScratch(gpu2.device, DP, 8, 16);
+        const rc = M.makeRecurrentState(gpu2.device, DP, true);
+        const rp = M.makeReplayLayer(gpu2.device, DP, SPEC_COLS, true);
+        const w = pleWeights(0, 3);
+        const cache = { recurrent: [rc, null] };
+
+        // Reject keep=1 + snap=true on same job: restorePleSpec must copy rp.pleRing -> rc.pleRing and
+        // replay rp.pleGn into rc.pleRing BEFORE snapPleSpec copies rc.pleRing -> rp.pleRing and BEFORE ple_conv.
+        dispatches.length = 0;
+        const enc = gpu2.device.createCommandEncoder();
+        K.withPass(enc, (pass) => M.block(gpu2.device, pass, DP, w, 0, cache, s, 2, 0,
+            { replay: [rp], keep: 1, snap: true }));
+        const idxRestoreRing = dispatches.findIndex((d) => d.bufs?.[0] === rp.pleRing && d.bufs?.[1] === rc.pleRing);
+        const idxReplayGn = dispatches.findIndex((d) => d.bufs?.[0] === rc.pleRing && d.bufs?.[1] === rp.pleGn);
+        const idxSnapRing = dispatches.findIndex((d) => d.bufs?.[0] === rc.pleRing && d.bufs?.[1] === rp.pleRing);
+        const idxSnapGn = dispatches.findIndex((d) => d.bufs?.[0] === s.pleGn && d.bufs?.[1] === rp.pleGn);
+        const idxPleConv = dispatches.findIndex((d) => d.bufs?.[1] === w.layers[0].ple_conv);
+        ok('PLE restore runs before replay, snap, and causal_conv1d',
+            idxRestoreRing >= 0 && idxReplayGn > idxRestoreRing && idxSnapRing > idxReplayGn
+            && idxSnapGn > idxSnapRing && idxPleConv > idxSnapGn,
+            `indices: restore=${idxRestoreRing} replay=${idxReplayGn} snap=${idxSnapRing} snapGn=${idxSnapGn} conv=${idxPleConv}`);
+
+        // Missing pleRing on replay layer throws loudly instead of silently corrupting.
+        const badRp = M.makeReplayLayer(gpu2.device, DP, SPEC_COLS, false);
+        let threw = false;
+        try {
+            const enc2 = gpu2.device.createCommandEncoder();
+            K.withPass(enc2, (pass) => M.block(gpu2.device, pass, DP, w, 0, cache, s, 2, 0,
+                { replay: [badRp], snap: true }));
+        } catch (e) { threw = /pleRing/.test(e.message); }
+        ok('pleInject throws when replay layer lacks pleRing', threw);
+    }
+
+    // --- Issue #13: forwardIds exact slice, bounds validation, try/finally unmap, readF32 ---
+    {
+        const gpu = makeGpu();
+        const w = weightsFor(0, N);
+        const cache = M.makeCache(gpu.device, D, 32);
+        // hidden=8, T_max=8 -> T_max*RW = 64 > vocab=33 -> s.readback is oversized (256 B > 132 B).
+        const s = M.makeScratch(gpu.device, D, 8, 32);
+        ok('s.readback is larger than one logits row', s.readback.size > D.vocab * K.F32);
+
+        const got = await G.forwardIds(gpu.device, D, w, cache, s, [1, 2], 0);
+        eq('forwardIds slices exact d.vocab floats from oversized s.readback', got.length, D.vocab);
+
+        // Bounds checks on empty and oversized ids.
+        let emptyErr = null, bigErr = null, genEmptyErr = null;
+        try { await G.forwardIds(gpu.device, D, w, cache, s, [], 0); } catch (e) { emptyErr = e; }
+        try { await G.forwardIds(gpu.device, D, w, cache, s, new Array(9).fill(1), 0); } catch (e) { bigErr = e; }
+        try { await G.generate(gpu.device, D, w, cache, s, []); } catch (e) { genEmptyErr = e; }
+        ok('forwardIds rejects empty ids with RangeError', emptyErr instanceof RangeError);
+        ok('forwardIds rejects ids.length > s.ids capacity with RangeError', bigErr instanceof RangeError);
+        ok('generate rejects empty promptIds with RangeError', genEmptyErr instanceof RangeError);
+
+        // try/finally unmap on forwardIds when getMappedRange throws.
+        let unmapped = 0;
+        const origGet = s.readback.getMappedRange;
+        const origUnmap = s.readback.unmap;
+        s.readback.getMappedRange = () => { throw new Error('boom'); };
+        s.readback.unmap = () => { unmapped++; origUnmap.call(s.readback); };
+        let mapThrew = false;
+        try { await G.forwardIds(gpu.device, D, w, cache, s, [1], 0); } catch { mapThrew = true; }
+        s.readback.getMappedRange = origGet;
+        s.readback.unmap = origUnmap;
+        ok('forwardIds unmaps s.readback in finally on exception', mapThrew && unmapped === 1);
+
+        // readF32: byteLength === 0 and try/finally unmap + destroy on throw.
+        eq('readF32(0) returns empty Float32Array', (await K.readF32(gpu.device, s.x, 0)).length, 0);
+        let rfUnmapped = 0, rfDestroyed = 0;
+        const origBuf = gpu.device.createBuffer;
+        gpu.device.createBuffer = (desc) => {
+            const b = origBuf(desc);
+            b.getMappedRange = () => { throw new Error('readF32 boom'); };
+            b.unmap = () => { rfUnmapped++; };
+            const d0 = b.destroy;
+            b.destroy = () => { rfDestroyed++; d0(); };
+            return b;
+        };
+        let rfThrew = false;
+        try { await K.readF32(gpu.device, s.x, 16); } catch { rfThrew = true; }
+        gpu.device.createBuffer = origBuf;
+        ok('readF32 unmaps and destroys staging buffer in finally on exception',
+            rfThrew && rfUnmapped === 1 && rfDestroyed === 1);
+    }
+
+    // --- Issue #23: causalConv1d hasHist indexing & qsaIndex rot_dim fallback ---
+    {
+        const histSrc = K.causalConv1dSrc(true, 1);
+        const noHistSrc = K.causalConv1dSrc(false, 1);
+        ok('causalConv1dSrc(true) indexes x relative to t, not u.T_past + t',
+            histSrc.includes('let rel = i32(t)') && !histSrc.includes('u.T_past + t'));
+        ok('causalConv1dSrc(false) retains absolute u.T_past + t indexing',
+            noHistSrc.includes('i32(u.T_past + t)'));
+
+        for (const badRot of [undefined, 0, -2, 3, 18]) {
+            let pThrew = false, kThrew = false;
+            try { K.qsaPrepSrc(16, 2, badRot, 1e-6); } catch (e) { pThrew = e instanceof RangeError; }
+            try { K.qsaPoolSrc(16, 4, badRot, 1e-6); } catch (e) { kThrew = e instanceof RangeError; }
+            ok(`qsaPrepSrc/qsaPoolSrc reject invalid ROT=${badRot}`, pThrew && kThrew);
+        }
+
+        // qsaIndex succeeds when d.rot_dim is undefined (falls back to d.head_dim).
+        const gpu = makeGpu();
+        const dqNoRot = {
+            ...D, n_layer: 1, layer_types: ['indexed_attention'],
+            indexer: { nHeads: 1, headDim: 8, budget: 8, ratio: 4, blockTopk: 2 },
+        };
+        delete dqNoRot.rot_dim;
+        const w = { layers: [{
+            kind: 'indexed_attention', ...weightsFor(0, N).layers[0],
+            indexer_qk_proj: marker('ix_proj'), indexer_q_norm: marker('ix_qn'), indexer_k_norm: marker('ix_kn'),
+        }] };
+        const cache = M.makeCache(gpu.device, dqNoRot, 16, 1, 0);
+        const s = M.makeScratch(gpu.device, dqNoRot, 4, 16);
+        const enc = gpu.device.createCommandEncoder();
+        K.withPass(enc, (pass) => M.block(gpu.device, pass, dqNoRot, w, 0, cache, s, 2, 0));
+        ok('qsaIndex runs cleanly when d.rot_dim is undefined', true);
+    }
+
+    // --- Issue #27: Dynamic uniform ring, static bind groups, decode axes, tiled 64x64, buffer retirement ---
+    {
+        const gpu = makeGpu();
+        const dev = gpu.device;
+        const bglSpecs = [];
+        const dynCalls = [];
+        const wgCalls = [];
+        const destroyedBufs = new Set();
+        const origCreate = dev.createBuffer;
+        dev.createBuffer = (desc) => {
+            const b = origCreate(desc);
+            const d0 = b.destroy;
+            b.destroy = () => { destroyedBufs.add(b); d0(); };
+            return b;
+        };
+        dev.createBindGroupLayout = (desc) => { bglSpecs.push(desc); return { desc }; };
+        dev.createPipelineLayout = (desc) => ({ desc });
+        const origEnc = dev.createCommandEncoder;
+        dev.createCommandEncoder = (desc) => {
+            const e = origEnc(desc);
+            const origBegin = e.beginComputePass;
+            e.beginComputePass = (pdesc) => {
+                const p = origBegin(pdesc);
+                return {
+                    ...p,
+                    setBindGroup(i, g, offsets) { dynCalls.push(offsets ?? null); return p.setBindGroup(i, g); },
+                    dispatchWorkgroups(x, y, z) { wgCalls.push([x, y, z]); return p.dispatchWorkgroups(x, y, z); },
+                };
+            };
+            return e;
+        };
+
+        const Q = K.makeStorage(dev, 64 * 4);
+        const KV = K.makeStorage(dev, 4096 * 4);
+        const SC = K.makeStorage(dev, 4096 * 4);
+        const OUT = K.makeStorage(dev, 64 * 4);
+        const BIAS = K.makeStorage(dev, 64 * 4);
+
+        // Step 1 builds bind groups; steps 2..6 with changing T_past/T_act must build ZERO new bind groups!
+        const runDecode = (past) => {
+            const enc = dev.createCommandEncoder();
+            K.withPass(enc, (pass) => {
+                K.storeKV(dev, pass, Q, KV, 1, past, 256, 1, 16, { theta: 1e4, rotDim: 16 });
+                K.rope(dev, pass, Q, 2, 1, 16, past, 1, 0, 1e4, undefined, 16);
+                K.qkScoresGQA(dev, pass, Q, KV, SC, 1, past + 1, 256, 16, 2, 2);
+                K.kBiasScores(dev, pass, Q, BIAS, SC, 1, past + 1, 16, 2, 2, { theta: 1e4, rotDim: 16 });
+                K.causalSoftmax(dev, pass, SC, 1, past + 1, past, 2);
+                K.attnAVGQA(dev, pass, SC, KV, OUT, 1, past + 1, 256, 16, 2, 2);
+            });
+        };
+        runDecode(10);
+        const builtAfter1 = K.counters().bindGroupsBuilt;
+        for (let p = 11; p <= 20; p++) runDecode(p);
+        const builtAfter20 = K.counters().bindGroupsBuilt;
+        eq('bindGroupsBuilt stays static across decode steps with dynamic uniforms',
+            builtAfter20, builtAfter1);
+        ok('dynamic uniform layouts use hasDynamicOffset: true',
+            bglSpecs.some((s) => s.entries.some((e) => e.buffer?.hasDynamicOffset === true)));
+        ok('setBindGroup receives dynamic offset arrays',
+            dynCalls.some((o) => Array.isArray(o) && o.length === 1 && o[0] % 256 === 0));
+
+        // Check decode dispatch geometry: qk_scores(T_new=1, T_act=200) -> (ceil(200/64)=4, 1, 2),
+        // attn_av(T_new=1, D=64, nHeads=4) -> (ceil(64/16)=4, 1, 4).
+        wgCalls.length = 0;
+        const encG = dev.createCommandEncoder();
+        K.withPass(encG, (pass) => {
+            K.qkScoresGQA(dev, pass, Q, KV, SC, 1, 200, 256, 64, 2, 2);
+            K.attnAVGQA(dev, pass, SC, KV, OUT, 1, 200, 256, 64, 4, 2);
+            K.matmulNobias(dev, pass, Q, KV, OUT, 70, 64, 130);
+        });
+        eq('qkScoresGQA decode dispatches (ceil(T_act/64), 1, nHeads)', wgCalls[0], [4, 1, 2]);
+        eq('attnAVGQA dispatches (ceil(D/16), T_new, nHeads)', wgCalls[1], [4, 1, 4]);
+        eq('matmulNobias tiled dispatches (ceil(N/64), ceil(M/64), 1)', wgCalls[2], [3, 2, 1]);
+
+        // RoPE table resize retires and destroys the replaced buffer safely.
+        const tbl1 = K.ropeTable(dev, 8, 10000, 100);
+        const tbl2 = K.ropeTable(dev, 8, 10000, 300);
+        ok('ropeTable returns a new buffer on growth', tbl1 !== tbl2);
+        await new Promise((r) => setTimeout(r, 0));
+        ok('replaced ropeTable buffer is destroyed after work completes', destroyedBufs.has(tbl1));
+
+        // Uniform LRU eviction retires and destroys evicted buffers safely.
+        const firstU = K.uniform(dev, K.u4(999999, 0, 0, 0));
+        const limit = K.cacheStats(dev).uniformLimit;
+        for (let i = 1; i <= limit + 2; i++) K.uniform(dev, K.u4(999999, i, 0, 0));
+        await new Promise((r) => setTimeout(r, 0));
+        ok('evicted uniform buffer is destroyed after work completes', destroyedBufs.has(firstU));
+
+        // Dynamic uniform ring grows cleanly instead of wrapping inside one unsubmitted pass.
+        {
+            const gpuRing = makeGpu();
+            const rDev = gpuRing.device;
+            const ringWrites = new Map();
+            const ringDestroyed = new Set();
+            let ringBufs = [];
+            const origC = rDev.createBuffer;
+            rDev.createBuffer = (desc) => {
+                const b = origC(desc);
+                if (desc.size >= 2048 * 256) ringBufs.push(b);
+                const d0 = b.destroy;
+                b.destroy = () => { ringDestroyed.add(b); d0(); };
+                return b;
+            };
+            rDev.queue.writeBuffer = (buf, off) => {
+                const key = `${ringBufs.indexOf(buf)}:${off}`;
+                ringWrites.set(key, (ringWrites.get(key) ?? 0) + 1);
+            };
+            const sc = K.makeStorage(rDev, 64);
+            const encOver = rDev.createCommandEncoder();
+            // Record 2100 distinct T_past values inside ONE unsubmitted pass (> initial 2048 slots).
+            K.withPass(encOver, (pass) => {
+                for (let step = 0; step < 2100; step++) {
+                    K.causalSoftmax(rDev, pass, sc, 1, step + 1, step, 1);
+                }
+            });
+            const anyOverwrite = [...ringWrites.values()].some((count) => count > 1);
+            ok('dynUniform grows on >2048 unique slots in one pass without overwriting any slot',
+                ringBufs.length === 2 && ringBufs[1].size === ringBufs[0].size * 2 && !anyOverwrite);
+            await new Promise((r) => setTimeout(r, 0));
+            ok('outgrown dynUniform ring buffer is safely retired and destroyed',
+                ringDestroyed.has(ringBufs[0]) && !ringDestroyed.has(ringBufs[1]));
+
+            // If maxBufferSize forbids doubling, dynUniform throws RangeError instead of silently wrapping.
+            const gpuCap = makeGpu();
+            gpuCap.device.limits = { maxBufferSize: 2048 * 256 };
+            const sc2 = K.makeStorage(gpuCap.device, 64);
+            let capErr = null;
+            try {
+                const encCap = gpuCap.device.createCommandEncoder();
+                K.withPass(encCap, (pass) => {
+                    for (let step = 0; step < 2049; step++) {
+                        K.causalSoftmax(gpuCap.device, pass, sc2, 1, step + 1, step, 1);
+                    }
+                });
+            } catch (e) { capErr = e; }
+            ok('dynUniform throws RangeError if growth exceeds maxBufferSize', capErr instanceof RangeError);
+        }
+
+        // gpuprof level 2 forwards dynamic offsets cleanly through setBindGroup.
+        const profOffsets = [];
+        const devProf = {
+            ...dev,
+            features: new Set(),
+            createCommandEncoder: () => ({
+                beginComputePass: () => ({
+                    setPipeline() {},
+                    setBindGroup(_i, _g, offs) { profOffsets.push(offs); },
+                    dispatchWorkgroups() {},
+                    end() {},
+                }),
+                finish: () => ({}),
+            }),
+        };
+        const prof = makeGpuProf(devProf, 2);
+        const pEnc = devProf.createCommandEncoder();
+        K.withPass(pEnc, (pass) => K.causalSoftmax(devProf, pass, SC, 1, 16, 15, 2), 'prof', prof);
+        ok('gpuprof level 2 forwards dynamicOffsets to underlying setBindGroup',
+            profOffsets.length === 1 && Array.isArray(profOffsets[0]) && profOffsets[0].length === 1);
+    }
+
+    // --- Issue #42: checkDims MOE_EXPERTS_MAX, uploadQ8 padding, matmulNobias K%4, copyF32(0), 2D dispatches ---
+    {
+        const badMoe = { ...D, moe: { nExp: K.MOE_EXPERTS_MAX + 1, K: 2, inter: 16 } };
+        ok('checkDims rejects moe.nExp > MOE_EXPERTS_MAX',
+            M.checkDims(badMoe).some((p) => p.includes('MOE') || p.includes('nExp')));
+
+        // Load-time q8 K % 4 check in loader.js checkManifest.
+        const { checkManifest } = await import('../web/model/loader.js');
+        const badQ8Manifest = {
+            hidden: 6, n_layer: 1, n_head: 1, n_kv_head: 1, head_dim: 6, ffn: 8,
+            vocab: 16, n_pos: 32, dtype: 'q8', tied_lm_head: true,
+        };
+        ok('checkManifest rejects q8 tied lm_head with hidden % 4 !== 0 at load time',
+            checkManifest(badQ8Manifest).some((p) => p.includes('q8 tied lm_head')));
+
+        // uploadQ8 pads unaligned byte lengths to a multiple of 4 for writeBuffer.
+        const writeLens = [];
+        const gpu = makeGpu();
+        const origWrite = gpu.device.queue.writeBuffer;
+        gpu.device.queue.writeBuffer = (buf, off, data) => {
+            writeLens.push(data.byteLength);
+            return origWrite(buf, off, data);
+        };
+        const q8Unaligned = K.uploadQ8(gpu.device, new Uint8Array(5), new Float32Array(1), 32);
+        ok('uploadQ8 pads 5-byte data to 8 bytes (multiple of 4)', writeLens[0] === 8);
+
+        // matmulNobias throws RangeError on q8 weights when K % 4 !== 0.
+        let q8Err = null;
+        const encQ8 = gpu.device.createCommandEncoder();
+        try {
+            K.withPass(encQ8, (pass) => K.matmulNobias(gpu.device, pass, q8Unaligned, q8Unaligned, q8Unaligned, 1, 6, 4));
+        } catch (e) { q8Err = e; }
+        ok('matmulNobias throws RangeError on q8 when K % 4 !== 0', q8Err instanceof RangeError);
+
+        // Zero-length ops emit 0 dispatches (no NaN workgroups), and huge N stays <= 65535 per dimension.
+        const wg = [];
+        const origEnc = gpu.device.createCommandEncoder;
+        gpu.device.createCommandEncoder = () => ({
+            beginComputePass: () => ({
+                setPipeline() {}, setBindGroup() {}, end() {},
+                dispatchWorkgroups(x, y, z) { wg.push([x, y, z]); },
+            }),
+            finish: () => ({}),
+        });
+        const buf = K.makeStorage(gpu.device, 64);
+        const encZ = gpu.device.createCommandEncoder();
+        K.withPass(encZ, (pass) => {
+            K.copyF32(gpu.device, pass, buf, buf, 0);
+            K.addInplace(gpu.device, pass, buf, buf, 0);
+            K.roundF16(gpu.device, pass, buf, 0);
+            K.siluMul(gpu.device, pass, buf, buf, buf, 0);
+            K.sigmoidMul(gpu.device, pass, buf, buf, buf, 0);
+            K.zeroF32(gpu.device, pass, buf, 0);
+            K.addBias(gpu.device, pass, buf, buf, 0, 8);
+            K.hcWrite(gpu.device, pass, buf, buf, buf, 0, 8, 4);
+            K.hcExpand(gpu.device, pass, buf, buf, 0, 8, 4);
+            K.rmsnorm(gpu.device, pass, buf, buf, buf, 0, 8);
+        });
+        eq('zero-length ops record 0 dispatches (no NaN workgroups)', wg.length, 0);
+
+        // Huge N = 20_000_000 (78,125 workgroups > 65,535) and rmsnorm T = 70_000 (> 65,535).
+        const encBig = gpu.device.createCommandEncoder();
+        K.withPass(encBig, (pass) => {
+            K.addInplace(gpu.device, pass, buf, buf, 20_000_000);
+            K.roundF16(gpu.device, pass, buf, 20_000_000);
+            K.siluMul(gpu.device, pass, buf, buf, buf, 20_000_000);
+            K.sigmoidMul(gpu.device, pass, buf, buf, buf, 20_000_000);
+            K.zeroF32(gpu.device, pass, buf, 20_000_000);
+            K.addBias(gpu.device, pass, buf, buf, 4000, 5000);
+            K.hcWrite(gpu.device, pass, buf, buf, buf, 1024, 5120, 4);
+            K.hcExpand(gpu.device, pass, buf, buf, 1024, 5120, 4);
+            K.rmsnorm(gpu.device, pass, buf, buf, buf, 70_000, 128);
+        });
+        ok('all large elementwise and rmsnorm dispatches stay within 65,535 workgroups per dimension',
+            wg.length === 9 && wg.every(([x, y, z]) =>
+                Number.isInteger(x) && Number.isInteger(y) && x >= 1 && x <= 65535 && y >= 1 && y <= 65535 && z >= 1));
+    }
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

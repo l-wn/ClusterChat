@@ -118,9 +118,50 @@ console.log('\nclampSampling: a job cannot ask for more than LIMITS');
     eq('ban keeps only integer ids inside the vocabulary',
         clampSampling({ ban: [1, -1, 2.5, 8, 'x', 7] }, 8).ban, [1, 7]);
     eq('ban is capped', clampSampling({ ban: new Array(1e5).fill(0) }).ban.length, LIMITS.ban);
-    eq('pen drops malformed pairs', clampSampling({ pen: [[1, 2], [9, 1], [2, -1], 3, [3, 1]] }, 8).pen,
+    eq('pen drops malformed pairs and count === 0',
+        clampSampling({ pen: [[1, 2], [9, 1], [2, -1], [4, 0], 3, [3, 1]] }, 8).pen,
         [[1, 2], [3, 1]]);
-    eq('pen is capped', clampSampling({ pen: new Array(1e4).fill([1, 1]) }).pen.length, LIMITS.pen);
+    eq('pen deduplicates by token id keeping max count',
+        clampSampling({ pen: [[1, 2], [2, 3], [1, 5], [1, 1], [2, 2]] }, 8).pen,
+        [[1, 5], [2, 3]]);
+    eq('pen is capped',
+        clampSampling({ pen: Array.from({ length: 1e4 }, (_, i) => [i, 1]) }).pen.length, LIMITS.pen);
+    eq('tiny positive temp below 1e-6 clamps to greedy 0',
+        [clampSampling({ temp: 1e-39 }).temp, clampSampling({ temp: 5e-7 }).temp,
+         clampSampling({ temp: 1e-6 }).temp],
+        [0, 0, 1e-6]);
+
+    // Duplicate pen pairs must not bypass PEN_CAP = 1.5.
+    const dupPen = Array.from({ length: 64 }, () => [1, 100]);
+    eq('64 duplicate pen pairs cannot bypass PEN_CAP',
+        sampleFromLogitsRow(row([0, 5, 0, 0, 0, 0, 0, 0]), { pen: dupPen, freq: 0.4 }), 1);
+
+    // Tiny positive temp and small temp on large logits must not overflow to NaN / vocab - 1.
+    eq('temp=1e-39 falls back to greedy argmax (never vocab - 1)',
+        sampleFromLogitsRow(row([0, 10, 1, 0, 0, 0, 0, -5]), { temp: 1e-39 }), 1);
+    eq('candidatesFor treats temp=1e-39 as greedy (1 candidate)',
+        candidatesFor({ temp: 1e-39 }, 100), 1);
+    eq('temp=1e-6 on large logits does not overflow Float32 to vocab - 1',
+        sampleFromLogitsRow(row([1000, 999, 0, 0, 0, 0, 0, -10]), { temp: 1e-6 }), 0);
+
+    // Non-finite logits (NaN / Inf) must not poison topK or softmax, and +Infinity keeps its meaning.
+    eq('NaN logit does not break topK or force vocab - 1',
+        sampleFromLogitsRow(row([NaN, 5, 1, 0, 0, 0, 0, -2]), { temp: 0.7, topK: 1 }), 1);
+    eq('+Infinity logit wins over finite logits (not inverted to -Infinity)',
+        [sampleFromLogitsRow(row([NaN, Infinity, 3, 1, 0, 0, 0, 0]), { temp: 0 }),
+         sampleFromLogitsRow(row([NaN, Infinity, 3, 1, 0, 0, 0, 0]), { temp: 0.7, topK: 2 }),
+         sampleFromLogitsRow(row([NaN, Infinity, 3, 1, 0, 0, 0, 0]), { temp: 0.7 })],
+        [1, 1, 1]);
+    ok('multiple +Infinity logits sample only among +Infinity tokens without NaN',
+        [1, 3].includes(sampleFromLogitsRow(row([0, Infinity, 5, Infinity, 0, 0, 0, 0]), { temp: 1.0 })));
+    eq('all-NaN row skips banned token 0 and returns first unbanned token',
+        [sampleFromLogitsRow(row([NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN]), { temp: 0, ban: [0] }),
+         sampleFromLogitsRow(row([NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN]), { temp: 0.8, topK: 4, ban: [0, 1] })],
+        [1, 2]);
+    eq('all-NaN (unbanned) or literally-all-banned row returns token 0 cleanly',
+        [sampleFromLogitsRow(row([NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN]), { temp: 0.8, topK: 4 }),
+         sampleFromLogitsRow(row([1, 2, 3, 4, 5, 6, 7, 8]), { temp: 0.8, ban: [0, 1, 2, 3, 4, 5, 6, 7] })],
+        [0, 0]);
 
     // top-k is O(vocab · k), so an unbounded k would freeze a peer.
     const V = 150_000;

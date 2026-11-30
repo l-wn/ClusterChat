@@ -98,7 +98,7 @@ export function makeGpuProf(device, level) {
                 return {
                     prof: self,
                     setPipeline: (p) => real.setPipeline(p),
-                    setBindGroup: (i, g) => real.setBindGroup(i, g),
+                    setBindGroup: (i, g, ...r) => real.setBindGroup(i, g, ...r),
                     dispatchWorkgroups: (x, y, z) => real.dispatchWorkgroups(x, y, z),
                     end: () => real.end(),
                 };
@@ -114,7 +114,7 @@ export function makeGpuProf(device, level) {
                     cur = encoder.beginComputePass({ label, timestampWrites: writes() });
                     cur.setPipeline(p);
                 },
-                setBindGroup(i, g) { cur.setBindGroup(i, g); },
+                setBindGroup(i, g, ...r) { cur.setBindGroup(i, g, ...r); },
                 dispatchWorkgroups(x, y, z) { cur.dispatchWorkgroups(x, y, z); cur.end(); cur = null; },
                 end() { cur?.end(); cur = null; },
             };

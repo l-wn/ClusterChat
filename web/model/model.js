@@ -12,7 +12,7 @@ import {
     qkScoresGQA, kBiasScores, causalSoftmax, attnAVGQA, mergeHeads, addInplace, addBias, siluMul,
     sigmoidMul, causalConv1d, updateConvHistory, l2NormalizeHeads, gatedDeltaNetStep,
     copyF32, argmaxRows, roundF16,
-    moeRoute, moeGus, moeDnc, sigmoidScaleAdd,
+    moeRoute, moeGus, moeDnc, sigmoidScaleAdd, MOE_EXPERTS_MAX,
     qsaPrep, qsaPool, qsaScore, qsaSelect, QSA_BLOCKS_MAX,
     hcNorm, siluScale, hcMix, hcWrite, hcExpand, zeroF32, GEMV_ROWS_MAX,
 } from './kernels.js';
@@ -48,6 +48,8 @@ export function checkDims(d) {
             problems.push(`moe inter (${d.moe.inter}) must be a multiple of 4 for the MoE kernels' vec4 reads`);
         if (!(d.moe.K >= 1) || d.moe.K > d.moe.nExp)
             problems.push(`moe top-k (${d.moe.K}) must be in [1, ${d.moe.nExp}]`);
+        if (d.moe.nExp > MOE_EXPERTS_MAX)
+            problems.push(`moe nExp (${d.moe.nExp}) exceeds moe_route's ${MOE_EXPERTS_MAX}`);
     }
     if (d.ple) {
         const ring = (d.ple.conv_kernel - 1) * d.ple.dilation;
@@ -62,8 +64,9 @@ export function checkDims(d) {
             problems.push(`indexer head_dim (${ix.headDim}) must be even: raw keys are f16 pairs`);
         if (ix.budget % ix.ratio !== 0)
             problems.push(`indexer budget (${ix.budget}) must divide into blocks of ${ix.ratio}`);
-        if ((d.rot_dim ?? d.head_dim) > ix.headDim)
-            problems.push(`rot_dim (${d.rot_dim}) exceeds indexer head_dim (${ix.headDim})`);
+        const rotDim = d.rot_dim ?? d.head_dim;
+        if (rotDim > ix.headDim)
+            problems.push(`rot_dim (${rotDim}) exceeds indexer head_dim (${ix.headDim})`);
     }
     return problems;
 }
@@ -117,7 +120,7 @@ export function makeQsaState(device, d, N_max) {
 // A rejection keeping k < n tokens puts the state back and re-runs the same
 // kernels over the first k rows (restoreSpec), so the restored state has the
 // bits a k-token job would have left.
-export function makeReplayLayer(device, d, cols = SPEC_COLS) {
+export function makeReplayLayer(device, d, cols = SPEC_COLS, ple = false) {
     const { nV, Dk, Dv, K4, keyDim, valueDim } = d.linear;
     const Kh = K4 - 1;
     return {
@@ -131,6 +134,11 @@ export function makeReplayLayer(device, d, cols = SPEC_COLS) {
         linV:  makeStorage(device, cols * valueDim * F32),
         linA:  makeStorage(device, cols * nV * F32),
         linB:  makeStorage(device, cols * nV * F32),
+        ...(ple && d.ple && {
+            pleRing: makeStorage(device,
+                (d.ple.conv_kernel - 1) * d.ple.dilation * rowWidth(d) * F32),
+            pleGn:   makeStorage(device, cols * rowWidth(d) * F32),
+        }),
     };
 }
 
@@ -753,13 +761,14 @@ function qsaIndex(device, pass, d, L, layer, cache, s, T_new, T_past, rowOff) {
     // Raw keys and roped queries for this segment's rows, then the blocks
     // whose last member falls inside it — a chunk ending mid-block leaves
     // that block to the pass that completes it.
+    const rotDim = d.rot_dim ?? d.head_dim;
     qsaPrep(device, pass, s.qsaProj, L.indexer_q_norm, s.qsaQ, st.rawK,
-            T_new, T_past, ix.nHeads, ix.headDim, d.rot_dim, d.rms_eps,
+            T_new, T_past, ix.nHeads, ix.headDim, rotDim, d.rms_eps,
             d.rope_theta, d.rope_scaling, rowOff);
     const b0 = Math.floor(T_past / ix.ratio);
     qsaPool(device, pass, st.rawK, L.indexer_k_norm, st.pooled,
             b0, Math.floor(end / ix.ratio) - b0, ix.headDim, ix.ratio,
-            d.rot_dim, d.rms_eps, d.rope_theta, d.rope_scaling);
+            rotDim, d.rms_eps, d.rope_theta, d.rope_scaling);
 
     // While every row's visible complete blocks fit the budget, selection
     // would name everything: stay dense (a qsaSparse gate).
@@ -1088,6 +1097,23 @@ export function blockAttnSegs(device, pass, d, w, layer, segs, s, g) {
 // recurrent state beside the layer's GDN rings (makeRecurrentState). Both
 // adds are row-pure; only the conv reads a session's own state, so it runs
 // per segment, as the recurrence does.
+// Put the PLE layer's dilated-conv ring back to before its last verify job,
+// then replay the first `keep` rows of gated-normed values from the replay slot.
+function restorePleSpec(device, pass, d, rc, rp, keep) {
+    copyF32(device, pass, rp.pleRing, rc.pleRing, rc.pleRing.size / F32);
+    if (keep > 0) {
+        updateConvHistory(device, pass, rc.pleRing, rp.pleGn, keep, rowWidth(d),
+                          d.ple.conv_kernel, d.ple.dilation);
+    }
+}
+
+// Record the PLE dilated-conv ring and this verify job's gated-normed rows for
+// a later restorePleSpec.
+function snapPleSpec(device, pass, rc, rp, gnSrc, n, rowOff, W) {
+    copyF32(device, pass, rc.pleRing, rp.pleRing, rc.pleRing.size / F32);
+    copyF32(device, pass, gnSrc, rp.pleGn, n * W, rowOff * W, 0);
+}
+
 function pleInject(device, pass, d, L, layer, segs, s, g) {
     const H = d.hidden, W = rowWidth(d), C = W / H;
     const { conv_kernel: K, dilation: dil, embed_dim: pd } = d.ple;
@@ -1101,12 +1127,25 @@ function pleInject(device, pass, d, L, layer, segs, s, g) {
     hcNorm(device, pass, s.pleG, L.ple_norm_conv, s.pleGn, T, H, C, d.rms_eps);
 
     if (segs.length === 1) {
-        const rc = segs[0].cache.recurrent[layer];
+        const { cache, spec } = segs[0];
+        const rc = cache.recurrent[layer];
+        const rp = spec?.replay?.[layer] ?? null;
+        if (rp && (spec.keep != null || spec.snap) && !rp.pleRing) {
+            throw new Error(`PLE replay layer ${layer} missing pleRing/pleGn buffers`);
+        }
+        if (rp && spec.keep != null) restorePleSpec(device, pass, d, rc, rp, spec.keep);
+        if (rp && spec.snap) snapPleSpec(device, pass, rc, rp, s.pleGn, T, 0, W);
         causalConv1d(device, pass, s.pleGn, L.ple_conv, s.pleConv, T, W, K, 0, rc.pleRing, dil);
         updateConvHistory(device, pass, rc.pleRing, s.pleGn, T, W, K, dil);
     } else {
-        for (const { cache, n, rowOff } of segs) {
+        for (const { cache, n, rowOff, spec } of segs) {
             const rc = cache.recurrent[layer];
+            const rp = spec?.replay?.[layer] ?? null;
+            if (rp && (spec.keep != null || spec.snap) && !rp.pleRing) {
+                throw new Error(`PLE replay layer ${layer} missing pleRing/pleGn buffers`);
+            }
+            if (rp && spec.keep != null) restorePleSpec(device, pass, d, rc, rp, spec.keep);
+            if (rp && spec.snap) snapPleSpec(device, pass, rc, rp, s.pleGn, n, rowOff, W);
             copyF32(device, pass, s.pleGn, g.pleGn, n * W, rowOff * W, 0);
             causalConv1d(device, pass, g.pleGn, L.ple_conv, g.pleConv, n, W, K, 0, rc.pleRing, dil);
             updateConvHistory(device, pass, rc.pleRing, g.pleGn, n, W, K, dil);

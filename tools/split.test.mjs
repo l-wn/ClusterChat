@@ -940,6 +940,25 @@ console.log('\ncostDims / positionBytes / runnerCtx / claimCost: pricing & budge
     const tiedCost = claimCost(tiedMoe, { ctx: 4096, sessions: 8, slots: 2, snaps: 4, offload: true });
     eq('tied model whole cost matches fixed + N*per',
         tiedCost.whole, tiedCost.fixed + Nmoe * tiedCost.per);
+
+    // 5. PLE replayLayerBytes and blockBytes charge pleRing + pleGn on d.ple.layer.
+    const { pleRingBytes, rowWidth, SPEC_COLS } = await import('../web/split.js');
+    const pleDims = costDims({
+        ...SMOLLM2_135M,
+        layer_types: ['linear_attention', 'linear_attention', 'full_attention', 'full_attention'],
+        linear_num_key_heads: 4, linear_num_value_heads: 8,
+        linear_key_head_dim: 32, linear_value_head_dim: 32, linear_conv_kernel_dim: 4,
+        hc: { count: 2, lowrank: 16 },
+        ple: { layer: 0, conv_kernel: 4, dilation: 2, embed_dim: 32 },
+    });
+    const baseReplay = replayLayerBytes(pleDims);
+    const pleReplay = replayLayerBytes(pleDims, SPEC_COLS, true);
+    eq('replayLayerBytes with ple=true adds pleRing + cols*rowWidth*4',
+        pleReplay - baseReplay, pleRingBytes(pleDims) + SPEC_COLS * rowWidth(pleDims) * 4);
+    const bPle = blockBytes(pleDims, { index: 0, sessions: 2, snaps: 1, spec: 3 });
+    const bLin = blockBytes(pleDims, { index: 1, sessions: 2, snaps: 1, spec: 3 });
+    eq('blockBytes on d.ple.layer includes pleRing for sessions+snaps AND PLE replay slots',
+        bPle - bLin, pleRingBytes(pleDims) * (2 + 1) + (pleReplay - baseReplay) * 3);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

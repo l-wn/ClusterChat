@@ -103,8 +103,9 @@ function makeWarmKernel(device) {
     return k;
 }
 
-// A replay layer's buffers (model.js makeReplayLayer).
-const SLOT_BUFS = ['S', 'histQ', 'histK', 'histV', 'linQ', 'linK', 'linV', 'linA', 'linB'];
+// Destroy every GPU buffer belonging to a replay layer (model.js
+// makeReplayLayer: S, hist{Q,K,V}, lin{Q,K,V,A,B}, plus optional PLE buffers).
+const destroyReplayLayer = (rp) => { for (const k of stateBufs(rp)) rp[k].destroy(); };
 
 // The buffer names of one per-session state entry — a linear_attention
 // block's recurrent state (model.js makeRecurrentState: S + the conv rings,
@@ -463,16 +464,17 @@ export class Runner {
                 for (let i = 0; i < this.blocks; i++) {
                     const kind = this.d.layer_types?.[this.blockLo + i] ?? 'full_attention';
                     if (kind !== 'linear_attention') { layers.push(null); continue; }
-                    layers.push(makeReplayLayer(device, this.d));
-                    bytes += replayLayerBytes(this.d);
+                    const ple = this.d.ple?.layer === this.blockLo + i;
+                    layers.push(makeReplayLayer(device, this.d, SPEC_COLS, ple));
+                    bytes += replayLayerBytes(this.d, SPEC_COLS, ple);
                 }
                 const oom = await device.popErrorScope?.();
                 if (oom) {
-                    for (const rp of layers) if (rp) for (const k of SLOT_BUFS) rp[k].destroy();
+                    for (const rp of layers) if (rp) destroyReplayLayer(rp);
                     throw refuse('out of GPU memory');
                 }
                 if (this.layoutGen !== gen) {
-                    for (const rp of layers) if (rp) for (const k of SLOT_BUFS) rp[k].destroy();
+                    for (const rp of layers) if (rp) destroyReplayLayer(rp);
                     continue;
                 }
                 slot = { layers, bytes };
@@ -512,7 +514,7 @@ export class Runner {
     // since its cut is pinned, so its slot only needs the index kept aligned.
     #specGrow(atStart) {
         for (const slot of this.specFree) {
-            for (const rp of slot.layers) if (rp) for (const k of SLOT_BUFS) rp[k].destroy();
+            for (const rp of slot.layers) if (rp) destroyReplayLayer(rp);
         }
         this.specFree = [];
         for (const slot of this.specLive.values()) {
@@ -524,14 +526,14 @@ export class Runner {
     // the rolled-back position from every live replay slot.
     #specShrink(atStart) {
         for (const slot of this.specFree) {
-            for (const rp of slot.layers) if (rp) for (const k of SLOT_BUFS) rp[k].destroy();
+            for (const rp of slot.layers) if (rp) destroyReplayLayer(rp);
         }
         this.specFree = [];
         for (const slot of this.specLive.values()) {
             const rp = atStart ? slot.layers.shift() : slot.layers.pop();
             if (rp) {
-                for (const k of SLOT_BUFS) rp[k].destroy();
-                slot.bytes -= replayLayerBytes(this.d);
+                destroyReplayLayer(rp);
+                slot.bytes -= replayLayerBytes(this.d, SPEC_COLS, !!rp.pleRing);
             }
         }
     }

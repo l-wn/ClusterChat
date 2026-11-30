@@ -46,6 +46,7 @@ const COPY_SRC  = 0x04;
 const UNIFORM   = 0x40;
 const MAP_READ  = 0x01;
 const MAP_WRITE = 0x02;
+const COMPUTE_STAGE = 0x4;
 
 // Uniform payloads. WGSL rounds uniform struct sizes up to a multiple of 16
 // bytes, so uniforms are built as 4 or 8 u32 slots, unused slots zero.
@@ -121,7 +122,14 @@ export const q8Of = (buf) => q8Meta.get(buf);
 
 // `data` is the raw int8 block as bytes. `scales` is [N, ceil(K/group)] f32.
 export function uploadQ8(device, data, scales, group) {
-    const buf = uploadF32(device, data);          // uploads raw bytes
+    // writeBuffer requires a multiple of 4 bytes; zero-pad any unaligned tail.
+    const padded = data.byteLength % 4 === 0 ? data : (() => {
+        const src = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        const out = new Uint8Array(Math.ceil(src.byteLength / 4) * 4);
+        out.set(src);
+        return out;
+    })();
+    const buf = uploadF32(device, padded);        // uploads raw bytes
     q8Meta.set(buf, { scales: uploadF32(device, scales), group });
     return buf;
 }
@@ -184,15 +192,30 @@ export function makeUpload(device, byteLength) {
 // Uniform payloads are shared across layers, so few are live at once. Bind
 // groups reference each layer's own weight and KV buffers, so there are about
 // n_layer × 14 stable ones. The limit is above that.
-const UNIFORM_CACHE_LIMIT    = 256;
-const BINDGROUP_CACHE_LIMIT  = 4096;
+// Static uniform/bind-group cache limits. Dynamic uniforms keep per-step
+// T_past/T_act bind groups static across decode steps; these limits also give
+// headroom for multi-session MoE+HC models with many distinct per-session
+// buffer bindings.
+const UNIFORM_CACHE_LIMIT    = 1024;
+const BINDGROUP_CACHE_LIMIT  = 16384;
+const DYN_UNIFORM_SLOTS      = 2048;
 
-const uniformCache   = new WeakMap();   // device → Map<payload, GPUBuffer>
-const bindGroupCache = new WeakMap();   // device → Map<ids, GPUBindGroup>
+const uniformCache    = new WeakMap();   // device → Map<payload, GPUBuffer>
+const bindGroupCache  = new WeakMap();   // device → Map<ids, GPUBindGroup>
+const bgBufsByKey     = new WeakMap();   // device → Map<ids, GPUBuffer[]>
+const bgKeysByBuf     = new WeakMap();   // device → WeakMap<GPUBuffer, Set<string>>
+const dynUniformCache = new WeakMap();   // device → { buf, align, slots, cursor, turnUsed, turnScheduled, passState }
+const dynLayoutCache  = new WeakMap();   // device → Map<specKey, { bgl, pl }>
 
 function perDevice(cache, device) {
     let m = cache.get(device);
     if (!m) { m = new Map(); cache.set(device, m); }
+    return m;
+}
+
+function perDeviceWeak(cache, device) {
+    let m = cache.get(device);
+    if (!m) { m = new WeakMap(); cache.set(device, m); }
     return m;
 }
 
@@ -204,10 +227,71 @@ function lruGet(map, key) {
     return v;
 }
 
-function lruSet(map, key, value, limit) {
+function lruSet(map, key, value, limit, onEvict = null) {
     map.set(key, value);
-    while (map.size > limit) map.delete(map.keys().next().value);
+    while (map.size > limit) {
+        const oldKey = map.keys().next().value;
+        const oldVal = map.get(oldKey);
+        map.delete(oldKey);
+        onEvict?.(oldKey, oldVal);
+    }
     return value;
+}
+
+function unlinkBindGroupKey(device, key) {
+    const bufsMap = perDevice(bgBufsByKey, device);
+    const bufs = bufsMap.get(key);
+    if (!bufs) return;
+    bufsMap.delete(key);
+    const rev = perDeviceWeak(bgKeysByBuf, device);
+    for (const b of bufs) {
+        const set = rev.get(b);
+        if (set) {
+            set.delete(key);
+            if (set.size === 0) rev.delete(b);
+        }
+    }
+}
+
+function recordBindGroupKey(device, key, buffers) {
+    perDevice(bgBufsByKey, device).set(key, buffers);
+    const rev = perDeviceWeak(bgKeysByBuf, device);
+    for (const b of buffers) {
+        let set = rev.get(b);
+        if (!set) { set = new Set(); rev.set(b, set); }
+        set.add(key);
+    }
+}
+
+// Purge any cached bind groups referencing `buf`, then destroy `buf` once the
+// current synchronous encode/submit turn and in-flight GPU work have finished.
+//
+// INVARIANT: Every encode-to-submit path in this codebase (Runner.#pass,
+// Runner.#cut, forwardIds, mtpChain) is synchronous — there is never an `await`
+// between recording dispatches on a command encoder and calling
+// `device.queue.submit()`. Because of that, queuing a microtask defers the
+// `onSubmittedWorkDone()` registration until *after* the current encoder has
+// been submitted, ensuring `buf` stays alive for any dispatch already recorded
+// on that encoder. If a future caller introduces an `await` between recording
+// and `submit()`, retirement must instead be deferred until after that submit.
+function retireBuffer(device, buf) {
+    if (!buf || typeof buf.destroy !== 'function') return;
+    const rev = perDeviceWeak(bgKeysByBuf, device);
+    const keys = rev.get(buf);
+    if (keys) {
+        const bgCache = perDevice(bindGroupCache, device);
+        for (const key of [...keys]) {
+            bgCache.delete(key);
+            unlinkBindGroupKey(device, key);
+        }
+    }
+    const finish = () => {
+        const done = device.queue?.onSubmittedWorkDone?.();
+        if (done && typeof done.then === 'function') done.then(() => buf.destroy(), () => buf.destroy());
+        else buf.destroy();
+    };
+    if (typeof queueMicrotask === 'function') queueMicrotask(finish);
+    else finish();
 }
 
 // Counters, for the bench harness. `bindGroupsBuilt` counts cache misses: with
@@ -237,7 +321,79 @@ export function uniform(device, data) {
     const size = Math.max(16, Math.ceil(view.byteLength / 16) * 16);
     const buf = device.createBuffer({ size, usage: UNIFORM | COPY_DST });
     device.queue.writeBuffer(buf, 0, view);
-    return lruSet(cache, key, buf, UNIFORM_CACHE_LIMIT);
+    return lruSet(cache, key, buf, UNIFORM_CACHE_LIMIT, (_, oldBuf) => retireBuffer(device, oldBuf));
+}
+
+// Per-device ring of 256-byte-aligned uniform slots for step-varying ops
+// (T_past, T_act, b0). Bind groups bind this single ring buffer with a dynamic
+// offset so bind-group identities remain static across decode steps.
+//
+// `turnUsed` counts unique slots allocated within the current synchronous
+// encode-to-submit turn (reset via microtask after submit). If a large prefill
+// needs more unique dynamic payloads in one turn than `ring.slots`, the ring
+// doubles into a fresh buffer and retires the old one safely so earlier
+// dispatches in the same unsubmitted encoder are never overwritten.
+function dynUniform(device, pass, data) {
+    let ring = dynUniformCache.get(device);
+    if (!ring) {
+        const align = Math.max(256, device.limits?.minUniformBufferOffsetAlignment ?? 256);
+        ring = {
+            buf: device.createBuffer({ size: DYN_UNIFORM_SLOTS * align, usage: UNIFORM | COPY_DST }),
+            align,
+            slots: DYN_UNIFORM_SLOTS,
+            cursor: 0,
+            turnUsed: 0,
+            turnScheduled: false,
+            passState: new WeakMap(),
+        };
+        dynUniformCache.set(device, ring);
+    }
+    const view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    const size = Math.max(16, Math.ceil(view.byteLength / 16) * 16);
+    const key = data.join(',');
+
+    let state = pass && typeof pass === 'object' ? ring.passState.get(pass) : null;
+    if (state && state.buf !== ring.buf) state = null;
+    if (pass && typeof pass === 'object' && !state) {
+        state = { buf: ring.buf, slots: new Map() };
+        ring.passState.set(pass, state);
+    }
+
+    let offset = state?.slots.get(key);
+    if (offset === undefined) {
+        if (ring.turnUsed >= ring.slots) {
+            const nextSlots = ring.slots * 2;
+            const nextBytes = nextSlots * ring.align;
+            const maxBuf = device.limits?.maxBufferSize ?? (256 * 1024 * 1024);
+            if (nextBytes > maxBuf) {
+                throw new RangeError(
+                    `dynUniform: ${ring.turnUsed + 1} dynamic uniform slots in one submit exceeds `
+                    + `maxBufferSize (${maxBuf} bytes)`);
+            }
+            const oldBuf = ring.buf;
+            ring.buf = device.createBuffer({ size: nextBytes, usage: UNIFORM | COPY_DST });
+            ring.slots = nextSlots;
+            ring.cursor = 0;
+            ring.turnUsed = 0;
+            if (pass && typeof pass === 'object') {
+                state = { buf: ring.buf, slots: new Map() };
+                ring.passState.set(pass, state);
+            }
+            retireBuffer(device, oldBuf);
+        }
+        if (!ring.turnScheduled) {
+            ring.turnScheduled = true;
+            const resetTurn = () => { ring.turnUsed = 0; ring.turnScheduled = false; };
+            if (typeof queueMicrotask === 'function') queueMicrotask(resetTurn);
+            else resetTurn();
+        }
+        offset = ring.cursor * ring.align;
+        ring.cursor = (ring.cursor + 1) % ring.slots;
+        ring.turnUsed++;
+        device.queue.writeBuffer(ring.buf, offset, view);
+        state?.slots.set(key, offset);
+    }
+    return { buf: ring.buf, offset, size };
 }
 
 // Cache occupancy, for checking the hit rate.
@@ -262,15 +418,21 @@ export function makeReadback(device, byteLength) {
 
 // Submits its own encoder. For one-off reads, not inside a forward pass.
 export async function readF32(device, src, byteLength) {
+    if (byteLength === 0) return new Float32Array(0);
     const dst = device.createBuffer({ size: byteLength, usage: COPY_DST | MAP_READ });
-    const enc = device.createCommandEncoder();
-    enc.copyBufferToBuffer(src, 0, dst, 0, byteLength);
-    device.queue.submit([enc.finish()]);
-    await dst.mapAsync(GPUMapMode.READ);
-    const out = new Float32Array(dst.getMappedRange().slice(0));
-    dst.unmap();
-    dst.destroy();
-    return out;
+    try {
+        const enc = device.createCommandEncoder();
+        enc.copyBufferToBuffer(src, 0, dst, 0, byteLength);
+        device.queue.submit([enc.finish()]);
+        await dst.mapAsync(GPUMapMode.READ, 0, byteLength);
+        try {
+            return new Float32Array(dst.getMappedRange(0, byteLength).slice(0));
+        } finally {
+            dst.unmap();
+        }
+    } finally {
+        dst.destroy();
+    }
 }
 
 // device → Map<wgsl source, pipeline>. Keyed by source, so kernels with
@@ -293,6 +455,41 @@ export function getPipeline(device, code, entry = 'main') {
     return pipe;
 }
 
+// Pipeline with an explicit bind-group layout where `u*` has
+// `hasDynamicOffset: true`.
+function getPipelineDyn(device, code, layoutSpec, entry = 'main') {
+    const specKey = layoutSpec.join(',');
+    const pipeKey = `${code}\0dyn:${specKey}`;
+    const pCache = perDevice(pipelineCache, device);
+    let pipe = pCache.get(pipeKey);
+    if (pipe) return pipe;
+
+    const lCache = perDevice(dynLayoutCache, device);
+    let lay = lCache.get(specKey);
+    if (!lay) {
+        const bgl = device.createBindGroupLayout({
+            entries: layoutSpec.map((kind, binding) => ({
+                binding,
+                visibility: COMPUTE_STAGE,
+                buffer: kind === 'u*'
+                    ? { type: 'uniform', hasDynamicOffset: true }
+                    : { type: kind === 'rw' ? 'storage' : 'read-only-storage' },
+            })),
+        });
+        const pl = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
+        lay = { bgl, pl };
+        lCache.set(specKey, lay);
+    }
+
+    const module = device.createShaderModule({ code });
+    pipe = device.createComputePipeline({
+        layout: lay.pl,
+        compute: { module, entryPoint: entry },
+    });
+    pCache.set(pipeKey, pipe);
+    return pipe;
+}
+
 // Buffers are bound at @binding(0), @binding(1), ... in array order. Cached
 // on (pipeline, buffer identities) in the bind group LRU.
 export function bind(device, pipeline, buffers) {
@@ -306,7 +503,31 @@ export function bind(device, pipeline, buffers) {
         layout: pipeline.getBindGroupLayout(0),
         entries: buffers.map((b, i) => ({ binding: i, resource: { buffer: b } })),
     });
-    return lruSet(cache, key, bg, BINDGROUP_CACHE_LIMIT);
+    recordBindGroupKey(device, key, buffers);
+    return lruSet(cache, key, bg, BINDGROUP_CACHE_LIMIT, (oldKey) => unlinkBindGroupKey(device, oldKey));
+}
+
+function bindDyn(device, pipeline, buffers, dynIdx, dynSize) {
+    const cache = perDevice(bindGroupCache, device);
+    const key = `${idOf(pipeline)}:${buffers.map(idOf).join(',')}:d${dynIdx}:${dynSize}`;
+    const hit = lruGet(cache, key);
+    if (hit) return hit;
+
+    bindGroupsBuilt++;
+    const bg = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: buffers.map((b, i) => ({
+            binding: i,
+            resource: i === dynIdx ? { buffer: b, offset: 0, size: dynSize } : { buffer: b },
+        })),
+    });
+    recordBindGroupKey(device, key, buffers);
+    return lruSet(cache, key, bg, BINDGROUP_CACHE_LIMIT, (oldKey) => unlinkBindGroupKey(device, oldKey));
+}
+
+function dispatchDyn(device, pass, pipeline, buffers, dynIdx, u, x, y, z, name) {
+    const bg = bindDyn(device, pipeline, buffers, dynIdx, u.size);
+    dispatch(pass, pipeline, bg, x, y, z, name, [u.offset]);
 }
 
 // Record one dispatch on a pass the caller owns and keeps open. Beginning a
@@ -317,11 +538,12 @@ export function bind(device, pipeline, buffers) {
 //
 // `name` labels this dispatch in a profile (model/gpuprof.js). It is used only
 // when `pass.prof` is set.
-export function dispatch(pass, pipeline, bindings, x, y = 1, z = 1, name) {
+export function dispatch(pass, pipeline, bindings, x, y = 1, z = 1, name, dynOffsets = null) {
     dispatches++;
     pass.prof?.mark(name);
     pass.setPipeline(pipeline);
-    pass.setBindGroup(0, bindings);
+    if (dynOffsets) pass.setBindGroup(0, bindings, dynOffsets);
+    else pass.setBindGroup(0, bindings);
     pass.dispatchWorkgroups(x, y, z);
 }
 
@@ -576,13 +798,17 @@ ${vec4 ? `
         let wBase = col * K4;
         for (var i = lane; i < K4; i += ${GEMV_LANES}u) {
             let w = vec4<f32>(W[wBase + i]);
-            for (var r = 0u; r < R; r++) { acc[r] += dot(X[r * K4 + i], w); }
+            for (var r = 0u; r < R; r++) {
+                if (r < u.M) { acc[r] += dot(X[r * K4 + i], w); }
+            }
         }
 ` : `
         let wBase = col * u.K;
         for (var i = lane; i < u.K; i += ${GEMV_LANES}u) {
             let w = f32(W[wBase + i]);
-            for (var r = 0u; r < R; r++) { acc[r] += X[r * u.K + i] * w; }
+            for (var r = 0u; r < R; r++) {
+                if (r < u.M) { acc[r] += X[r * u.K + i] * w; }
+            }
         }
 `}
     }
@@ -647,7 +873,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             if (idx < K4) {
                 let q  = vec4<f32>(unpack4xI8(W[wBase + idx]));
                 let sc = S[sBase + g];
-                for (var r = 0u; r < R; r++) { acc[r] += sc * dot(X[r * K4 + idx], q); }
+                for (var r = 0u; r < R; r++) {
+                    if (r < u.M) { acc[r] += sc * dot(X[r * K4 + idx], q); }
+                }
             }
         }
     }
@@ -733,8 +961,11 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
 
     for (var k0 = 0u; k0 < K4; k0 += ${KCW}u) {
         for (var i = tid; i < ${R * KCW}u; i += ${WG}u) {
+            let r = i / ${KCW}u;
             let w = k0 + i % ${KCW}u;
-            xs[i] = select(vec4<f32>(0.0), X[(i / ${KCW}u) * K4 + w], w < K4);
+            var xv = vec4<f32>(0.0);
+            if (r < u.M && w < K4) { xv = X[r * K4 + w]; }
+            xs[i] = xv;
         }
         workgroupBarrier();
         if (liveCol) {
@@ -775,9 +1006,15 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
     });
 
 // --- prefill, q8 ---
-// The tiled kernel with dequantization in the staging step. Each staged weight
-// is used TILE times, so the dequantization cost is amortized. Only the read
-// of W differs from the f32 build.
+// 64x64 output tile per 16x16 workgroup (4x4 register blocking per thread),
+// BK = 16. Each of the 256 threads loads and unpacks one u32 word (4 int8
+// weights) per K-tile via unpack4xI8 and writes all 4 dequantized floats into
+// padded Ws (stride 66 -> 0 bank conflicts on both write and inner-loop read).
+// bindings: X, W, Y, u{M,K,N}, S   dispatch: ceil(N/64), ceil(M/64)
+const TILE_M = 64;
+const TILE_N = 64;
+const TILE_K = 16;
+
 export const matmulTiledQ8Src = (group) =>
     memoSrc(`matmul_tiled_q8:${group}`, () => /* wgsl */ `
 struct U { M: u32, K: u32, N: u32, _p: u32 }
@@ -787,57 +1024,106 @@ struct U { M: u32, K: u32, N: u32, _p: u32 }
 @group(0) @binding(3) var<uniform>             u: U;
 @group(0) @binding(4) var<storage, read>       S: array<f32>;
 
-var<workgroup> Xs: array<f32, ${16 * 16}u>;
-var<workgroup> Ws: array<f32, ${16 * 16}u>;
+var<workgroup> Xs: array<f32, ${TILE_M * (TILE_K + 1)}u>;
+var<workgroup> Ws: array<f32, ${TILE_K * (TILE_N + 2)}u>;
 
 @compute @workgroup_size(16, 16)
 fn main(@builtin(workgroup_id) wg: vec3<u32>,
         @builtin(local_invocation_id) lid: vec3<u32>) {
-    let row = wg.y * 16u + lid.y;
-    let col = wg.x * 16u + lid.x;
+    let lx = lid.x;
+    let ly = lid.y;
+    let rowBase = wg.y * ${TILE_M}u;
+    let colBase = wg.x * ${TILE_N}u;
+    let K4 = u.K / 4u;
     let nGroup = (u.K + ${group}u - 1u) / ${group}u;
 
-    var acc = 0.0;
-    let tiles = (u.K + 15u) / 16u;
+    let tid = ly * 16u + lx;
+    let wnLocal = tid / 4u;
+    let kw = tid % 4u;
+    let gn = colBase + wnLocal;
+
+    var acc0 = vec4<f32>(0.0);
+    var acc1 = vec4<f32>(0.0);
+    var acc2 = vec4<f32>(0.0);
+    var acc3 = vec4<f32>(0.0);
+    let tiles = (u.K + ${TILE_K - 1}u) / ${TILE_K}u;
 
     for (var t = 0u; t < tiles; t++) {
-        let k = t * 16u + lid.x;
-
-        var xv = 0.0;
-        if (row < u.M && k < u.K) { xv = X[row * u.K + k]; }
-        Xs[lid.y * 16u + lid.x] = xv;
-
-        let wn = wg.x * 16u + lid.y;
-        var wv = 0.0;
-        if (wn < u.N && k < u.K) {
-            let flat = wn * u.K + k;
-            var q4 = unpack4xI8(W[flat / 4u]);
-            wv = f32(q4[flat % 4u]) * S[wn * nGroup + k / ${group}u];
+        let k = t * ${TILE_K}u + lx;
+        for (var r = 0u; r < 4u; r++) {
+            let mr = ly * 4u + r;
+            let gm = rowBase + mr;
+            var xv = 0.0;
+            if (gm < u.M && k < u.K) { xv = X[gm * u.K + k]; }
+            Xs[mr * ${TILE_K + 1}u + lx] = xv;
         }
-        Ws[lid.x * 16u + lid.y] = wv;
+
+        let k4 = t * 4u + kw;
+        var qv = vec4<f32>(0.0);
+        if (gn < u.N && k4 < K4) {
+            let q4 = unpack4xI8(W[gn * K4 + k4]);
+            let sc = S[gn * nGroup + (k4 * 4u) / ${group}u];
+            qv = vec4<f32>(q4) * sc;
+        }
+        let kb = kw * 4u;
+        Ws[(kb + 0u) * ${TILE_N + 2}u + wnLocal] = qv.x;
+        Ws[(kb + 1u) * ${TILE_N + 2}u + wnLocal] = qv.y;
+        Ws[(kb + 2u) * ${TILE_N + 2}u + wnLocal] = qv.z;
+        Ws[(kb + 3u) * ${TILE_N + 2}u + wnLocal] = qv.w;
 
         workgroupBarrier();
-        for (var j = 0u; j < 16u; j++) {
-            acc += Xs[lid.y * 16u + j] * Ws[j * 16u + lid.x];
+        for (var j = 0u; j < ${TILE_K}u; j++) {
+            let wRow = j * ${TILE_N + 2}u + lx;
+            let bv = vec4<f32>(Ws[wRow], Ws[wRow + 16u], Ws[wRow + 32u], Ws[wRow + 48u]);
+            acc0 += Xs[(ly * 4u + 0u) * ${TILE_K + 1}u + j] * bv;
+            acc1 += Xs[(ly * 4u + 1u) * ${TILE_K + 1}u + j] * bv;
+            acc2 += Xs[(ly * 4u + 2u) * ${TILE_K + 1}u + j] * bv;
+            acc3 += Xs[(ly * 4u + 3u) * ${TILE_K + 1}u + j] * bv;
         }
         workgroupBarrier();
     }
 
-    if (row < u.M && col < u.N) { Y[row * u.N + col] = acc; }
+    let c0 = colBase + lx;
+    let c1 = c0 + 16u;
+    let c2 = c0 + 32u;
+    let c3 = c0 + 48u;
+    let gm0 = rowBase + ly * 4u;
+    if (gm0 < u.M) {
+        if (c0 < u.N) { Y[gm0 * u.N + c0] = acc0.x; }
+        if (c1 < u.N) { Y[gm0 * u.N + c1] = acc0.y; }
+        if (c2 < u.N) { Y[gm0 * u.N + c2] = acc0.z; }
+        if (c3 < u.N) { Y[gm0 * u.N + c3] = acc0.w; }
+    }
+    let gm1 = gm0 + 1u;
+    if (gm1 < u.M) {
+        if (c0 < u.N) { Y[gm1 * u.N + c0] = acc1.x; }
+        if (c1 < u.N) { Y[gm1 * u.N + c1] = acc1.y; }
+        if (c2 < u.N) { Y[gm1 * u.N + c2] = acc1.z; }
+        if (c3 < u.N) { Y[gm1 * u.N + c3] = acc1.w; }
+    }
+    let gm2 = gm0 + 2u;
+    if (gm2 < u.M) {
+        if (c0 < u.N) { Y[gm2 * u.N + c0] = acc2.x; }
+        if (c1 < u.N) { Y[gm2 * u.N + c1] = acc2.y; }
+        if (c2 < u.N) { Y[gm2 * u.N + c2] = acc2.z; }
+        if (c3 < u.N) { Y[gm2 * u.N + c3] = acc2.w; }
+    }
+    let gm3 = gm0 + 3u;
+    if (gm3 < u.M) {
+        if (c0 < u.N) { Y[gm3 * u.N + c0] = acc3.x; }
+        if (c1 < u.N) { Y[gm3 * u.N + c1] = acc3.y; }
+        if (c2 < u.N) { Y[gm3 * u.N + c2] = acc3.z; }
+        if (c3 < u.N) { Y[gm3 * u.N + c3] = acc3.w; }
+    }
 }
 `);
 
-// --- prefill: square tiles staged through workgroup memory ---
+// --- prefill: register-blocked 64x64 tiles staged through workgroup memory ---
 //
-// A 16x16 tile of Y per workgroup. Each iteration stages a 16x16 tile of X and
-// of W into workgroup memory, so every value fetched from global memory is
-// used 16 times. bindings: X, W, Y, u{M,K,N}   dispatch: ceil(N/16), ceil(M/16)
-//
-// In both staging reads lid.x, the fastest-varying index, walks K. Each load
-// is then a contiguous run across threads for both operands, and the store to
-// Y is contiguous across `col`.
-const TILE = 16;
-
+// A 64x64 tile of Y per 16x16 workgroup (4x4 register blocking per thread),
+// BK = 16. Xs[64][17] and Ws[16][65] are padded to avoid shared-memory bank
+// conflicts on both staging writes and inner-loop reads.
+// bindings: X, W, Y, u{M,K,N}   dispatch: ceil(N/64), ceil(M/64)
 export const matmulTiledSrc = (f16 = false) =>
     memoSrc(`matmul_tiled:${f16}`, () => /* wgsl */ `${wEnable(f16)}
 struct U { M: u32, K: u32, N: u32, _p: u32 }
@@ -846,43 +1132,87 @@ struct U { M: u32, K: u32, N: u32, _p: u32 }
 @group(0) @binding(2) var<storage, read_write> Y: array<f32>;
 @group(0) @binding(3) var<uniform>             u: U;
 
-// Xs[m][k] and Ws[k][n]. Ws is stored transposed relative to how W is read, so
-// the inner loop walks both operands contiguously.
-var<workgroup> Xs: array<f32, ${TILE * TILE}u>;
-var<workgroup> Ws: array<f32, ${TILE * TILE}u>;
+var<workgroup> Xs: array<f32, ${TILE_M * (TILE_K + 1)}u>;
+var<workgroup> Ws: array<f32, ${TILE_K * (TILE_N + 1)}u>;
 
-@compute @workgroup_size(${TILE}, ${TILE})
+@compute @workgroup_size(16, 16)
 fn main(@builtin(workgroup_id) wg: vec3<u32>,
         @builtin(local_invocation_id) lid: vec3<u32>) {
-    let row = wg.y * ${TILE}u + lid.y;
-    let col = wg.x * ${TILE}u + lid.x;
+    let lx = lid.x;
+    let ly = lid.y;
+    let rowBase = wg.y * ${TILE_M}u;
+    let colBase = wg.x * ${TILE_N}u;
 
-    var acc = 0.0;
-    let tiles = (u.K + ${TILE}u - 1u) / ${TILE}u;
+    var acc0 = vec4<f32>(0.0);
+    var acc1 = vec4<f32>(0.0);
+    var acc2 = vec4<f32>(0.0);
+    var acc3 = vec4<f32>(0.0);
+    let tiles = (u.K + ${TILE_K - 1}u) / ${TILE_K}u;
 
     for (var t = 0u; t < tiles; t++) {
-        let k = t * ${TILE}u + lid.x;      // lid.x walks K for both loads
+        let k = t * ${TILE_K}u + lx;
 
-        // X[row, k]
-        var xv = 0.0;
-        if (row < u.M && k < u.K) { xv = X[row * u.K + k]; }
-        Xs[lid.y * ${TILE}u + lid.x] = xv;
+        for (var r = 0u; r < 4u; r++) {
+            let mr = ly * 4u + r;
+            let gm = rowBase + mr;
+            var xv = 0.0;
+            if (gm < u.M && k < u.K) { xv = X[gm * u.K + k]; }
+            Xs[mr * ${TILE_K + 1}u + lx] = xv;
+        }
 
-        // W[wg.x*TILE + lid.y, k] -> Ws[k][lid.y]
-        let wn = wg.x * ${TILE}u + lid.y;
-        var wv = 0.0;
-        if (wn < u.N && k < u.K) { wv = f32(W[wn * u.K + k]); }
-        Ws[lid.x * ${TILE}u + lid.y] = wv;
+        for (var r = 0u; r < 4u; r++) {
+            let nr = ly * 4u + r;
+            let gn = colBase + nr;
+            var wv = 0.0;
+            if (gn < u.N && k < u.K) { wv = f32(W[gn * u.K + k]); }
+            Ws[lx * ${TILE_N + 1}u + nr] = wv;
+        }
 
         workgroupBarrier();
 
-        for (var j = 0u; j < ${TILE}u; j++) {
-            acc += Xs[lid.y * ${TILE}u + j] * Ws[j * ${TILE}u + lid.x];
+        for (var j = 0u; j < ${TILE_K}u; j++) {
+            let wRow = j * ${TILE_N + 1}u + lx;
+            let bv = vec4<f32>(Ws[wRow], Ws[wRow + 16u], Ws[wRow + 32u], Ws[wRow + 48u]);
+            acc0 += Xs[(ly * 4u + 0u) * ${TILE_K + 1}u + j] * bv;
+            acc1 += Xs[(ly * 4u + 1u) * ${TILE_K + 1}u + j] * bv;
+            acc2 += Xs[(ly * 4u + 2u) * ${TILE_K + 1}u + j] * bv;
+            acc3 += Xs[(ly * 4u + 3u) * ${TILE_K + 1}u + j] * bv;
         }
         workgroupBarrier();
     }
 
-    if (row < u.M && col < u.N) { Y[row * u.N + col] = acc; }
+    let c0 = colBase + lx;
+    let c1 = c0 + 16u;
+    let c2 = c0 + 32u;
+    let c3 = c0 + 48u;
+    let gm0 = rowBase + ly * 4u;
+    if (gm0 < u.M) {
+        if (c0 < u.N) { Y[gm0 * u.N + c0] = acc0.x; }
+        if (c1 < u.N) { Y[gm0 * u.N + c1] = acc0.y; }
+        if (c2 < u.N) { Y[gm0 * u.N + c2] = acc0.z; }
+        if (c3 < u.N) { Y[gm0 * u.N + c3] = acc0.w; }
+    }
+    let gm1 = gm0 + 1u;
+    if (gm1 < u.M) {
+        if (c0 < u.N) { Y[gm1 * u.N + c0] = acc1.x; }
+        if (c1 < u.N) { Y[gm1 * u.N + c1] = acc1.y; }
+        if (c2 < u.N) { Y[gm1 * u.N + c2] = acc1.z; }
+        if (c3 < u.N) { Y[gm1 * u.N + c3] = acc1.w; }
+    }
+    let gm2 = gm0 + 2u;
+    if (gm2 < u.M) {
+        if (c0 < u.N) { Y[gm2 * u.N + c0] = acc2.x; }
+        if (c1 < u.N) { Y[gm2 * u.N + c1] = acc2.y; }
+        if (c2 < u.N) { Y[gm2 * u.N + c2] = acc2.z; }
+        if (c3 < u.N) { Y[gm2 * u.N + c3] = acc2.w; }
+    }
+    let gm3 = gm0 + 3u;
+    if (gm3 < u.M) {
+        if (c0 < u.N) { Y[gm3 * u.N + c0] = acc3.x; }
+        if (c1 < u.N) { Y[gm3 * u.N + c1] = acc3.y; }
+        if (c2 < u.N) { Y[gm3 * u.N + c2] = acc3.z; }
+        if (c3 < u.N) { Y[gm3 * u.N + c3] = acc3.w; }
+    }
 }
 `);
 
@@ -955,7 +1285,7 @@ const RMS_WG = 256;
 
 export const rmsnormSrc = (eps, f16 = false) =>
     memoSrc(`rmsnorm:${eps}:${f16}`, () => /* wgsl */ `${wEnable(f16)}
-struct U { T: u32, H: u32 }
+struct U { T: u32, H: u32, wgX: u32, _p: u32 }
 @group(0) @binding(0) var<storage, read>       x      : array<f32>;
 @group(0) @binding(1) var<storage, read>       weight : array<${wType(f16)}>;
 @group(0) @binding(2) var<storage, read_write> y      : array<f32>;
@@ -966,7 +1296,7 @@ var<workgroup> partial: array<f32, ${RMS_WG}u>;
 @compute @workgroup_size(${RMS_WG})
 fn main(@builtin(workgroup_id) wg: vec3<u32>,
         @builtin(local_invocation_id) lid: vec3<u32>) {
-    let t    = wg.x;
+    let t    = wg.y * u.wgX + wg.x;
     let live = t < u.T;
     let row  = t * u.H;
 
@@ -1083,8 +1413,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         x[j] = v;
         amax = max(amax, abs(v));
     }
-    let scale = amax / 127.0;
-    let inv = select(0.0, 1.0 / scale, scale > 0.0);
+    var scale = 0.0;
+    var inv = 0.0;
+    if (amax > 1e-34) {
+        scale = amax / 127.0;
+        inv = 1.0 / scale;
+    }
 
     let RW = u.D / 4u + nb;
     let at = ((pages[t / u.page] * u.n_kv + n) * u.page + t % u.page) * RW;
@@ -1166,8 +1500,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 // (sel - 1). Over a full list it reproduces the dense kernel's bits: the
 // addressed rows and the summation order are identical.
 // bindings: Q, K_cache, scores, u{T_new,T_act,page,D,n_heads,group,r0,T_q}, pages[, sel]
-// dispatch: ceil(T_new/8), ceil(T_act/8), n_heads
-export const qkScoresSrc = (sel = 0) => memoSrc(`qk_scores_gqa:${sel}`, () => /* wgsl */ `
+// dispatch: decode (T_new==1): ceil(T_act/64), 1, n_heads
+//           prefill:           ceil(T_act/8), ceil(T_new/8), n_heads
+export const qkScoresSrc = (sel = 0, decode = false) => memoSrc(`qk_scores_gqa:${sel}:${decode}`, () => /* wgsl */ `
 struct U { T_new: u32, T_act: u32, page: u32, D: u32, n_heads: u32, group: u32, r0: u32, T_q: u32 }
 @group(0) @binding(0) var<storage, read>       Q       : array<f32>;
 @group(0) @binding(1) var<storage, read>       K_cache : array<u32>;
@@ -1176,10 +1511,10 @@ struct U { T_new: u32, T_act: u32, page: u32, D: u32, n_heads: u32, group: u32, 
 @group(0) @binding(4) var<storage, read>       pages   : array<u32>;
 ${sel ? `@group(0) @binding(5) var<storage, read> sel : array<u32>;` : ''}
 
-@compute @workgroup_size(8, 8)
+@compute @workgroup_size(${decode ? '64, 1' : '8, 8'})
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let t_n  = gid.x;
-    let t_a  = gid.y;
+    let t_a  = gid.x;
+    let t_n  = ${decode ? '0u' : 'gid.y'};
     let h    = gid.z;
 
     if (t_n >= u.T_new || t_a >= u.T_act || h >= u.n_heads) { return; }
@@ -1212,7 +1547,7 @@ ${sel ? `
     scores[h*u.T_new*u.T_act + t_n*u.T_act + t_a] = sum * scale;
 }
 `);
-KERNEL.qk_scores_gqa = qkScoresSrc(0);
+KERNEL.qk_scores_gqa = qkScoresSrc(0, false);
 
 // --- k_bias_scores ---
 // scores[h, t_n, t] += Q[h, t_n] . rope_t(b[kv head]) * (1/sqrt(D)): what a
@@ -1226,8 +1561,9 @@ KERNEL.qk_scores_gqa = qkScoresSrc(0);
 // linear. Same table and pairing as rope and store_kv; channels [rot, D) are
 // not rotated. Runs after qk_scores_gqa, before the softmax.
 // bindings: Q, bias, scores, u{T_new,T_act,D,n_heads,group,r0,T_q,rot}, tbl
-// dispatch: ceil(T_new/8), ceil(T_act/8), n_heads
-KERNEL.k_bias_scores = /* wgsl */ `
+// dispatch: decode (T_new==1): ceil(T_act/64), 1, n_heads
+//           prefill:           ceil(T_act/8), ceil(T_new/8), n_heads
+export const kBiasScoresSrc = (decode = false) => memoSrc(`k_bias_scores:${decode}`, () => /* wgsl */ `
 struct U { T_new: u32, T_act: u32, D: u32, n_heads: u32, group: u32, r0: u32, T_q: u32, rot: u32 }
 @group(0) @binding(0) var<storage, read>       Q      : array<f32>;
 @group(0) @binding(1) var<storage, read>       bias   : array<f32>;
@@ -1235,10 +1571,10 @@ struct U { T_new: u32, T_act: u32, D: u32, n_heads: u32, group: u32, r0: u32, T_
 @group(0) @binding(3) var<uniform>             u      : U;
 @group(0) @binding(4) var<storage, read>       tbl    : array<f32>;
 
-@compute @workgroup_size(8, 8)
+@compute @workgroup_size(${decode ? '64, 1' : '8, 8'})
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let t_n = gid.x;
-    let t   = gid.y;
+    let t   = gid.x;
+    let t_n = ${decode ? '0u' : 'gid.y'};
     let h   = gid.z;
     if (t_n >= u.T_new || t >= u.T_act || h >= u.n_heads) { return; }
 
@@ -1260,7 +1596,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let at = h*u.T_new*u.T_act + t_n*u.T_act + t;
     scores[at] = scores[at] + sum * (1.0 / sqrt(f32(u.D)));
 }
-`;
+`);
+KERNEL.k_bias_scores = kBiasScoresSrc(false);
 
 // --- causal_softmax ---
 // Row-wise softmax over scores[n_heads, T_new, T_act], masking j > T_past + i.
@@ -1301,7 +1638,7 @@ ${sel ? `    let limit = sel[(u.T_past + i) * ${sel}u] - 1u;`
       : `    let limit = u.T_past + i;`}
 
     // --- pass 1: row max ---
-    var m = -1e30;
+    var m = bitcast<f32>(0xff800000u | (u.T_act & 0u));
     if (live) {
         for (var k = lid.x; k < u.T_act; k += ${SOFTMAX_WG}u) {
             if (k <= limit) { m = max(m, scores[base + k]); }
@@ -1338,8 +1675,8 @@ ${sel ? `    let limit = sel[(u.T_past + i) * ${sel}u] - 1u;`
     // --- pass 3: normalize, and zero the masked columns ---
     if (live) {
         for (var k = lid.x; k < u.T_act; k += ${SOFTMAX_WG}u) {
-            if (k > limit) { scores[base + k] = 0.0; }
-            else           { scores[base + k] = scores[base + k] / total; }
+            if (k > limit || !(total > 0.0)) { scores[base + k] = 0.0; }
+            else                             { scores[base + k] = scores[base + k] / total; }
         }
     }
 }
@@ -1350,17 +1687,23 @@ KERNEL.causal_softmax = causalSoftmaxSrc(0);
 // out[n_heads, T_q, D] rows r0 .. r0+T_new-1 = scores @ V_cache. Same GQA
 // mapping as qk_scores. V is the int8 cache (see store_kv).
 //
-// Each thread walks the whole time axis, so the outer loop is over pages and
-// the inner loop over slots: one `pages` lookup per page, not per token. With
-// a contiguous cache (`page` >= T_act) the outer loop runs once.
-//
-// The `sel` template variant (QSA) walks the per-row selection list instead:
-// selected rows are scattered across pages, so it pays one `pages` lookup per
-// selected row (like qk_scores), the run structure gone. Summation stays in
-// slot order, so a full list reproduces the dense kernel's bits.
+// Two variants chosen by T_q (matching matmulNobias's GEMV_ROWS_MAX boundary):
+//   - decode / verify / batched decode (T_q <= GEMV_ROWS_MAX, prefill = false):
+//     16 channels along lid.x (coalesced V reads and out writes) x 16 strided
+//     time lanes along lid.y (j = tk, tk+16, ...) tree-reduced in workgroup
+//     memory, with per-page base hoisting in the dense path. T_new == 1,
+//     verify T_new <= 8, batched decode <= 32, row chunking, and QSA gather
+//     over a full list all produce bit-identical results.
+//   - large prefill (T_q > GEMV_ROWS_MAX, prefill = true):
+//     32 channels along lid.x (one full QB=32 scale block per warp, coalesced
+//     V reads, broadcast scores/scales, coalesced out writes) x 4 query rows
+//     along lid.y, walking pages with one pages lookup per page and no barrier
+//     overhead. Row chunking and QSA gather over a full list stay bit-identical
+//     within prefill. (PROTOCOL = 5 in split.js prevents mixing older builds.)
 // bindings: scores, V_cache, out, u{T_new,T_act,page,D,n_heads,group,r0,T_q}, pages[, sel]
-// dispatch: ceil(T_new/8), ceil(D/8), n_heads
-export const attnAVSrc = (sel = 0) => memoSrc(`attn_av_gqa:${sel}`, () => /* wgsl */ `
+// dispatch: decode/verify: ceil(D/16), T_new, n_heads
+//           prefill:       ceil(D/32), ceil(T_new/4), n_heads
+export const attnAVSrc = (sel = 0, prefill = false) => memoSrc(`attn_av_gqa:${sel}:${prefill}`, () => prefill ? /* wgsl */ `
 struct U { T_new: u32, T_act: u32, page: u32, D: u32, n_heads: u32, group: u32, r0: u32, T_q: u32 }
 @group(0) @binding(0) var<storage, read>       scores  : array<f32>;
 @group(0) @binding(1) var<storage, read>       V_cache : array<u32>;
@@ -1369,20 +1712,19 @@ struct U { T_new: u32, T_act: u32, page: u32, D: u32, n_heads: u32, group: u32, 
 @group(0) @binding(4) var<storage, read>       pages   : array<u32>;
 ${sel ? `@group(0) @binding(5) var<storage, read> sel : array<u32>;` : ''}
 
-@compute @workgroup_size(8, 8)
+@compute @workgroup_size(32, 4)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let t_n = gid.x;
-    let d   = gid.y;
+    let d   = gid.x;
+    let t_n = gid.y;
     let h   = gid.z;
 
-    if (t_n >= u.T_new || d >= u.D || h >= u.n_heads) { return; }
+    if (d >= u.D || t_n >= u.T_new || h >= u.n_heads) { return; }
 
     let QB = min(32u, u.D);
     let RW = u.D / 4u + u.D / QB;
     let h_kv = h / u.group;
     let n_kv = u.n_heads / u.group;
-    let scores_base = h*u.T_new*u.T_act + t_n*u.T_act;
-    // This thread's byte and scale within a row.
+    let scores_base = h * u.T_new * u.T_act + t_n * u.T_act;
     let word  = d / 4u;
     let shift = (d % 4u) * 8u;
     let sc    = u.D / 4u + d / QB;
@@ -1392,30 +1734,98 @@ ${sel ? `    let rowb = (u.r0 + t_n) * ${sel}u;
     let n_sel = sel[rowb];
     for (var j = 0u; j < n_sel; j++) {
         let t = sel[rowb + 1u + j];
-        let r = ((pages[t / u.page]*n_kv + h_kv)*u.page + t % u.page) * RW;
+        let r = ((pages[t / u.page] * n_kv + h_kv) * u.page + t % u.page) * RW;
         let q = f32(extractBits(bitcast<i32>(V_cache[r + word]), shift, 8u));
         sum += scores[scores_base + j] * (q * bitcast<f32>(V_cache[r + sc]));
-    }` : `    var i = 0u;
+    }` : `    var p = 0u;
+    var i = 0u;
     loop {
         if (i >= u.T_act) { break; }
-        let phys = pages[i / u.page];
-        let slot = i % u.page;
-        // Up to the end of this page or the end of the context, whichever is
-        // first.
-        let n = min(u.page - slot, u.T_act - i);
-        let row = ((phys*n_kv + h_kv)*u.page + slot) * RW;
+        let phys = pages[p];
+        let n = min(u.page, u.T_act - i);
+        let row = (phys * n_kv + h_kv) * u.page * RW;
         for (var j = 0u; j < n; j++) {
-            let r = row + j*RW;
+            let r = row + j * RW;
             let q = f32(extractBits(bitcast<i32>(V_cache[r + word]), shift, 8u));
             sum += scores[scores_base + i + j] * (q * bitcast<f32>(V_cache[r + sc]));
         }
         i += n;
+        p += 1u;
     }`}
 
-    out[h*u.T_q*u.D + (u.r0 + t_n)*u.D + d] = sum;
+    out[h * u.T_q * u.D + (u.r0 + t_n) * u.D + d] = sum;
+}
+` : /* wgsl */ `
+struct U { T_new: u32, T_act: u32, page: u32, D: u32, n_heads: u32, group: u32, r0: u32, T_q: u32 }
+@group(0) @binding(0) var<storage, read>       scores  : array<f32>;
+@group(0) @binding(1) var<storage, read>       V_cache : array<u32>;
+@group(0) @binding(2) var<storage, read_write> out     : array<f32>;
+@group(0) @binding(3) var<uniform>             u       : U;
+@group(0) @binding(4) var<storage, read>       pages   : array<u32>;
+${sel ? `@group(0) @binding(5) var<storage, read> sel : array<u32>;` : ''}
+
+var<workgroup> red: array<f32, 256u>;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let d   = wg.x * 16u + lid.x;
+    let tk  = lid.y;
+    let t_n = wg.y;
+    let h   = wg.z;
+    let live = d < u.D && t_n < u.T_new && h < u.n_heads;
+
+    var sum = 0.0;
+    if (live) {
+        let QB = min(32u, u.D);
+        let RW = u.D / 4u + u.D / QB;
+        let h_kv = h / u.group;
+        let n_kv = u.n_heads / u.group;
+        let scores_base = h * u.T_new * u.T_act + t_n * u.T_act;
+        let word  = d / 4u;
+        let shift = (d % 4u) * 8u;
+        let sc    = u.D / 4u + d / QB;
+${sel ? `
+        let rowb = (u.r0 + t_n) * ${sel}u;
+        let n_sel = sel[rowb];
+        for (var j = tk; j < n_sel; j += 16u) {
+            let t = sel[rowb + 1u + j];
+            let r = ((pages[t / u.page] * n_kv + h_kv) * u.page + t % u.page) * RW;
+            let q = f32(extractBits(bitcast<i32>(V_cache[r + word]), shift, 8u));
+            sum += scores[scores_base + j] * (q * bitcast<f32>(V_cache[r + sc]));
+        }` : `
+        var p = 0u;
+        var page_start = 0u;
+        loop {
+            if (page_start >= u.T_act) { break; }
+            let page_end = min(page_start + u.page, u.T_act);
+            let phys = pages[p];
+            let page_base = (phys * n_kv + h_kv) * u.page * RW;
+            var j = page_start + ((tk + 16u - (page_start & 15u)) & 15u);
+            loop {
+                if (j >= page_end) { break; }
+                let r = page_base + (j - page_start) * RW;
+                let q = f32(extractBits(bitcast<i32>(V_cache[r + word]), shift, 8u));
+                sum += scores[scores_base + j] * (q * bitcast<f32>(V_cache[r + sc]));
+                j += 16u;
+            }
+            page_start = page_end;
+            p += 1u;
+        }`}
+    }
+
+    red[tk * 16u + lid.x] = sum;
+    workgroupBarrier();
+    for (var s = 8u; s > 0u; s >>= 1u) {
+        if (tk < s) { red[tk * 16u + lid.x] += red[(tk + s) * 16u + lid.x]; }
+        workgroupBarrier();
+    }
+    if (tk == 0u && live) {
+        out[h * u.T_q * u.D + (u.r0 + t_n) * u.D + d] = red[lid.x];
+    }
 }
 `);
-KERNEL.attn_av_gqa = attnAVSrc(0);
+KERNEL.attn_av_gqa = attnAVSrc(0, false);
 
 // --- QSA (Qwen Sparse Attention) indexer ---
 // A tiny MQA scorer deciding which KV rows an indexed_attention layer reads
@@ -1481,8 +1891,11 @@ fn rne16(v: f32) -> f32 {
 // every segment's rows at once, then preps each segment at its own offset.
 // bindings: proj, qnorm, qQ, rawK, u{T,T_past,off}, tbl
 // dispatch: NH+1, T  (one workgroup per head per token)
-export const qsaPrepSrc = (IXD, NH, ROT, eps) => memoSrc(
-    `qsa_prep:${IXD}:${NH}:${ROT}:${eps}`, () => /* wgsl */ `
+export const qsaPrepSrc = (IXD, NH, ROT, eps) => {
+    if (!Number.isInteger(ROT) || ROT <= 0 || ROT % 2 !== 0 || ROT > IXD) {
+        throw new RangeError(`qsaPrepSrc: ROT (${ROT}) must be a positive even integer <= IXD (${IXD})`);
+    }
+    return memoSrc(`qsa_prep:${IXD}:${NH}:${ROT}:${eps}`, () => /* wgsl */ `
 struct U { T: u32, T_past: u32, off: u32, _b: u32 }
 @group(0) @binding(0) var<storage, read>       proj : array<f32>;
 @group(0) @binding(1) var<storage, read>       qnorm: array<f32>;
@@ -1540,6 +1953,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     }
 }
 `);
+};
 
 // --- qsa_pool ---
 // pooled[b] for the blocks completed by this pass: the f32 mean of the
@@ -1549,8 +1963,11 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 // and the next pass re-pools it from rawK — rawK is full-length, not a ring.
 // bindings: rawK, knorm, pooled, u{b0,nB}, tbl
 // dispatch: nB  (one workgroup per block)
-export const qsaPoolSrc = (IXD, RATIO, ROT, eps) => memoSrc(
-    `qsa_pool:${IXD}:${RATIO}:${ROT}:${eps}`, () => /* wgsl */ `
+export const qsaPoolSrc = (IXD, RATIO, ROT, eps) => {
+    if (!Number.isInteger(ROT) || ROT <= 0 || ROT % 2 !== 0 || ROT > IXD) {
+        throw new RangeError(`qsaPoolSrc: ROT (${ROT}) must be a positive even integer <= IXD (${IXD})`);
+    }
+    return memoSrc(`qsa_pool:${IXD}:${RATIO}:${ROT}:${eps}`, () => /* wgsl */ `
 struct U { b0: u32, nB: u32, _a: u32, _b: u32 }
 @group(0) @binding(0) var<storage, read>       rawK  : array<u32>;
 @group(0) @binding(1) var<storage, read>       knorm : array<f32>;
@@ -1607,6 +2024,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     }
 }
 `);
+};
 
 // --- qsa_score ---
 // scores[t, b] = sum over heads of relu(qQ[t,h] . pooled[b]) / sqrt(IXD),
@@ -1616,19 +2034,20 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 // `off` offsets the qQ rows like qsa_prep's; the scores rows stay
 // segment-local, as qsa_select and the gather kernels read them.
 // bindings: qQ, pooled, scores, u{T,T_past,Bcap,off}
-// dispatch: ceil(T/8), ceil(nB/8)
-export const qsaScoreSrc = (IXD, NH, RATIO) => memoSrc(
-    `qsa_score:${IXD}:${NH}:${RATIO}`, () => /* wgsl */ `
+// dispatch: decode (T==1): ceil(nB/64), 1
+//           prefill:       ceil(nB/8), ceil(T/8)
+export const qsaScoreSrc = (IXD, NH, RATIO, decode = false) => memoSrc(
+    `qsa_score:${IXD}:${NH}:${RATIO}:${decode}`, () => /* wgsl */ `
 struct U { T: u32, T_past: u32, Bcap: u32, off: u32 }
 @group(0) @binding(0) var<storage, read>       qQ    : array<f32>;
 @group(0) @binding(1) var<storage, read>       pooled: array<u32>;
 @group(0) @binding(2) var<storage, read_write> scores: array<f32>;
 @group(0) @binding(3) var<uniform>             u     : U;
 
-@compute @workgroup_size(8, 8)
+@compute @workgroup_size(${decode ? '64, 1' : '8, 8'})
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let t = gid.x;
-    let b = gid.y;
+    let b = gid.x;
+    let t = ${decode ? '0u' : 'gid.y'};
     if (t >= u.T) { return; }
     let nblk = (u.T_past + t + 1u) / ${RATIO}u;
     if (b >= nblk) { return; }
@@ -1816,16 +2235,16 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 
 // --- silu_scale ---
 // a[i] = silu(a[i] * scale), in place: the lowrank gate's silu(down(x)/C).
-// bindings: a, u{N}   dispatch: ceil(N/256)
+// bindings: a, u{N, rowLen}   dispatch: min(ceil(N/256), 4096), rows
 export const siluScaleSrc = (scale) => memoSrc(`silu_scale:${scale}`, () => /* wgsl */ `
-struct U { N: u32 }
+struct U { N: u32, rowLen: u32, _a: u32, _b: u32 }
 @group(0) @binding(0) var<storage, read_write> a: array<f32>;
 @group(0) @binding(1) var<uniform>             u: U;
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let i = gid.x;
-  if (i >= u.N) { return; }
+  let i = gid.y * u.rowLen + gid.x;
+  if (gid.x >= u.rowLen || i >= u.N) { return; }
   let v = a[i] * ${f32lit(scale)};
   a[i] = v / (1.0 + exp(-v));
 }
@@ -1835,9 +2254,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 // out[t, i] = (1/C) * sum over streams c of sigmoid(gate[t, c*H+i]) *
 // xn[t, c*H+i] — the block's single-stream input. Streams summed in
 // ascending order, so a row's bits are batch-independent.
-// bindings: gate, xn, out, u{T,H,C}   dispatch: ceil(T*H/256)
+// bindings: gate, xn, out, u{T,H,C,rowLen}   dispatch: min(ceil(T*H/256), 4096), rows
 KERNEL.hc_mix = /* wgsl */ `
-struct U { T: u32, H: u32, C: u32, _p: u32 }
+struct U { T: u32, H: u32, C: u32, rowLen: u32 }
 @group(0) @binding(0) var<storage, read>       gate: array<f32>;
 @group(0) @binding(1) var<storage, read>       xn  : array<f32>;
 @group(0) @binding(2) var<storage, read_write> out : array<f32>;
@@ -1845,8 +2264,10 @@ struct U { T: u32, H: u32, C: u32, _p: u32 }
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let i = gid.x % u.H;
-  let t = gid.x / u.H;
+  let idx = gid.y * u.rowLen + gid.x;
+  if (gid.x >= u.rowLen) { return; }
+  let i = idx % u.H;
+  let t = idx / u.H;
   if (t >= u.T) { return; }
   let base = t * u.H * u.C + i;
   var acc = 0.0;
@@ -1862,9 +2283,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 // x[t, c*H + i] += out[t, i] * 2*sigmoid(inj[t, c] / C): the block's output
 // written into every stream under its inject gate. The hyper-connection
 // replacement for add_inplace.
-// bindings: x, out, inj, u{T,H,C}   dispatch: ceil(T*H*C/256)
+// bindings: x, out, inj, u{T,H,C,rowLen}   dispatch: min(ceil(T*H*C/256), 4096), rows
 KERNEL.hc_write = /* wgsl */ `
-struct U { T: u32, H: u32, C: u32, _p: u32 }
+struct U { T: u32, H: u32, C: u32, rowLen: u32 }
 @group(0) @binding(0) var<storage, read_write> x  : array<f32>;
 @group(0) @binding(1) var<storage, read>       out: array<f32>;
 @group(0) @binding(2) var<storage, read>       inj: array<f32>;
@@ -1872,9 +2293,11 @@ struct U { T: u32, H: u32, C: u32, _p: u32 }
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let idx = gid.y * u.rowLen + gid.x;
+  if (gid.x >= u.rowLen) { return; }
   let W = u.H * u.C;
-  let i = gid.x % W;
-  let t = gid.x / W;
+  let i = idx % W;
+  let t = idx / W;
   if (t >= u.T) { return; }
   let c = i / u.H;
   let g = 2.0 / (1.0 + exp(-inj[t * u.C + c] / f32(u.C)));
@@ -1885,18 +2308,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 // --- hc_expand ---
 // x[t, c*H + i] = src[t, i] for every stream c: the embedding replicated
 // into the streams (HF's repeat(1, 1, hc_count)).
-// bindings: src, x, u{T,H,C}   dispatch: ceil(T*H*C/256)
+// bindings: src, x, u{T,H,C,rowLen}   dispatch: min(ceil(T*H*C/256), 4096), rows
 KERNEL.hc_expand = /* wgsl */ `
-struct U { T: u32, H: u32, C: u32, _p: u32 }
+struct U { T: u32, H: u32, C: u32, rowLen: u32 }
 @group(0) @binding(0) var<storage, read>       src: array<f32>;
 @group(0) @binding(1) var<storage, read_write> x  : array<f32>;
 @group(0) @binding(2) var<uniform>             u  : U;
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let idx = gid.y * u.rowLen + gid.x;
+  if (gid.x >= u.rowLen) { return; }
   let W = u.H * u.C;
-  let i = gid.x % W;
-  let t = gid.x / W;
+  let i = idx % W;
+  let t = idx / W;
   if (t >= u.T) { return; }
   x[t * W + i] = src[t * u.H + i % u.H];
 }
@@ -1952,15 +2377,16 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 // --- zero_f32 ---
 // a[i] = 0 for i < N: an accumulator cleared inside an open pass, where
 // clearBuffer is not allowed (the MoE combine under hyper-connections).
-// bindings: a, u{N}   dispatch: ceil(N/256)
+// bindings: a, u{N, rowLen}   dispatch: min(ceil(N/256), 4096), rows
 KERNEL.zero_f32 = /* wgsl */ `
-struct U { N: u32 }
+struct U { N: u32, rowLen: u32, _a: u32, _b: u32 }
 @group(0) @binding(0) var<storage, read_write> a: array<f32>;
 @group(0) @binding(1) var<uniform>             u: U;
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  if (gid.x < u.N) { a[gid.x] = 0.0; }
+  let i = gid.y * u.rowLen + gid.x;
+  if (gid.x < u.rowLen && i < u.N) { a[i] = 0.0; }
 }
 `;
 
@@ -1985,17 +2411,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // --- add_inplace ---
 // a[i] += b[i]. Residual connections.
-// bindings: a, b, u{N}                         dispatch: ceil(N/256)
+// bindings: a, b, u{N, rowLen}                 dispatch: min(ceil(N/256), 4096), rows
 KERNEL.add_inplace = /* wgsl */ `
-struct U { N: u32 }
+struct U { N: u32, rowLen: u32, _a: u32, _b: u32 }
 @group(0) @binding(0) var<storage, read_write> a: array<f32>;
 @group(0) @binding(1) var<storage, read>       b: array<f32>;
 @group(0) @binding(2) var<uniform>             u: U;
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let i = gid.x;
-  if (i >= u.N) { return; }
+  let i = gid.y * u.rowLen + gid.x;
+  if (gid.x >= u.rowLen || i >= u.N) { return; }
   a[i] = a[i] + b[i];
 }
 `;
@@ -2004,17 +2430,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 // y[t, j] += b[j] over y[T, N]: a Linear's bias, added after its matmul.
 // Qwen2's q, k and v projections have one; nothing else the kernels run does.
 // `b` is f32 in every build (the converters never quantize or halve it).
-// bindings: y, b, u{total = T*N, N}            dispatch: ceil(total/256)
+// bindings: y, b, u{total = T*N, N, rowLen}    dispatch: min(ceil(total/256), 4096), rows
 KERNEL.add_bias = /* wgsl */ `
-struct U { total: u32, N: u32 }
+struct U { total: u32, N: u32, rowLen: u32, _p: u32 }
 @group(0) @binding(0) var<storage, read_write> y: array<f32>;
 @group(0) @binding(1) var<storage, read>       b: array<f32>;
 @group(0) @binding(2) var<uniform>             u: U;
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let i = gid.x;
-  if (i >= u.total) { return; }
+  let i = gid.y * u.rowLen + gid.x;
+  if (gid.x >= u.rowLen || i >= u.total) { return; }
   y[i] = y[i] + b[i % u.N];
 }
 `;
@@ -2026,16 +2452,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 // (model.js block()), so rows handed to another peer are already halves and
 // a reply is the same however the model is split. Integer ops only, so every
 // GPU rounds alike.
-// bindings: a, u{N}   dispatch: ceil(N/256)
+// bindings: a, u{N, rowLen}   dispatch: min(ceil(N/256), 4096), rows
 KERNEL.round_f16 = /* wgsl */ `
-struct U { N: u32 }
+struct U { N: u32, rowLen: u32, _a: u32, _b: u32 }
 @group(0) @binding(0) var<storage, read_write> a: array<f32>;
 @group(0) @binding(1) var<uniform>             u: U;
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let i = gid.x;
-  if (i >= u.N) { return; }
+  let i = gid.y * u.rowLen + gid.x;
+  if (gid.x >= u.rowLen || i >= u.N) { return; }
   let b = bitcast<u32>(a[i]);
   let sign = b & 0x80000000u;
   let m = b & 0x7fffffffu;
@@ -2089,30 +2515,38 @@ struct U { N: u32, idOff: u32 }
 @group(0) @binding(1) var<storage, read_write> ids: array<f32>;
 @group(0) @binding(2) var<uniform>             u: U;
 
-var<workgroup> bv: array<f32, ${ARGMAX_WG}u>;
+var<workgroup> bk: array<u32, ${ARGMAX_WG}u>;
 var<workgroup> bi: array<u32, ${ARGMAX_WG}u>;
+
+// Monotone f32 -> u32 order key: NaN maps to 0u, below -inf (0x007fffffu),
+// and -0.0 shares +0.0's key so ties resolve to the lower index.
+fn keyOf(v: f32) -> u32 {
+  let b = bitcast<u32>(select(v, 0.0, v == 0.0));
+  if ((b & 0x7f800000u) == 0x7f800000u && (b & 0x007fffffu) != 0u) { return 0u; }
+  return select(~b, b | 0x80000000u, (b & 0x80000000u) == 0u);
+}
 
 @compute @workgroup_size(${ARGMAX_WG})
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
   let base = wg.x * u.N;
-  var best = -3.0e38;
+  var bestK = 0u;
   var at = 0xffffffffu;
   for (var i = lid.x; i < u.N; i += ${ARGMAX_WG}u) {
-    let v = x[base + i];
-    if (v > best) { best = v; at = i; }
+    let k = keyOf(x[base + i]);
+    if (k > bestK || (k == bestK && i < at)) { bestK = k; at = i; }
   }
-  bv[lid.x] = best;
+  bk[lid.x] = bestK;
   bi[lid.x] = at;
   workgroupBarrier();
   for (var s = ${ARGMAX_WG}u / 2u; s > 0u; s >>= 1u) {
     if (lid.x < s) {
-      let v = bv[lid.x + s];
+      let k = bk[lid.x + s];
       let j = bi[lid.x + s];
-      if (v > bv[lid.x] || (v == bv[lid.x] && j < bi[lid.x])) { bv[lid.x] = v; bi[lid.x] = j; }
+      if (k > bk[lid.x] || (k == bk[lid.x] && j < bi[lid.x])) { bk[lid.x] = k; bi[lid.x] = j; }
     }
     workgroupBarrier();
   }
-  if (lid.x == 0u) { ids[u.idOff + wg.x] = f32(bi[0]); }
+  if (lid.x == 0u) { ids[u.idOff + wg.x] = f32(select(bi[0], 0u, bi[0] == 0xffffffffu)); }
 }
 `;
 
@@ -2132,10 +2566,20 @@ struct U { n: u32, M: u32, srcStride: u32, dstStride: u32, row0: u32, _a: u32, _
 @group(0) @binding(2) var<uniform>             u: U;
 
 var<workgroup> sv: array<f32, 1024>;
+var<workgroup> sk: array<u32, 1024>;
 var<workgroup> si: array<u32, 1024>;
 
-fn better(av: f32, ai: u32, bv: f32, bi: u32) -> bool {
-  return av > bv || (av == bv && ai < bi);
+// Monotone f32 -> u32 order key: NaN maps to 1u (below -inf = 0x007fffffu),
+// keeping 0u strictly reserved for out-of-range padding (id == 0xffffffffu)
+// across all stages. -0.0 shares +0.0's key so ties resolve to the lower index.
+fn keyOf(v: f32) -> u32 {
+  let b = bitcast<u32>(select(v, 0.0, v == 0.0));
+  if ((b & 0x7f800000u) == 0x7f800000u && (b & 0x007fffffu) != 0u) { return 1u; }
+  return select(~b, b | 0x80000000u, (b & 0x80000000u) == 0u);
+}
+
+fn better(ak: u32, ai: u32, bk: u32, bi: u32) -> bool {
+  return ak > bk || (ak == bk && ai < bi);
 }
 
 @compute @workgroup_size(256)
@@ -2146,14 +2590,19 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     let k = lid.x + t * 256u;
     let i = base + k;
     if (i < u.n) {
-${first ? `      sv[k] = src[(u.row0 + row) * u.srcStride + i];
+${first ? `      let v = src[(u.row0 + row) * u.srcStride + i];
+      sv[k] = v;
+      sk[k] = keyOf(v);
       si[k] = i;` : `      let p = src[row * u.srcStride + i];
+      let idx = bitcast<u32>(p.y);
       sv[k] = p.x;
-      si[k] = bitcast<u32>(p.y);`}
+      sk[k] = select(keyOf(p.x), 0u, idx == 0xffffffffu);
+      si[k] = idx;`}
     } else {
-      // -inf, below every logit. The u.n & 0u term keeps it out of
-      // constant evaluation, which rejects an infinite f32.
+      // Padding uses key 0u and sentinel id 0xffffffffu so it sorts strictly
+      // after every real logit (including NaN at key 1u) in every stage.
       sv[k] = bitcast<f32>(0xff800000u | (u.n & 0u));
+      sk[k] = 0u;
       si[k] = 0xffffffffu;
     }
   }
@@ -2165,8 +2614,9 @@ ${first ? `      sv[k] = src[(u.row0 + row) * u.srcStride + i];
         let l = i ^ stride;
         if (l > i) {
           let up = (i & size) == 0u;
-          if (up == better(sv[l], si[l], sv[i], si[i])) {
+          if (up == better(sk[l], si[l], sk[i], si[i])) {
             let tv = sv[i]; sv[i] = sv[l]; sv[l] = tv;
+            let tk = sk[i]; sk[i] = sk[l]; sk[l] = tk;
             let ti = si[i]; si[i] = si[l]; si[l] = ti;
           }
         }
@@ -2183,9 +2633,9 @@ ${first ? `      sv[k] = src[(u.row0 + row) * u.srcStride + i];
 // --- silu_mul ---
 // out[i] = silu(gate[i]) * up[i], silu(z) = z / (1 + exp(-z)).
 // Two input buffers and a separate output.
-// bindings: gate, up, out, u{N}                dispatch: ceil(N/256)
+// bindings: gate, up, out, u{N, rowLen}        dispatch: min(ceil(N/256), 4096), rows
 KERNEL.silu_mul = /* wgsl */ `
-struct U { N: u32 }
+struct U { N: u32, rowLen: u32, _a: u32, _b: u32 }
 @group(0) @binding(0) var<storage, read>       gate: array<f32>;
 @group(0) @binding(1) var<storage, read>       up  : array<f32>;
 @group(0) @binding(2) var<storage, read_write> out : array<f32>;
@@ -2193,9 +2643,8 @@ struct U { N: u32 }
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let n = gid.x;
-
-    if (n >= u.N) { return; }
+    let n = gid.y * u.rowLen + gid.x;
+    if (gid.x >= u.rowLen || n >= u.N) { return; }
 
     let scale = 1.0 / (1.0 + exp(-gate[n]));
     out[n] = gate[n] * scale * up[n];
@@ -2238,16 +2687,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var acc = 0.0;
     for (var k = 0u; k < u.K; k = k + 1u) {
         // Tap k reads ${dil === 1 ? 'the row (K-1-k) back' : `${dil} rows apart (the PLE conv's dilation)`}.
-        let tt = i32(u.T_past + t) - i32((u.K - 1u - k) * ${dil}u);
+${hasHist ? `        // With hist, x holds this job's [T, C] rows starting at row 0 and hist
+        // holds the (K-1)*dil rows immediately preceding x[0].
+        let rel = i32(t) - i32((u.K - 1u - k) * ${dil}u);
+        if (rel >= 0) {
+            acc = acc + weight[c * u.K + k] * x[u32(rel) * u.C + c];
+        } else {
+            let hi = rel + i32((u.K - 1u) * ${dil}u);
+            acc = acc + weight[c * u.K + k] * hist[u32(hi) * u.C + c];
+        }` : `        let tt = i32(u.T_past + t) - i32((u.K - 1u - k) * ${dil}u);
         if (tt >= 0) {
             acc = acc + weight[c * u.K + k] * x[u32(tt) * u.C + c];
-        }
-${hasHist ? `        else {
-            // tt < 0 and tt >= T_past - (K-1)*dil by the loop's bounds, so
-            // this index is in [0, (K-1)*dil - 1] of the ring.
-            let hi = tt - i32(u.T_past) + i32((u.K - 1u) * ${dil}u);
-            acc = acc + weight[c * u.K + k] * hist[u32(hi) * u.C + c];
-        }` : ''}
+        }`}
     }
     let s = 1.0 / (1.0 + exp(-acc));
     y[t * u.C + c] = acc * s;
@@ -2456,8 +2907,11 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
 
     for (var t = u.t0; t < u.t0 + u.nT; t = t + 1u) {
         let a = a_raw[t * u.heads + h] + params[u.heads + h];
-        // softplus(a) = log(1+exp(a)). The a>20 branch avoids overflow in exp(a).
-        let sp   = select(log(1.0 + exp(a)), a + log(1.0 + exp(-a)), a > 20.0);
+        // softplus(a) = log(1+exp(a)). Uniform branch avoids eager evaluation
+        // overflow of exp(a) / exp(-a) for |a| > 88.72.
+        var sp: f32;
+        if (a > 20.0) { sp = a + log(1.0 + exp(-a)); }
+        else          { sp = log(1.0 + exp(a)); }
         let g    = exp(-exp(params[h]) * sp);
         let beta = 1.0 / (1.0 + exp(-b_raw[t * u.heads + h]));
 
@@ -2517,9 +2971,9 @@ KERNEL.gated_delta_net_step = gdnStepSrc(128, 128);
 // out[i] = sigmoid(gate[i]) * a[i]: Qwen's attention output gate
 // (`attn_output * torch.sigmoid(gate)`, before o_proj). The buffers are
 // flattened.
-// bindings: gate, a, out, u{N}                 dispatch: ceil(N/256)
+// bindings: gate, a, out, u{N, rowLen}         dispatch: min(ceil(N/256), 4096), rows
 KERNEL.sigmoid_mul = /* wgsl */ `
-struct U { N: u32 }
+struct U { N: u32, rowLen: u32, _a: u32, _b: u32 }
 @group(0) @binding(0) var<storage, read>       gate: array<f32>;
 @group(0) @binding(1) var<storage, read>       a   : array<f32>;
 @group(0) @binding(2) var<storage, read_write> out : array<f32>;
@@ -2527,8 +2981,8 @@ struct U { N: u32 }
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let n = gid.x;
-    if (n >= u.N) { return; }
+    let n = gid.y * u.rowLen + gid.x;
+    if (gid.x >= u.rowLen || n >= u.N) { return; }
     let s = 1.0 / (1.0 + exp(-gate[n]));
     out[n] = s * a[n];
 }
@@ -2595,10 +3049,11 @@ var<workgroup> red: array<f32, ${ROUTE_WG}u>;
 
 // Monotone f32 -> u32: compare(key(a), key(b)) == compare(a, b) for every
 // non-NaN pair. -0 maps to +0's key first, so the two tie (and the index
-// decides), as a CPU float compare would. NaN maps to 0, below everything.
+// decides), as a CPU float compare would. NaN maps to 1u (below -inf =
+// 0x007fffffu), keeping 0u strictly reserved as the already-picked tombstone.
 fn keyOf(v: f32) -> u32 {
     var b = bitcast<u32>(select(v, 0.0, v == 0.0));
-    if ((b & 0x7f800000u) == 0x7f800000u && (b & 0x007fffffu) != 0u) { return 0u; }
+    if ((b & 0x7f800000u) == 0x7f800000u && (b & 0x007fffffu) != 0u) { return 1u; }
     return select(~b, b | 0x80000000u, (b & 0x80000000u) == 0u);
 }
 
@@ -2622,7 +3077,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         var bestI = 0xffffffffu;
         for (var i = t; i < u.nExp; i += ${ROUTE_WG}u) {
             let kk = keys[i];
-            if (kk > bestK || (kk == bestK && i < bestI)) { bestK = kk; bestI = i; }
+            if (kk > 0u && (kk > bestK || (kk == bestK && i < bestI))) { bestK = kk; bestI = i; }
         }
         rv[t] = bestK;
         ri[t] = bestI;
@@ -2935,9 +3390,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 // expert's per-row gate (Qwen3-Next's sigmoid(shared_expert_gate . h)). The
 // gate logit is a column of the router's output, so `stride`/`off` address it
 // there and no separate matmul runs.
-// bindings: g, y, out, u{T, H, stride, off}      dispatch: ceil(T*H/256)
+// bindings: g, y, out, u{T, H, stride, off, rowLen}   dispatch: min(ceil(T*H/256), 4096), rows
 KERNEL.sigmoid_scale_add = /* wgsl */ `
-struct U { T: u32, H: u32, stride: u32, off: u32 }
+struct U { T: u32, H: u32, stride: u32, off: u32, rowLen: u32, _a: u32, _b: u32, _c: u32 }
 @group(0) @binding(0) var<storage, read>       g:   array<f32>;
 @group(0) @binding(1) var<storage, read>       y:   array<f32>;
 @group(0) @binding(2) var<storage, read_write> out: array<f32>;
@@ -2945,8 +3400,8 @@ struct U { T: u32, H: u32, stride: u32, off: u32 }
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let n = gid.x;
-    if (n >= u.T * u.H) { return; }
+    let n = gid.y * u.rowLen + gid.x;
+    if (gid.x >= u.rowLen || n >= u.T * u.H) { return; }
     let t = n / u.H;
     let s = 1.0 / (1.0 + exp(-g[t * u.stride + u.off]));
     out[n] += s * y[n];
@@ -2978,6 +3433,9 @@ export function matmulNobias(device, pass, X, W, Y, M, K, N) {
     // Three weight formats and three shapes. Each combination is a separate
     // compiled source, not a branch in the shader.
     if (q8) {
+        if (K % 4 !== 0) {
+            throw new RangeError(`matmulNobias q8: K (${K}) must be a multiple of 4`);
+        }
         // Past 8 rows, the kernel that stages X in workgroup memory.
         const R = gemvRows(M);
         const many = rows && M > 8 && rowsQ8Fits(q8.group, R);
@@ -2992,7 +3450,7 @@ export function matmulNobias(device, pass, X, W, Y, M, K, N) {
         const cols = Math.max(1, Math.floor(256 / (q8.group / 4)));
         if (gemv) dispatch(pass, p, bg, Math.ceil(N / cols), M, 1, name);
         else if (rows) dispatch(pass, p, bg, Math.ceil(N / cols), 1, 1, name);
-        else dispatch(pass, p, bg, Math.ceil(N / 16), Math.ceil(M / 16), 1, name);
+        else dispatch(pass, p, bg, Math.ceil(N / TILE_N), Math.ceil(M / TILE_M), 1, name);
         return;
     }
 
@@ -3004,7 +3462,7 @@ export function matmulNobias(device, pass, X, W, Y, M, K, N) {
     const bg = bind(device, p, [X, W, Y, u]);
     if (gemv) dispatch(pass, p, bg, Math.ceil(N / GEMV_COLS), M, 1, name);
     else if (rows) dispatch(pass, p, bg, Math.ceil(N / GEMV_COLS), 1, 1, name);
-    else dispatch(pass, p, bg, Math.ceil(N / 16), Math.ceil(M / 16), 1, name);
+    else dispatch(pass, p, bg, Math.ceil(N / TILE_N), Math.ceil(M / TILE_M), 1, name);
 }
 
 // out[T,H] = wte[ids[t]]
@@ -3017,12 +3475,25 @@ export function gatherEmbedNoPos(device, pass, ids, wte, out, T, H) {
     dispatch(pass, p, bg, Math.ceil(H / 64), T, 1, 'gather_embed');
 }
 
+// Compute a 2D workgroup grid covering `N` items (wgSize threads per workgroup)
+// without exceeding WebGPU's 65,535 maxComputeWorkgroupsPerDimension limit.
+const WG_X_MAX = 4096;
+function dispatch2D(N, wgSize = 256) {
+    const totalWg = Math.ceil(N / wgSize);
+    const wgX = Math.min(totalWg, WG_X_MAX);
+    const wgY = Math.ceil(totalWg / wgX);
+    return { wgX, wgY, rowLen: wgX * wgSize };
+}
+
 // y[T,H] = rmsnorm(x[T,H]) * weight[H]
 export function rmsnorm(device, pass, x, weight, y, T, H, eps = DIMS.rms_eps) {
+    if (T === 0) return;
+    const wgX = Math.min(T, WG_X_MAX);
+    const wgY = Math.ceil(T / wgX);
     const p  = getPipeline(device, rmsnormSrc(eps, isF16(weight)));
-    const u  = uniform(device, u4(T, H));
+    const u  = uniform(device, u4(T, H, wgX));
     const bg = bind(device, p, [x, weight, y, u]);
-    dispatch(pass, p, bg, T, 1, 1, pass.prof && `rmsnorm ${H}`);
+    dispatch(pass, p, bg, wgX, wgY, 1, pass.prof && `rmsnorm ${H}`);
 }
 
 // src[T, nHeads*D] → dst[nHeads, T, D]
@@ -3055,15 +3526,16 @@ export const kvRowWords = (D) => D / 4 + D / Math.min(32, D);
 // { theta, scaling, rotDim } for K and null for V.
 export function storeKV(device, pass, src, cache, T_new, T_past, pageTokens, nKV, D,
                         rope = null, pages = null) {
-    const p   = getPipeline(device, KERNEL.store_kv);
+    const n   = T_new * nKV * (D / Math.min(32, D));
+    if (n === 0) return;
+    const p   = getPipelineDyn(device, KERNEL.store_kv, ['r', 'rw', 'u*', 'r', 'r']);
     const rot = rope ? (rope.rotDim ?? D) : 0;
-    const u   = uniform(device, u8(T_new, T_past, pageTokens, nKV, D, rot));
+    const u   = dynUniform(device, pass, u8(T_new, T_past, pageTokens, nKV, D, rot));
     // V binds the (smallest) table too, so the layout is one bind group shape.
     const tbl = ropeTable(device, rope ? rot : 2, rope?.theta ?? DIMS.rope_theta,
                           rope ? T_past + T_new : 1, rope?.scaling);
-    const bg  = bind(device, p, [src, cache, u, pages ?? onePage(device), tbl]);
-    const n   = T_new * nKV * (D / Math.min(32, D));
-    dispatch(pass, p, bg, Math.ceil(n / 64), 1, 1, 'store_kv');
+    dispatchDyn(device, pass, p, [src, cache, u.buf, pages ?? onePage(device), tbl], 2, u,
+                Math.ceil(n / 64), 1, 1, 'store_kv');
 }
 
 // Rows of an int8 cache read back as f32 [rows, D], for checks. `words` is
@@ -3135,6 +3607,7 @@ export function ropeTable(device, D, theta, needPos, scaling) {
 
     const buf = uploadF32(device, data);
     cache.set(key, { cap, buf });
+    if (hit) retireBuffer(device, hit.buf);
     return buf;
 }
 
@@ -3144,11 +3617,12 @@ export function ropeTable(device, D, theta, needPos, scaling) {
 export function rope(device, pass, buf, nHeads, T, D, T_past, timeStride, row0 = 0,
                      theta = DIMS.rope_theta, scaling = DIMS.rope_scaling, rotDim = D,
                      pages = null) {
-    const p   = getPipeline(device, KERNEL.rope);
-    const u   = uniform(device, u8(nHeads, T, rotDim, D, T_past, timeStride, row0));
+    if (T === 0 || nHeads === 0 || rotDim === 0) return;
+    const p   = getPipelineDyn(device, KERNEL.rope, ['rw', 'u*', 'r', 'r']);
+    const u   = dynUniform(device, pass, u8(nHeads, T, rotDim, D, T_past, timeStride, row0));
     const tbl = ropeTable(device, rotDim, theta, T_past + T, scaling);
-    const bg  = bind(device, p, [buf, u, tbl, pages ?? onePage(device)]);
-    dispatch(pass, p, bg, Math.ceil((rotDim / 2) / 64), T, nHeads, 'rope');
+    dispatchDyn(device, pass, p, [buf, u.buf, tbl, pages ?? onePage(device)], 1, u,
+                Math.ceil((rotDim / 2) / 64), T, nHeads, 'rope');
 }
 
 // scores[nHeads, T_new, T_act] = Q @ K_cache^T / sqrt(D), for Q's rows
@@ -3158,24 +3632,33 @@ export function rope(device, pass, buf, nHeads, T, D, T_past, timeStride, row0 =
 export function qkScoresGQA(device, pass, Q, Kcache, scores,
                             T_new, T_act, pageTokens, D, nHeads, group, pages = null,
                             r0 = 0, T_q = T_new, sel = null, selStride = 0) {
-    const p  = getPipeline(device, qkScoresSrc(sel ? selStride : 0));
-    const u  = uniform(device, u8(T_new, T_act, pageTokens, D, nHeads, group, r0, T_q));
-    const bufs = [Q, Kcache, scores, u, pages ?? onePage(device)];
+    if (T_new === 0 || T_act === 0 || nHeads === 0) return;
+    const decode = T_new === 1;
+    const spec = sel ? ['r', 'r', 'rw', 'u*', 'r', 'r'] : ['r', 'r', 'rw', 'u*', 'r'];
+    const p  = getPipelineDyn(device, qkScoresSrc(sel ? selStride : 0, decode), spec);
+    const u  = dynUniform(device, pass, u8(T_new, T_act, pageTokens, D, nHeads, group, r0, T_q));
+    const bufs = [Q, Kcache, scores, u.buf, pages ?? onePage(device)];
     if (sel) bufs.push(sel);
-    const bg = bind(device, p, bufs);
-    dispatch(pass, p, bg, Math.ceil(T_new / 8), Math.ceil(T_act / 8), nHeads, 'qk_scores');
+    dispatchDyn(device, pass, p, bufs, 3, u,
+                decode ? Math.ceil(T_act / 64) : Math.ceil(T_act / 8),
+                decode ? 1 : Math.ceil(T_new / 8),
+                nHeads, 'qk_scores');
 }
 
 // scores += what a k_proj bias contributes (see k_bias_scores). `rope` is
 // what storeKV takes: { theta, scaling, rotDim }.
 export function kBiasScores(device, pass, Q, bias, scores, T_new, T_act, D, nHeads, group,
                             rope, r0 = 0, T_q = T_new) {
-    const p   = getPipeline(device, KERNEL.k_bias_scores);
+    if (T_new === 0 || T_act === 0 || nHeads === 0) return;
+    const decode = T_new === 1;
+    const p   = getPipelineDyn(device, kBiasScoresSrc(decode), ['r', 'r', 'rw', 'u*', 'r']);
     const rot = rope.rotDim ?? D;
-    const u   = uniform(device, u8(T_new, T_act, D, nHeads, group, r0, T_q, rot));
+    const u   = dynUniform(device, pass, u8(T_new, T_act, D, nHeads, group, r0, T_q, rot));
     const tbl = ropeTable(device, rot, rope.theta ?? DIMS.rope_theta, T_act, rope.scaling);
-    const bg  = bind(device, p, [Q, bias, scores, u, tbl]);
-    dispatch(pass, p, bg, Math.ceil(T_new / 8), Math.ceil(T_act / 8), nHeads, 'k_bias_scores');
+    dispatchDyn(device, pass, p, [Q, bias, scores, u.buf, tbl], 3, u,
+                decode ? Math.ceil(T_act / 64) : Math.ceil(T_act / 8),
+                decode ? 1 : Math.ceil(T_new / 8),
+                nHeads, 'k_bias_scores');
 }
 
 // In-place causal softmax over scores[nHeads, T_new, T_act]. With `sel`, the
@@ -3183,22 +3666,29 @@ export function kBiasScores(device, pass, Q, bias, scores, T_new, T_act, D, nHea
 // row's index into the list buffer) instead.
 export function causalSoftmax(device, pass, scores, T_new, T_act, T_past, nHeads,
                               sel = null, selStride = 0) {
-    const p  = getPipeline(device, causalSoftmaxSrc(sel ? selStride : 0));
-    const u  = uniform(device, u4(T_new, T_act, T_past, nHeads));
-    const bg = bind(device, p, sel ? [scores, u, sel] : [scores, u]);
-    dispatch(pass, p, bg, T_new, nHeads, 1, 'causal_softmax');
+    if (T_new === 0 || nHeads === 0) return;
+    const spec = sel ? ['rw', 'u*', 'r'] : ['rw', 'u*'];
+    const p  = getPipelineDyn(device, causalSoftmaxSrc(sel ? selStride : 0), spec);
+    const u  = dynUniform(device, pass, u4(T_new, T_act, T_past, nHeads));
+    dispatchDyn(device, pass, p, sel ? [scores, u.buf, sel] : [scores, u.buf], 1, u,
+                T_new, nHeads, 1, 'causal_softmax');
 }
 
 // out[nHeads, T_q, D] rows r0 .. r0+T_new-1 = scores @ V_cache
 export function attnAVGQA(device, pass, scores, Vcache, out,
                           T_new, T_act, pageTokens, D, nHeads, group, pages = null,
                           r0 = 0, T_q = T_new, sel = null, selStride = 0) {
-    const p  = getPipeline(device, attnAVSrc(sel ? selStride : 0));
-    const u  = uniform(device, u8(T_new, T_act, pageTokens, D, nHeads, group, r0, T_q));
-    const bufs = [scores, Vcache, out, u, pages ?? onePage(device)];
+    if (T_new === 0 || D === 0 || nHeads === 0) return;
+    const prefill = T_q > GEMV_ROWS_MAX;
+    const spec = sel ? ['r', 'r', 'rw', 'u*', 'r', 'r'] : ['r', 'r', 'rw', 'u*', 'r'];
+    const p  = getPipelineDyn(device, attnAVSrc(sel ? selStride : 0, prefill), spec);
+    const u  = dynUniform(device, pass, u8(T_new, T_act, pageTokens, D, nHeads, group, r0, T_q));
+    const bufs = [scores, Vcache, out, u.buf, pages ?? onePage(device)];
     if (sel) bufs.push(sel);
-    const bg = bind(device, p, bufs);
-    dispatch(pass, p, bg, Math.ceil(T_new / 8), Math.ceil(D / 8), nHeads, 'attn_av');
+    dispatchDyn(device, pass, p, bufs, 3, u,
+                prefill ? Math.ceil(D / 32) : Math.ceil(D / 16),
+                prefill ? Math.ceil(T_new / 4) : T_new,
+                nHeads, 'attn_av');
 }
 
 // --- QSA indexer wrappers (see the kernel section's overview) ---
@@ -3207,41 +3697,48 @@ export function attnAVGQA(device, pass, scores, Vcache, out,
 // session's rawK at absolute positions T_past ..
 export function qsaPrep(device, pass, proj, qnorm, qQ, rawK, T, T_past, nh, ixD,
                         rot, eps, theta, scaling = undefined, rowOff = 0) {
-    const p   = getPipeline(device, qsaPrepSrc(ixD, nh, rot, eps));
-    const u   = uniform(device, u4(T, T_past, rowOff));
+    if (T === 0) return;
+    const p   = getPipelineDyn(device, qsaPrepSrc(ixD, nh, rot, eps),
+                               ['r', 'r', 'rw', 'rw', 'u*', 'r']);
+    const u   = dynUniform(device, pass, u4(T, T_past, rowOff));
     const tbl = ropeTable(device, rot, theta, T_past + T, scaling);
-    const bg  = bind(device, p, [proj, qnorm, qQ, rawK, u, tbl]);
-    dispatch(pass, p, bg, nh + 1, T, 1, 'qsa_prep');
+    dispatchDyn(device, pass, p, [proj, qnorm, qQ, rawK, u.buf, tbl], 4, u, nh + 1, T, 1, 'qsa_prep');
 }
 
 // Pool blocks [b0, b0+nB) of the session's rawK into pooled keys.
 export function qsaPool(device, pass, rawK, knorm, pooled, b0, nB, ixD, ratio,
                         rot, eps, theta, scaling = undefined) {
     if (nB <= 0) return;
-    const p   = getPipeline(device, qsaPoolSrc(ixD, ratio, rot, eps));
-    const u   = uniform(device, u4(b0, nB));
+    const p   = getPipelineDyn(device, qsaPoolSrc(ixD, ratio, rot, eps),
+                               ['r', 'r', 'rw', 'u*', 'r']);
+    const u   = dynUniform(device, pass, u4(b0, nB));
     const tbl = ropeTable(device, rot, theta, (b0 + nB) * ratio, scaling);
-    const bg  = bind(device, p, [rawK, knorm, pooled, u, tbl]);
-    dispatch(pass, p, bg, nB, 1, 1, 'qsa_pool');
+    dispatchDyn(device, pass, p, [rawK, knorm, pooled, u.buf, tbl], 3, u, nB, 1, 1, 'qsa_pool');
 }
 
 // scores[t, b] over visible complete blocks; `bMax` bounds the dispatch
 // (blocks visible to the last row), `bCap` is the buffer's row stride.
 export function qsaScore(device, pass, qQ, pooled, scores, T, T_past, nh, ixD,
                          ratio, bMax, bCap, rowOff = 0) {
-    const p  = getPipeline(device, qsaScoreSrc(ixD, nh, ratio));
-    const u  = uniform(device, u4(T, T_past, bCap, rowOff));
-    const bg = bind(device, p, [qQ, pooled, scores, u]);
-    dispatch(pass, p, bg, Math.ceil(T / 8), Math.ceil(Math.max(bMax, 1) / 8), 1, 'qsa_score');
+    if (T === 0) return;
+    const decode = T === 1;
+    const p  = getPipelineDyn(device, qsaScoreSrc(ixD, nh, ratio, decode),
+                              ['r', 'r', 'rw', 'u*']);
+    const u  = dynUniform(device, pass, u4(T, T_past, bCap, rowOff));
+    const nb = Math.max(bMax, 1);
+    dispatchDyn(device, pass, p, [qQ, pooled, scores, u.buf], 3, u,
+                decode ? Math.ceil(nb / 64) : Math.ceil(nb / 8),
+                decode ? 1 : Math.ceil(T / 8),
+                1, 'qsa_score');
 }
 
 // The per-row selection lists for T rows at T_past. `k` is blockTopk and
 // `stride` the list stride (budget + ratio u32 per row).
 export function qsaSelect(device, pass, scores, sel, T, T_past, ratio, k, bCap, stride) {
-    const p  = getPipeline(device, qsaSelectSrc(ratio, k, stride));
-    const u  = uniform(device, u4(T, T_past, bCap));
-    const bg = bind(device, p, [scores, sel, u]);
-    dispatch(pass, p, bg, T, 1, 1, 'qsa_select');
+    if (T === 0) return;
+    const p  = getPipelineDyn(device, qsaSelectSrc(ratio, k, stride), ['r', 'rw', 'u*']);
+    const u  = dynUniform(device, pass, u4(T, T_past, bCap));
+    dispatchDyn(device, pass, p, [scores, sel, u.buf], 2, u, T, 1, 1, 'qsa_select');
 }
 
 // --- hyper-connection wrappers (see the kernel section's overview) ---
@@ -3256,34 +3753,45 @@ export function hcNorm(device, pass, x, weight, y, T, H, C, eps) {
 
 // a[i] = silu(a[i] * scale), in place.
 export function siluScale(device, pass, a, N, scale) {
+    if (N === 0) return;
+    const { wgX, wgY, rowLen } = dispatch2D(N);
     const p  = getPipeline(device, siluScaleSrc(scale));
-    const u  = uniform(device, u4(N));
+    const u  = uniform(device, u4(N, rowLen));
     const bg = bind(device, p, [a, u]);
-    dispatch(pass, p, bg, Math.ceil(N / 256), 1, 1, 'silu_scale');
+    dispatch(pass, p, bg, wgX, wgY, 1, 'silu_scale');
 }
 
 // out[T, H] = the sigmoid-gated mean of xn's streams.
 export function hcMix(device, pass, gate, xn, out, T, H, C) {
+    const total = T * H;
+    if (total === 0) return;
+    const { wgX, wgY, rowLen } = dispatch2D(total);
     const p  = getPipeline(device, KERNEL.hc_mix);
-    const u  = uniform(device, u4(T, H, C));
+    const u  = uniform(device, u4(T, H, C, rowLen));
     const bg = bind(device, p, [gate, xn, out, u]);
-    dispatch(pass, p, bg, Math.ceil((T * H) / 256), 1, 1, 'hc_mix');
+    dispatch(pass, p, bg, wgX, wgY, 1, 'hc_mix');
 }
 
 // x[t, c*H+i] += out[t, i] * 2*sigmoid(inj[t, c]/C).
 export function hcWrite(device, pass, x, out, inj, T, H, C) {
+    const total = T * H * C;
+    if (total === 0) return;
+    const { wgX, wgY, rowLen } = dispatch2D(total);
     const p  = getPipeline(device, KERNEL.hc_write);
-    const u  = uniform(device, u4(T, H, C));
+    const u  = uniform(device, u4(T, H, C, rowLen));
     const bg = bind(device, p, [x, out, inj, u]);
-    dispatch(pass, p, bg, Math.ceil((T * H * C) / 256), 1, 1, 'hc_write');
+    dispatch(pass, p, bg, wgX, wgY, 1, 'hc_write');
 }
 
 // x[t, c*H+i] = src[t, i] for every stream.
 export function hcExpand(device, pass, src, x, T, H, C) {
+    const total = T * H * C;
+    if (total === 0) return;
+    const { wgX, wgY, rowLen } = dispatch2D(total);
     const p  = getPipeline(device, KERNEL.hc_expand);
-    const u  = uniform(device, u4(T, H, C));
+    const u  = uniform(device, u4(T, H, C, rowLen));
     const bg = bind(device, p, [src, x, u]);
-    dispatch(pass, p, bg, Math.ceil((T * H * C) / 256), 1, 1, 'hc_expand');
+    dispatch(pass, p, bg, wgX, wgY, 1, 'hc_expand');
 }
 
 // out[t, c*H+i] = the PLE gate of (row t, stream c) times value[t, i].
@@ -3296,10 +3804,12 @@ export function pleGate(device, pass, kn, qn, value, out, T, H, C) {
 
 // a[0, N) = 0, inside a pass.
 export function zeroF32(device, pass, a, N) {
+    if (N === 0) return;
+    const { wgX, wgY, rowLen } = dispatch2D(N);
     const p  = getPipeline(device, KERNEL.zero_f32);
-    const u  = uniform(device, u4(N));
+    const u  = uniform(device, u4(N, rowLen));
     const bg = bind(device, p, [a, u]);
-    dispatch(pass, p, bg, Math.ceil(N / 256), 1, 1, 'zero_f32');
+    dispatch(pass, p, bg, wgX, wgY, 1, 'zero_f32');
 }
 
 // heads[nHeads, T, D] → out[T, nHeads*D]
@@ -3312,37 +3822,44 @@ export function mergeHeads(device, pass, heads, out, T, nHeads, D) {
 
 // a[i] += b[i]
 export function addInplace(device, pass, a, b, N) {
+    if (N === 0) return;
+    const { wgX, wgY, rowLen } = dispatch2D(N);
     const p  = getPipeline(device, KERNEL.add_inplace);
-    const u  = uniform(device, u4(N));
+    const u  = uniform(device, u4(N, rowLen));
     const bg = bind(device, p, [a, b, u]);
-    dispatch(pass, p, bg, Math.ceil(N / 256), 1, 1, 'add_inplace');
+    dispatch(pass, p, bg, wgX, wgY, 1, 'add_inplace');
 }
 
 // y[T, N] += b[N], row by row (see add_bias).
 export function addBias(device, pass, y, b, T, N) {
+    const total = T * N;
+    if (total === 0) return;
+    const { wgX, wgY, rowLen } = dispatch2D(total);
     const p  = getPipeline(device, KERNEL.add_bias);
-    const u  = uniform(device, u4(T * N, N));
+    const u  = uniform(device, u4(total, N, rowLen));
     const bg = bind(device, p, [y, b, u]);
-    dispatch(pass, p, bg, Math.ceil(T * N / 256), 1, 1, 'add_bias');
+    dispatch(pass, p, bg, wgX, wgY, 1, 'add_bias');
 }
 
 // a[0, N) rounded in place to f16 values (see round_f16).
 export function roundF16(device, pass, a, N) {
+    if (N === 0) return;
+    const { wgX, wgY, rowLen } = dispatch2D(N);
     const p  = getPipeline(device, KERNEL.round_f16);
-    const u  = uniform(device, u4(N));
+    const u  = uniform(device, u4(N, rowLen));
     const bg = bind(device, p, [a, u]);
-    dispatch(pass, p, bg, Math.ceil(N / 256), 1, 1, 'round_f16');
+    dispatch(pass, p, bg, wgX, wgY, 1, 'round_f16');
 }
 
 // dst[dstOff, dstOff + N) = src[srcOff, srcOff + N), inside a compute pass.
 // Offsets and N are in floats.
 export function copyF32(device, pass, src, dst, N, srcOff = 0, dstOff = 0) {
+    if (N === 0) return;
+    const { wgX, wgY, rowLen } = dispatch2D(N);
     const p  = getPipeline(device, KERNEL.copy_f32);
-    const wgX = Math.min(Math.ceil(N / 256), 4096);
-    const rowLen = wgX * 256;
     const u  = uniform(device, u4(N, rowLen, srcOff, dstOff));
     const bg = bind(device, p, [src, dst, u]);
-    dispatch(pass, p, bg, wgX, Math.ceil(N / rowLen), 1, 'copy_f32');
+    dispatch(pass, p, bg, wgX, wgY, 1, 'copy_f32');
 }
 
 // The top M (value, index) pairs of each of T rows of `logits` [., V] from row
@@ -3380,10 +3897,12 @@ export function argmaxRows(device, pass, x, ids, T, N, idOff = 0) {
 
 // out[i] = silu(gate[i]) * up[i]
 export function siluMul(device, pass, gate, up, out, N) {
+    if (N === 0) return;
+    const { wgX, wgY, rowLen } = dispatch2D(N);
     const p  = getPipeline(device, KERNEL.silu_mul);
-    const u  = uniform(device, u4(N));
+    const u  = uniform(device, u4(N, rowLen));
     const bg = bind(device, p, [gate, up, out, u]);
-    dispatch(pass, p, bg, Math.ceil(N / 256), 1, 1, 'silu_mul');
+    dispatch(pass, p, bg, wgX, wgY, 1, 'silu_mul');
 }
 
 // out[t,c] = silu of a depthwise causal conv of x over the last K positions,
@@ -3428,10 +3947,12 @@ export function gatedDeltaNetStep(device, pass, q, k, v, aRaw, bRaw, params,
 
 // out[i] = sigmoid(gate[i]) * a[i]
 export function sigmoidMul(device, pass, gate, a, out, N) {
+    if (N === 0) return;
+    const { wgX, wgY, rowLen } = dispatch2D(N);
     const p  = getPipeline(device, KERNEL.sigmoid_mul);
-    const u  = uniform(device, u4(N));
+    const u  = uniform(device, u4(N, rowLen));
     const bg = bind(device, p, [gate, a, out, u]);
-    dispatch(pass, p, bg, Math.ceil(N / 256), 1, 1, 'sigmoid_mul');
+    dispatch(pass, p, bg, wgX, wgY, 1, 'sigmoid_mul');
 }
 
 // Top-K expert routing for T rows of router logits (see moe_route). `stride`
@@ -3486,8 +4007,11 @@ export function moeDnc(device, pass, h, down, sel, selw, x, T, K, inter, H) {
 // out[t] += sigmoid(g[t*stride + off]) * y[t]: the shared expert's gate,
 // read straight out of the router's logits.
 export function sigmoidScaleAdd(device, pass, g, y, out, T, H, stride, off) {
+    const total = T * H;
+    if (total === 0) return;
+    const { wgX, wgY, rowLen } = dispatch2D(total);
     const p  = getPipeline(device, KERNEL.sigmoid_scale_add);
-    const u  = uniform(device, u4(T, H, stride, off));
+    const u  = uniform(device, u8(T, H, stride, off, rowLen));
     const bg = bind(device, p, [g, y, out, u]);
-    dispatch(pass, p, bg, Math.ceil((T * H) / 256), 1, 1, 'sigmoid_scale_add');
+    dispatch(pass, p, bg, wgX, wgY, 1, 'sigmoid_scale_add');
 }

@@ -340,6 +340,9 @@ export function checkManifest(manifest, d = dimsFromManifest(manifest)) {
                 + `predecessor slots implement trigrams`);
     }
 
+    if (manifest.dtype === 'q8' && manifest.tied_lm_head !== false && d.hidden % 4 !== 0)
+        problems.push(`hidden (${d.hidden}) must be a multiple of 4 for q8 tied lm_head`);
+
     return problems;
 }
 
@@ -636,6 +639,11 @@ async function uploadTensors(device, blob, entries, filename, expected, dtype = 
                 if (e.offset % 4 || e.scales_offset % 4)
                     throw new Error(`${filename}:${name} q8 offsets ${e.offset}/`
                         + `${e.scales_offset} are not 4-byte aligned`);
+                // Every 2D q8 projection (all matmul weights; wte is also checked
+                // in checkManifest when tied to lm_head) packs 4 int8s per u32 along K.
+                if (name !== 'wte' && shape.length >= 2 && shape[1] % 4 !== 0)
+                    throw new Error(`${filename}:${name} q8 inner dim K (${shape[1]}) `
+                        + `must be a multiple of 4`);
                 const ngroup = Math.ceil(shape[1] / e.group);
                 if (e.scales_size !== shape[0] * ngroup * 4)
                     throw new Error(`${filename}:${name} scales are ${e.scales_size} bytes, `
@@ -855,6 +863,9 @@ export function uploadExpertRecords(device, blob, desc, d) {
             if (sl.dtype === 'q8') {
                 if (sl.scales_offset == null || !sl.group)
                     throw new Error(`${desc.file}:${name} is q8 but carries no scales/group`);
+                if (sl.shape[1] % 4 !== 0)
+                    throw new Error(`${desc.file}:${name} q8 inner dim K (${sl.shape[1]}) `
+                        + `must be a multiple of 4`);
                 const data = new Uint8Array(n * sl.size);
                 const scales = new Float32Array(n * (sl.scales_size / 4));
                 for (let e = 0; e < n; e++) {

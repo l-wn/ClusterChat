@@ -15,8 +15,10 @@
 // checkpoints hand boundary rows rowWidth() wide, position-0 jobs carry
 // `plePrev` and keep their ids through the PLE block's holder (route.js) —
 // rows a version-3 peer would mis-split, and jobs it would strip the ids
-// from before the PLE block could hash them.
-export const PROTOCOL = 4;
+// from before the PLE block could hash them. 5: attn_av_gqa uses a 16-way
+// cooperative reduction whose summation order differs from version 4, and
+// PLE checkpoints replay rc.pleRing on speculative rejection.
+export const PROTOCOL = 5;
 
 // --- The position line ---
 
@@ -429,10 +431,11 @@ export const SPEC_COLS = 8;
 // (model.js makeReplayLayer): the recurrent state and conv rings as they were
 // before a verify job, and that job's per-token inputs, enough to re-run its
 // first k tokens after a rejection.
-export function replayLayerBytes(d, cols = SPEC_COLS) {
+export function replayLayerBytes(d, cols = SPEC_COLS, ple = false) {
     if (!d.linear) return 0;
     const { nV, keyDim, valueDim } = d.linear;
-    return recurrentStateBytes(d) + cols * (keyDim * 2 + valueDim + nV * 2) * 4;
+    const base = recurrentStateBytes(d) + cols * (keyDim * 2 + valueDim + nV * 2) * 4;
+    return ple && d.ple ? base + pleRingBytes(d) + cols * rowWidth(d) * 4 : base;
 }
 
 // Everything one held block costs on the GPU: its weights, plus its share of
@@ -453,10 +456,11 @@ export function blockBytes(d, { nMax = DEFAULT_CTX, slots = SLOTS, sessions = SE
     // both a position-addressed cache and per-session state.
     const stateBytes = (k, i = null) => {
         if (k === 'linear_attention') {
-            // The PLE layer's conv ring rides on its recurrent state.
-            const ring = i != null && d.ple?.layer === i ? pleRingBytes(d) : 0;
+            // The PLE layer's conv ring rides on its recurrent state and its replay slot.
+            const ple = i != null && d.ple?.layer === i;
+            const ring = ple ? pleRingBytes(d) : 0;
             return (recurrentStateBytes(d) + ring) * (sessions + snaps)
-                + replayLayerBytes(d) * spec;
+                + replayLayerBytes(d, SPEC_COLS, ple) * spec;
         }
         const kv = kvRowBytes(d) * nMax * 2 * slots;
         if (k === 'indexed_attention')

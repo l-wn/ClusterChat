@@ -68,9 +68,75 @@ function linearWeights(device, d, rng) {
 export async function runSpecTests(device) {
     const rows = [];
     for (const [label, d] of SHAPES) await runShape(device, d, label, rows);
+    await runPleSpec(device, rows);
     const failed = rows.filter((r) => !r.ok);
     console.log(`spec tests: ${rows.length - failed.length}/${rows.length} passed`);
     return { ok: failed.length === 0, rows };
+}
+
+// PLE + linear_attention speculative verify/rejection must restore rc.pleRing
+// bitwise to match plain decoding.
+async function runPleSpec(device, rows) {
+    const assert = (name, ok, detail = '') => rows.push({ name: `ple: ${name}`, ok, detail });
+    const d = {
+        ...dims(),
+        ple: { layer: 0, conv_kernel: 4, dilation: 2, embed_dim: 16 },
+    };
+    const H = d.hidden, pd = d.ple.embed_dim;
+    const rng = makeRng(99);
+    const up = (a) => uploadF32(device, a);
+    const w = { layers: [{
+        ...linearWeights(device, d, rng),
+        ple_key: up(rand(H * pd, rng, 0.2)),
+        ple_norm_key: up(rand(H, rng, 0.1, 1)),
+        ple_value: up(rand(H * pd, rng, 0.2)),
+        ple_norm_query: up(rand(H, rng, 0.1, 1)),
+        ple_norm_conv: up(rand(H, rng, 0.1, 1)),
+        ple_conv: up(rand(H * d.ple.conv_kernel, rng, 0.5)),
+    }] };
+    const s = makeScratch(device, d, 16, 64);
+    const out = makeStorage(device, 16 * H * F32);
+
+    async function job(cache, X, P, T, spec = null) {
+        device.queue.writeBuffer(s.x, 0, X);
+        device.queue.writeBuffer(s.pleRows, 0, P);
+        const enc = device.createCommandEncoder();
+        withPass(enc, (pass) => block(device, pass, d, w, 0, cache, s, T, 0, spec));
+        enc.copyBufferToBuffer(s.x, 0, out, 0, T * H * F32);
+        device.queue.submit([enc.finish()]);
+        return readF32(device, out, T * H * F32);
+    }
+    const state = async (rc) => [
+        await readF32(device, rc.S, rc.S.size), await readF32(device, rc.histQ, rc.histQ.size),
+        await readF32(device, rc.histK, rc.histK.size), await readF32(device, rc.histV, rc.histV.size),
+        await readF32(device, rc.pleRing, rc.pleRing.size),
+    ];
+    const same = (a, b) => a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+    const sameAll = (as, bs) => as.every((a, i) => same(a, bs[i]));
+
+    const n = 5;
+    const prefix = rand(3 * H, rng), prefixP = rand(3 * pd, rng);
+    const verify = rand(n * H, rng), verifyP = rand(n * pd, rng);
+    const next = rand(H, rng), nextP = rand(pd, rng);
+
+    for (const k of [0, 1, 2, n]) {
+        const cA = { recurrent: [makeRecurrentState(device, d, true)] };
+        const replay = [makeReplayLayer(device, d, 8, true)];
+        await job(cA, prefix, prefixP, 3);
+        await job(cA, verify, verifyP, n, { replay, snap: true });
+        const outA = await job(cA, next, nextP, 1, { replay, keep: k < n ? k : null });
+
+        const cB = { recurrent: [makeRecurrentState(device, d, true)] };
+        await job(cB, prefix, prefixP, 3);
+        for (let i = 0; i < k; i++) {
+            await job(cB, verify.slice(i * H, (i + 1) * H), verifyP.slice(i * pd, (i + 1) * pd), 1);
+        }
+        const outB = await job(cB, next, nextP, 1);
+
+        assert(`ple verify ${n}, keep ${k}: pleRing + GDN state bitwise == plain`,
+            sameAll(await state(cA.recurrent[0]), await state(cB.recurrent[0])));
+        assert(`ple verify ${n}, keep ${k}: next output bitwise == plain`, same(outA, outB));
+    }
 }
 
 async function runShape(device, d, label, rows) {

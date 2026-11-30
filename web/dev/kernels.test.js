@@ -2308,6 +2308,169 @@ async function testPle(device, r) {
     }
 }
 
+async function testBucket06EdgeCases(device, r) {
+    const rng = makeRng(606);
+
+    // 1. causal_conv1d with hasHist && T_past > 0 must read x[rel] and hist, never OOB x[T_past+t].
+    {
+        const T = 3, C = 5, K = 4, Kh = K - 1;
+        const x = randF32(T * C, rng), w = randF32(C * K, rng), hist = randF32(Kh * C, rng);
+        const xb = uploadF32(device, x), wb = uploadF32(device, w), hb = uploadF32(device, hist);
+        const yb = makeStorage(device, T * C * F32);
+        submit(device, 'causal_conv1d hist T_past>0', (pass) =>
+            causalConv1d(device, pass, xb, wb, yb, T, C, K, 10, hb));
+        r.close('causal_conv1d  hist with T_past=10',
+            await readF32(device, yb, T * C * F32), causalConv1dHistCPU(x, w, hist, T, C, K));
+    }
+
+    // 2. Register-blocked 64x64 tiled matmul (f32 and q8) with awkward M > 64, K, N.
+    {
+        const M = 70, K = 52, N = 71;
+        const X = randF32(M * K, rng), W = randF32(N * K, rng);
+        const xb = uploadF32(device, X), wb = uploadF32(device, W), yb = makeStorage(device, M * N * F32);
+        submit(device, 'matmul_tiled 64x64 f32', (pass) => matmulNobias(device, pass, xb, wb, yb, M, K, N));
+        r.close('matmul_tiled 64x64 f32 (M=70,K=52,N=71)',
+            await readF32(device, yb, M * N * F32), matmulNobiasCPU(X, W, M, K, N), 1e-4);
+
+        const q = quantizeQ8(device, W, N, K, 32);
+        const yq = makeStorage(device, M * N * F32);
+        submit(device, 'matmul_tiled 64x64 q8', (pass) => matmulNobias(device, pass, xb, q.buf, yq, M, K, N));
+        r.close('matmul_tiled 64x64 q8 (M=70,K=52,N=71)',
+            await readF32(device, yq, M * N * F32), matmulNobiasCPU(X, q.deq, M, K, N), 1e-3);
+    }
+
+    // 3. topk_stage with NaN logits sorts all real logits (including -Infinity) ahead of NaN.
+    {
+        const V = 64, M = 4;
+        const X = new Float32Array(V).fill(-5);
+        X[0] = NaN; X[7] = NaN; X[13] = 9.5; X[21] = 4.25; X[3] = 4.25; X[40] = -Infinity;
+        const xb = uploadF32(device, X);
+        const n = topkPairs(1, V, M) * 8;
+        const a = makeStorage(device, n), b = makeStorage(device, n);
+        let out;
+        submit(device, 'topk nan', (pass) => { out = topkRows(device, pass, xb, 1, V, M, a, b); });
+        const pairs = await readF32(device, out, M * 8);
+        const ids = new Uint32Array(pairs.buffer);
+        const gotIds = Array.from({ length: M }, (_, m) => ids[m * 2 + 1]);
+        r.assert('topk_stage ranks finite logits above NaN (ties to lower id)',
+            gotIds[0] === 13 && gotIds[1] === 3 && gotIds[2] === 21 && gotIds[3] === 1,
+            `got ${gotIds.join(',')}`);
+
+        // Multi-stage topk with almost all NaN: stage-1 padding (0xffffffffu) must NOT outrank real NaN ids in stage 2.
+        const V2 = 2050, M2 = 4;
+        const X2 = new Float32Array(V2).fill(NaN);
+        X2[1500] = 3.0;
+        const xb2 = uploadF32(device, X2);
+        const n2 = topkPairs(1, V2, M2) * 8;
+        const a2 = makeStorage(device, n2), b2 = makeStorage(device, n2);
+        let out2;
+        submit(device, 'topk multistage nan', (pass) => { out2 = topkRows(device, pass, xb2, 1, V2, M2, a2, b2); });
+        const pairs2 = await readF32(device, out2, M2 * 8);
+        const ids2 = new Uint32Array(pairs2.buffer);
+        const got2 = Array.from({ length: M2 }, (_, m) => ids2[m * 2 + 1]);
+        r.assert('topk_stage multi-stage ranks real NaN entries ahead of padding sentinel',
+            got2[0] === 1500 && got2.every((id) => id < V2),
+            `got ${got2.join(',')}`);
+    }
+
+    // 4. argmax_rows on all-NaN and all-<-3e38 rows never emits 0xffffffff / 4294967296.
+    {
+        const N = 16;
+        const X = new Float32Array(2 * N);
+        X.fill(NaN, 0, N);
+        X.fill(-3.4e38, N, 2 * N);
+        X[N + 5] = -3.2e38;
+        const xb = uploadF32(device, X), ib = makeStorage(device, 2 * F32);
+        submit(device, 'argmax edge', (pass) => argmaxRows(device, pass, xb, ib, 2, N, 0));
+        const got = await readF32(device, ib, 2 * F32);
+        r.assert('argmax_rows handles all-NaN (-> 0) and <-3e38 (-> true argmax)',
+            got[0] === 0 && got[1] === 5, `got [${got[0]}, ${got[1]}]`);
+    }
+
+    // 5. moe_route with expert 0 finite and remaining NaN picks distinct experts (no duplicate 0).
+    {
+        const nExp = 8, K = 3;
+        const logits = new Float32Array(nExp).fill(NaN);
+        logits[0] = 2.0;
+        const lb = uploadF32(device, logits);
+        const selB = makeStorage(device, K * F32), wB = makeStorage(device, K * F32);
+        submit(device, 'moe_route nan', (pass) => moeRoute(device, pass, lb, selB, wB, 1, nExp, K, nExp, true));
+        const raw = await readF32(device, selB, K * F32);
+        const sel = Array.from(new Uint32Array(raw.buffer));
+        r.assert('moe_route with NaN logits picks distinct experts without duplicating expert 0',
+            sel[0] === 0 && new Set(sel).size === K && sel.every((e) => e < nExp),
+            `got [${sel.join(',')}]`);
+    }
+
+    // 6. causal_softmax with all visible scores < -1e30 produces finite probabilities summing to 1.
+    {
+        const scores = new Float32Array([-1e35, -1e35 - 1e33, -1e35, -1e35]);
+        const sb = uploadF32(device, scores);
+        submit(device, 'causal_softmax <-1e30', (pass) => causalSoftmax(device, pass, sb, 1, 4, 3, 1));
+        const got = await readF32(device, sb, 4 * F32);
+        const sum = got.reduce((a, b) => a + b, 0);
+        r.assert('causal_softmax with scores < -1e30 is finite and sums to 1',
+            got.every(Number.isFinite) && Math.abs(sum - 1) < 1e-5, `got [${got.join(',')}], sum=${sum}`);
+    }
+
+    // 7. store_kv with tiny subnormal-scale amax=1e-37 produces zero NaNs.
+    {
+        const D = 32, nKV = 1;
+        const src = new Float32Array(D);
+        src[0] = 1e-37;
+        const sb = uploadF32(device, src);
+        const cb = makeStorage(device, kvRowWords(D) * 4);
+        submit(device, 'store_kv tiny amax', (pass) => storeKV(device, pass, sb, cb, 1, 0, 1, nKV, D));
+        const raw = await readF32(device, cb, kvRowWords(D) * 4);
+        const deq = dequantKV(new Uint32Array(raw.buffer), D, 1);
+        r.assert('store_kv with tiny subnormal-scale amax has no NaNs',
+            deq.every(Number.isFinite));
+    }
+
+    // 8. gated_delta_net_step with extreme |a| > 89 produces finite outputs.
+    {
+        const heads = 2, Dk = 8, Dv = 8;
+        const q = uploadF32(device, new Float32Array(2 * heads * Dk).fill(0.1));
+        const k = uploadF32(device, new Float32Array(2 * heads * Dk).fill(0.1));
+        const v = uploadF32(device, new Float32Array(2 * heads * Dv).fill(0.2));
+        const aRaw = uploadF32(device, new Float32Array([100, -100, 100, -100]));
+        const bRaw = uploadF32(device, new Float32Array(2 * heads).fill(0.0));
+        const params = uploadF32(device, new Float32Array(2 * heads).fill(0.0));
+        const S = makeStorage(device, heads * Dk * Dv * F32);
+        const out = makeStorage(device, 2 * heads * Dv * F32);
+        submit(device, 'gdn extreme a', (pass) =>
+            gatedDeltaNetStep(device, pass, q, k, v, aRaw, bRaw, params, S, out, 0, heads, Dk, Dv, 2));
+        const got = await readF32(device, out, 2 * heads * Dv * F32);
+        r.assert('gated_delta_net_step with |a|=100 produces finite outputs',
+            got.every(Number.isFinite));
+    }
+    // 9. attn_av_gqa prefill variant (T_q > GEMV_ROWS_MAX) matches CPU reference (contiguous & paged).
+    {
+        const T_new = 40, T_act = 53, N_max = 64, page = 16, D = 32, nHeads = 4, group = 2, nKV = 2;
+        const scores = randF32(nHeads * T_new * T_act, rng);
+        const Vraw = randF32(N_max * nKV * D, rng);
+        const { buf: vb, f32: V } = await int8Cache(device, Vraw, N_max, nKV, D);
+        const sb = uploadF32(device, scores);
+        const ob = makeStorage(device, nHeads * T_new * D * F32);
+        submit(device, 'attn_av prefill contiguous', (pass) =>
+            attnAVGQA(device, pass, sb, vb, ob, T_new, T_act, N_max, D, nHeads, group));
+        const want = attnAVGQACPU(scores, V, T_new, T_act, N_max, D, nHeads, group);
+        r.close('attn_av_gqa prefill contiguous (T_q=40)',
+            await readF32(device, ob, nHeads * T_new * D * F32), want, 1e-4);
+
+        const pages = uploadU32(device, new Uint32Array([2, 0, 3, 1]));
+        const vp = makeStorage(device, nKV * N_max * kvRowWords(D) * 4);
+        const vr = uploadF32(device, Vraw);
+        const op = makeStorage(device, nHeads * T_new * D * F32);
+        submit(device, 'attn_av prefill paged', (pass) => {
+            storeKV(device, pass, vr, vp, N_max, 0, page, nKV, D, null, pages);
+            attnAVGQA(device, pass, sb, vp, op, T_new, T_act, page, D, nHeads, group, pages);
+        });
+        r.close('attn_av_gqa prefill paged (T_q=40, page=16)',
+            await readF32(device, op, nHeads * T_new * D * F32), want, 1e-4);
+    }
+}
+
 export async function runAllTests(device) {
     const r = makeReporter();
 
@@ -2346,6 +2509,7 @@ export async function runAllTests(device) {
     await testMoeExperts(device, r);
     await testMoeRowsBitwise(device, r);
     await testSigmoidScaleAdd(device, r);
+    await testBucket06EdgeCases(device, r);
 
     const failed = r.rows.filter((x) => !x.ok);
     console.group(`kernel tests: ${r.rows.length - failed.length}/${r.rows.length} passed`);
