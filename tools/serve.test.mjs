@@ -90,5 +90,36 @@ console.log('\nevery scalar the worker mirrors is readable through engine.net');
     eq('and a field the worker did not send reads null', engine.net.coverage, null);
 }
 
+console.log('\ndrop() cleans up worker, RTC host, and pagehide listener');
+{
+    let terminated = false;
+    let postedDrop = false;
+    const prevAdd = globalThis.addEventListener;
+    const prevRem = globalThis.removeEventListener;
+    const pagehide = new Set();
+    globalThis.addEventListener = (t, fn) => { if (t === 'pagehide') pagehide.add(fn); };
+    globalThis.removeEventListener = (t, fn) => { if (t === 'pagehide') pagehide.delete(fn); };
+    globalThis.Worker = class {
+        constructor() { this.on = null; }
+        addEventListener(type, fn) { if (type === 'message') this.on = fn; }
+        postMessage(m) {
+            if (m.t === 'cmd' && m.name === 'drop') postedDrop = true;
+            if (m.t !== 'cmd' || !m.id) return;
+            queueMicrotask(() => this.on?.({ data: { t: 'res', id: m.id, ok: true, value: {} } }));
+        }
+        terminate() { terminated = true; }
+    };
+    const engine = new EngineClient({ wire: 'bc' });
+    await engine.connect({});
+    eq('pagehide listener was installed on start()', pagehide.size, 1);
+    engine.drop();
+    eq('drop() removes pagehide listener immediately', pagehide.size, 0);
+    await new Promise((r) => setTimeout(r, 20));
+    eq('drop() forwards drop command to worker', postedDrop, true);
+    eq('drop() terminates the worker', terminated, true);
+    globalThis.addEventListener = prevAdd;
+    globalThis.removeEventListener = prevRem;
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

@@ -564,5 +564,37 @@ console.log('\ndisk expert-offload GPU-loss reload attaches store.disk.reader an
     }
 }
 
+console.log('\nfailed reclaim after reconnect transitions Engine to spectator and frees GPU');
+{
+    let destroyed = false;
+    const { device } = makeGpu();
+    const origDestroy = device.destroy?.bind(device);
+    device.destroy = () => { destroyed = true; origDestroy?.(); };
+    const runner = new Runner(device, D, weightsFor(2, 4),
+        { lo: 2, hi: 4, have: 4, nMax: N_MAX, tMax: 8, slots: SLOTS, idleMs: 0 });
+    runner.lastJobAt = -60000;
+    const events = [];
+    const net = {
+        positions: N, minBlocks: 1,
+        coverage: { depths: Array(N).fill(1) },
+        onRelease: null,
+        grow() {},
+        release() {},
+        stop() {},
+    };
+    const engine = Engine.forTest({
+        net, router: null, runner, dims: D, device, vramLimit: 1, grow: true,
+        onEvent: (type, detail) => events.push({ type, detail }),
+    });
+    ok('engine starts as worker holding VRAM', engine.role === 'worker' && engine.runner === runner && engine.vramBytes > 0);
+    net.onRelease?.([2, 4], [0, 2]);
+    await settle();
+    ok('failed reclaim transitions role to spectator', engine.role === 'spectator', engine.role);
+    ok('clears runner and frees VRAM count', engine.runner === null && engine.vramBytes === 0);
+    ok('destroys GPU device', destroyed === true);
+    ok('emits reclaim-lost status event', events.some((e) => e.type === 'status' && e.detail.code === 'reclaim-lost'));
+    engine.drop();
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

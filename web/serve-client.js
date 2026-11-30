@@ -61,6 +61,7 @@ export class EngineClient {
     #worker = null;
     #rtc = null;
     #buffered = null;
+    #onPageHide = null;
     #onEvent;
     #opts;
     #seq = 0;
@@ -98,9 +99,10 @@ export class EngineClient {
         }
         // net.js reports the tokens this GPU ran as the tab goes. A worker
         // never gets pagehide, so the page forwards it.
-        globalThis.addEventListener?.('pagehide', () => {
-            try { this.#worker.postMessage({ t: 'cmd', id: 0, name: 'pagehide' }); } catch { /* going */ }
-        });
+        this.#onPageHide = () => {
+            try { this.#worker?.postMessage({ t: 'cmd', id: 0, name: 'pagehide' }); } catch { /* going */ }
+        };
+        globalThis.addEventListener?.('pagehide', this.#onPageHide);
         this.#started = this.call('init', { ...this.#opts, buffered: this.#buffered });
         return this.#started;
     }
@@ -108,6 +110,7 @@ export class EngineClient {
     // --- The bridge ---
 
     call(name, args = {}) {
+        if (!this.#worker) return Promise.reject(new Error('engine dropped'));
         const id = ++this.#seq;
         return new Promise((resolve, reject) => {
             this.#waiting.set(id, { resolve, reject });
@@ -190,7 +193,44 @@ export class EngineClient {
     stop() { this.call('stop').catch(() => {}); }
 
     rewind(n) { this.#tell('rewind', { n }); }
-    drop() { this.call('drop').catch(() => {}); }
+    drop() {
+        if (this.#onPageHide) {
+            globalThis.removeEventListener?.('pagehide', this.#onPageHide);
+            this.#onPageHide = null;
+        }
+        const worker = this.#worker;
+        this.#worker = null;
+        this.#started = null;
+        if (!worker) {
+            this.#rtc?.stop();
+            this.#rtc = null;
+            return;
+        }
+        let cleaned = false;
+        const finish = () => {
+            if (cleaned) return;
+            cleaned = true;
+            clearTimeout(timer);
+            this.#rtc?.stop();
+            this.#rtc = null;
+            worker.terminate?.();
+            for (const w of this.#waiting.values()) w.reject(new Error('engine dropped'));
+            this.#waiting.clear();
+            for (const q of this.#gens.values()) {
+                q.push({ t: 'gend', ok: false, err: { message: 'engine dropped' } });
+            }
+            this.#gens.clear();
+        };
+        const timer = setTimeout(finish, 250);
+        timer.unref?.();
+        try {
+            const id = ++this.#seq;
+            this.#waiting.set(id, { resolve: finish, reject: finish });
+            worker.postMessage({ t: 'cmd', id, name: 'drop', args: {} });
+        } catch {
+            finish();
+        }
+    }
 
     // --- Chats ---
     //

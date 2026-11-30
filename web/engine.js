@@ -204,6 +204,7 @@ export class Engine {
         engine.#serveArgs = serveArgs;
         engine.#growRetryMs = growRetryMs;
         engine.#net = net;
+        if (net && 'onRelease' in net) net.onRelease = (want, got) => engine.#onReclaimLost(want, got);
         engine.#router = router;
         engine.#runner = runner;
         engine.#manifest = manifest;
@@ -267,6 +268,7 @@ export class Engine {
             ran: () => this.#router?.ran ?? 0,
             onMessage: (h, payload, raw, from) => this.#router.route(h, payload, raw, from),
             onChange: () => this.#emit('change'),
+            onRelease: (want, got) => this.#onReclaimLost(want, got),
         });
         this.#net = net;
         this.#router = makeRouter({
@@ -1047,6 +1049,36 @@ export class Engine {
         store.setDisk({ reader: this.#reader });
         await this.#reader.openLayer(layer, desc, expertFileName(b));
         store.attach(layer);
+    }
+
+    // The signaling server refused our reclaim on reconnect (granted another
+    // range or none), so Mesh released the claim. Drop the local runner and
+    // GPU device so this tab cleanly becomes a spectator instead of holding
+    // VRAM it is no longer serving.
+    #onReclaimLost(want, got) {
+        if (!this.#runner && this.#role === 'spectator') return;
+        const dev = this.#device;
+        this.#device = null;
+        this.#runner = null;
+        this.#closeReader();
+        this.#good = null;
+        this.#role = 'spectator';
+        const wake = this.#growWake;
+        this.#growWake = null;
+        wake?.();
+        try { dev?.destroy?.(); } catch { /* already gone */ }
+        const L = this.#dims?.n_layer;
+        const was = want && L != null ? describeRange(want[0], want[1], L)
+            : want ? `${want[0]}–${want[1] - 1}` : 'its range';
+        const instead = got && L != null ? describeRange(got[0], got[1], L)
+            : got ? `${got[0]}–${got[1] - 1}` : 'nothing';
+        this.#emit('status', {
+            code: 'reclaim-lost',
+            text: `Stopped lending ${was} after reconnecting (the server offered ${instead}). ` +
+                `This tab is now a spectator.`,
+            error: true, pill: 'not lending',
+        });
+        this.#emit('change');
     }
 
     // Close and release the OPFS expert reader workers, if open.
