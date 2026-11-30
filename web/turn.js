@@ -85,7 +85,7 @@ export async function runTurn(engine, text, opts, { chat, turnRe, onToken, promp
         while (keep < Math.min(inCache, ids.length)
             && (await decode(ids.slice(0, keep + 1))).length <= cutAt) keep++;
         rewound = inCache - keep;
-        engine.rewind(rewound);
+        await engine.rewind(rewound);
     }
 
     const perTok = ids.length ? (performance.now() - (tPrefillDone ?? t0)) / ids.length : 0;

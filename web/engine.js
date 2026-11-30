@@ -1285,6 +1285,7 @@ export class Engine {
     // cuts the reply short rewinds from it. With the loop it can be more than
     // were yielded.
     async *generate(text, opts = {}) {
+        this.#idle('starting another reply');
         this.#generating = true;
         const start = this.#router.ctxLen;
         this.#lastFed = 0;
@@ -1374,8 +1375,8 @@ export class Engine {
         let tok = null, eos = false, trace = null;
         const last = Math.floor((promptIds.length - 1) / T_MAX) * T_MAX;
         const onChunk = (a) => { keepChunk(samples, a); this.#emit('change'); };
-        ({ token: tok, eos } = keep('prefill', promptIds.length - last,
-                                    await this.#router.submit(promptIds, opts, { onChunk })));
+        ({ token: tok, eos, trace } = keep('prefill', promptIds.length - last,
+                                           await this.#router.submit(promptIds, opts, { onChunk })));
         this.#emit('change');
         let answered = performance.now();
 

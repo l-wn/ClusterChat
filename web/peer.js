@@ -244,6 +244,14 @@ function handleEngineEvent(type, detail) {
                     console.error(detail.text);
                     problem('GPU_ERROR', detail.cause);
                     break;
+                case 'worker-failed':
+                    console.error(detail.text);
+                    problem('WORKER_FAILED', detail.cause);
+                    showDownload(false);
+                    setStatus('engine stopped', 'err');
+                    ui.input.disabled = true;
+                    ui.send.disabled = true;
+                    break;
                 default:
                     console.info(detail.text);
             }

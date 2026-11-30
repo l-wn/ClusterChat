@@ -25,6 +25,14 @@ import { ContextFullError } from './errors.js';
 // slot is freed when its link closes.
 export const LINK_SLOTS = 64;
 
+// Two Int32 words per link slot in the shared buffer:
+//   [slot * SLOT_STRIDE]     real ch.bufferedAmount reported by the main thread
+//   [slot * SLOT_STRIDE + 1] cumulative bytes sent by the main thread (mod 2^32)
+// Pairing the two lets the worker compute exact in-flight bytes posted to the
+// main thread (`(postedTotal - sent) >>> 0`) without double-counting frames
+// that SCTP is already reporting in `bufferedAmount`.
+export const SLOT_STRIDE = 2;
+
 // `link.ch.bufferedAmount` is read synchronously on the hot path — the
 // high-water refusal in net.js's send() and buffered(), which route.js reads
 // in plan()'s candidate filter and inside armAck's expire timer. It is a
@@ -39,7 +47,7 @@ export const LINK_SLOTS = 64;
 export function makeBufferedArray() {
     if (typeof SharedArrayBuffer !== 'function' || !globalThis.crossOriginIsolated) return null;
     try {
-        return new Int32Array(new SharedArrayBuffer(LINK_SLOTS * 4));
+        return new Int32Array(new SharedArrayBuffer(LINK_SLOTS * SLOT_STRIDE * 4));
     } catch {
         return null;         // a runtime that has the constructor but refuses it
     }

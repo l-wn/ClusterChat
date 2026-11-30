@@ -1127,7 +1127,14 @@ export class Runner {
         const late = this.waiting.filter((j) => now >= j.deadline);
         if (late.length) {
             this.waiting = this.waiting.filter((j) => now < j.deadline);
-            for (const j of late) j.reject(this.#atCapacity('session', j.h.s));
+            for (const j of late) {
+                const s = j.h.s;
+                if (!this.live.has(s) && !this.leases.has(s)
+                    && !this.waiting.some((w) => w.h.s === s)) {
+                    this.cuts.delete(s);
+                }
+                j.reject(this.#atCapacity('session', s));
+            }
         }
         if (!this.waiting.length) {
             clearInterval(this.waitTimer);
@@ -1198,6 +1205,14 @@ export class Runner {
     // from 14 would not get the job. So new positions serve only new sessions.
     // Keyed by entry cursor too, because overlapping ranges let one session
     // enter the same peer at two cursors.
+    // Compute where `session` would leave without mutating `this.cuts`, so
+    // probes that miss or jobs that fail validation/admission never leak cuts.
+    #planExit(session, at, want) {
+        const pinned = this.cuts.get(session)?.get(at);
+        if (pinned !== undefined) return pinned;
+        return Math.min(Math.max(want ?? this.have, at + 1), this.have);
+    }
+
     #exit(session, at, want) {
         let cuts = this.cuts.get(session);
         if (!cuts) this.cuts.set(session, cuts = new Map());
@@ -1664,10 +1679,10 @@ export class Runner {
     // rebuild when an entry is reclaimed inside it.
     probe(h, want) {
         this.#sweepLeases();
-        // First, and whatever the answer: `to` is in the key, and a probe
-        // routes by cursor exactly as a job does, so the cut it fixes here is
-        // the cut the first job would have fixed anyway.
-        const to = this.#exit(h.s, h.pos, want);
+        // Resolve the candidate cut without pinning it yet: `to` is part of
+        // the page key, and we only pin it in `this.cuts` if this probe
+        // actually leases pages.
+        const to = this.#planExit(h.s, h.pos, want);
         if (!this.share || !Array.isArray(h.hashes) || !h.hashes.length) return 0;
         // A session with a frame here cannot adopt: adoptPages needs an empty
         // one, and this session already has rows of its own.
@@ -1745,6 +1760,7 @@ export class Runner {
         }
         if (!n) return 0;
 
+        this.#exit(h.s, h.pos, to);
         this.#lease(h.s, pages.slice(0, n), snaps, recur);
         this.counts.probed++;
         return n * P / T;
@@ -1979,7 +1995,21 @@ export class Runner {
         this.leases.delete(session);
         unrefPages(this.pool, lease.pages);
         for (const snap of lease.snaps?.values() ?? []) snap.leased--;
+        if (!this.live.has(session) && !this.waiting.some((j) => j.h.s === session)) {
+            this.cuts.delete(session);
+        }
         return true;
+    }
+
+    // Drop cut entries with no live frame, active lease, pending job, or
+    // waiting job so `this.cuts` stays bounded.
+    #sweepCuts() {
+        if (!this.cuts.size) return;
+        for (const s of this.cuts.keys()) {
+            if (s === WARMUP || this.live.has(s) || this.leases.has(s)
+                || this.pending.has(s) || this.waiting.some((j) => j.h.s === s)) continue;
+            this.cuts.delete(s);
+        }
     }
 
     // Leases nobody came back for. Swept where pages are wanted rather than on
@@ -1987,12 +2017,14 @@ export class Runner {
     // `all` drops every lease however new: a live session that cannot get a
     // page beats a probe that may never turn into a prompt.
     #sweepLeases(all = false) {
-        if (!this.leases.size) return false;
-        const now = performance.now();
         let freed = false;
-        for (const [session, lease] of [...this.leases]) {
-            if (all || now - lease.at >= this.leaseMs) freed = this.#unlease(session) || freed;
+        if (this.leases.size) {
+            const now = performance.now();
+            for (const [session, lease] of [...this.leases]) {
+                if (all || now - lease.at >= this.leaseMs) freed = this.#unlease(session) || freed;
+            }
         }
+        this.#sweepCuts();
         return freed;
     }
 
@@ -2135,9 +2167,9 @@ export class Runner {
             throw new Error(`position ${at} is not held here ` +
                 `(this peer has ${this.lo}–${this.have - 1})`);
         }
-        // Where this job leaves. For a session that has run here before, this
-        // is its existing cut, whatever this peer holds.
-        const to = this.#exit(h.s, at, want);
+        // Where this job leaves. Resolved without mutating `this.cuts` until
+        // header validation and frame admission succeed.
+        const to = this.#planExit(h.s, at, want);
         const end = to === positions(d.n_layer);
         // A replay only rewrites KV rows; its output is not used. At the end
         // of the line it runs no LM head, reads nothing back and samples
@@ -2271,6 +2303,7 @@ export class Runner {
             reuse.entry.at = performance.now();
             this.counts.reused++;
             this.counts.reusedPages += reuse.pages.length;
+            this.#exit(h.s, at, to);
             return { h, at, to, T, cache, reused: reuse.entry, filling };
         }
         if (h.s !== WARMUP) {
@@ -2299,6 +2332,7 @@ export class Runner {
             throw new Error(`the PLE block at ${pleAt} needs ${T} n-gram rows `
                 + `(got ${ple?.length ?? 0} values)`);
         }
+        this.#exit(h.s, at, to);
         return { h, hidden, T, at, to, first, last, head, filling, spent, gather, verify, drafts,
                  cache, reset, spec, mtp, fill, sampled, optsOf, M,
                  ple: needPle ? (h.s === WARMUP ? new Float32Array(T * d.ple.embed_dim) : ple)

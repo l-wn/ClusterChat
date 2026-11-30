@@ -3053,6 +3053,71 @@ console.log('\nBucket 06: PLE speculative replay, forwardIds readback, conv1d/QS
             ok('KERNEL.round_f16 delegates to shared rne16() helper',
                 K.KERNEL.round_f16.includes('fn rne16(') && K.KERNEL.round_f16.includes('rne16(a[i])'));
         }
+
+        // 7. Issue #40: Runner.cuts does not leak on probe misses, expired leases,
+        // malformed headers, cold/busy refusals, or waiting timeouts.
+        {
+            const gpu = makeGpu();
+            const r = new Runner(gpu.device, D, weightsFor(0, 4),
+                { lo: 0, hi: 4, nMax: 32, tMax: 4, slots: 1, sessions: 1,
+                  pageTokens: 4, idleMs: 60_000, waitMs: 0, leaseMs: 15, peerId: 'p' });
+
+            // Probe misses across many unique session IDs must not populate r.cuts.
+            for (let i = 0; i < 50; i++) {
+                eq(`probe miss ${i}`, r.probe({ k: 'probe', s: `miss-${i}`, pos: 0, hashes: ['nope'] }, 4), 0);
+            }
+            eq('Issue #40: probe misses never populate Runner.cuts', r.cuts.size, 0);
+
+            // Malformed headers must fail validation before inserting into r.cuts.
+            for (const bad of [
+                { k: 'job', s: 'bad-n', pos: 0, past: 0, n: 0, ids: [], opts: {} },
+                { k: 'job', s: 'bad-ids', pos: 0, past: 0, n: 2, ids: [1], opts: {} },
+                { k: 'job', s: 'bad-past', pos: 0, past: -1, n: 1, ids: [1], opts: {} },
+                { k: 'job', s: 'cold-s', pos: 0, past: 4, n: 1, ids: [1], opts: {} },
+            ]) {
+                let err = null;
+                try { await r.run(bad, null, 4); } catch (e) { err = e; }
+                ok(`Issue #40: rejected ${bad.s} without adding cut`, err !== null && !r.cuts.has(bad.s));
+            }
+            eq('Issue #40: Runner.cuts stays empty after malformed/cold rejections', r.cuts.size, 0);
+
+            // Admit one active session so its page is indexed and the single session frame is busy.
+            await r.run({ k: 'job', s: 'live-1', pos: 0, past: 0, n: 4, ids: [1, 2, 3, 4],
+                          hash: 'h4', opts: {} }, null, 4);
+            eq('Issue #40: live session has its cut recorded', r.cuts.size, 1);
+
+            // Busy refusal (waitMs: 0) must not leak into r.cuts.
+            let busyErr = null;
+            try {
+                await r.run({ k: 'job', s: 'busy-1', pos: 0, past: 0, n: 1, ids: [1], opts: {} }, null, 4);
+            } catch (e) { busyErr = e; }
+            ok('Issue #40: busy refusal does not leak into Runner.cuts',
+                busyErr?.busy === true && !r.cuts.has('busy-1'));
+
+            // Probe hit creates a lease + cut, and lease expiry sweeps both.
+            eq('Issue #40: probe hit leases the indexed page',
+                r.probe({ k: 'probe', s: 'probe-exp', pos: 0, hashes: ['h4'] }, 4), 1);
+            ok('Issue #40: active probe lease holds its cut', r.cuts.has('probe-exp'));
+            await new Promise((res) => setTimeout(res, 25));
+            // Next probe triggers #sweepLeases() -> cleans up expired lease & cut.
+            r.probe({ k: 'probe', s: 'probe-sweep', pos: 0, hashes: ['other'] }, 4);
+            eq('Issue #40: expired probe lease sweeps its cut from Runner.cuts',
+                r.cuts.has('probe-exp'), false);
+            eq('Issue #40: Runner.cuts holds only the live session', r.cuts.size, 1);
+
+            // Waiting timeout must not leak into r.cuts (even when a probe preceded it).
+            const rWait = new Runner(gpu.device, D, weightsFor(0, 4),
+                { lo: 0, hi: 4, nMax: 32, tMax: 4, slots: 1, sessions: 1,
+                  pageTokens: 4, idleMs: 60_000, waitMs: 20, leaseMs: 60_000, peerId: 'p' });
+            await rWait.run({ k: 'job', s: 'holder', pos: 0, past: 0, n: 4, ids: [1, 2, 3, 4],
+                              hash: 'h4', opts: {} }, null, 4);
+            let waitErr = null;
+            try {
+                await rWait.run({ k: 'job', s: 'waiter', pos: 0, past: 0, n: 1, ids: [1], opts: {} }, null, 4);
+            } catch (e) { waitErr = e; }
+            ok('Issue #40: waiting timeout rejects busy and does not leak into Runner.cuts',
+                waitErr?.busy === true && !rWait.cuts.has('waiter') && rWait.cuts.size === 1);
+        }
     }
 }
 

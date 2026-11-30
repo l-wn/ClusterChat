@@ -25,6 +25,7 @@ export const PROBLEMS = {
 
     SAVE_FAILED:   { code: 'E30', text: "This message couldn't be saved in your browser.", hint: 'The chat still works, but may be gone after a reload.' },
 
+    WORKER_FAILED: { code: 'E98', text: 'The background engine stopped unexpectedly.', hint: 'Reload the page.' },
     START_FAILED:  { code: 'E99', text: 'Something went wrong starting the page.', hint: 'Reload it. If it keeps happening, send the code to whoever runs the site.' },
 };
 

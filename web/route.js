@@ -420,8 +420,12 @@ export function makeRouter({
     }
 
     // Separate from route() because runJob() must not go back through iCanRun:
-    // a peer stops early when another holder reaches further.
-    function forward(h, payload, raw = null, from = null, skip = null) {
+    // a peer stops early when another holder reaches further. Returns true when
+    // the job was sent (or repaired), false when no send succeeded. With
+    // `notify: false`, immediate send failures do not trigger repair() or
+    // fail() — used by feed() so the enqueuer receives `fed: false` instead of
+    // an `err` + rebuild.
+    function forward(h, payload, raw = null, from = null, skip = null, { notify = true } = {}) {
         // Keyed by the cursor the job leaves at (runJob() already moved it), so
         // `upstream` and `routes` share keys and fail() can look it up.
         // Recorded before the send so it is set even when the send fails.
@@ -438,18 +442,22 @@ export function makeRouter({
             // does neither: it is part of a repair, and counting it would let
             // two peers reset each other's budget indefinitely.
             if (!h.replay) { put(outbound, key, h); fixes.delete(key); armAck(key, h, payload, raw, to); }
-            return pin(h.s, h.pos, to);
+            pin(h.s, h.pos, to);
+            return true;
         }
+
+        if (!notify) return false;
 
         // A hop that is present but backed up refuses the job. The session's
         // caches are intact, and a repair would add a replay to the load.
         const full = cands.find((id) => net.backedUp?.(id));
-        if (full !== undefined) return fail(h, full, true);
+        if (full !== undefined) { fail(h, full, true); return false; }
 
         // Only a pinned boundary is repaired. Unpinned, the loop above already
         // tried every candidate.
-        if (routes.has(key) && repair(h, payload, raw, cands[0] ?? skip ?? null)) return;
-        return fail(h, cands[0] ?? null);
+        if (routes.has(key) && repair(h, payload, raw, cands[0] ?? skip ?? null)) return true;
+        fail(h, cands[0] ?? null);
+        return false;
     }
 
     // Who this session's cursor may be handed to at `pos`, best first. A pinned
@@ -507,13 +515,43 @@ export function makeRouter({
         }
         const l = loads.get(id);
         const fresh = l && now - l.at < LOAD_TTL_MS;
+        if (l && !fresh) loads.delete(id);
         const a = assigned.get(id);
         const recent = a && now - a.at < ASSIGN_TTL_MS;
+        if (a && !recent) assigned.delete(id);
         return {
             n: (fresh ? l.n : 0) + (recent ? a.n : 0),
             w: (fresh ? l.w : 0) + (recent ? a.w : 0),
             p: fresh ? l.p : null, o: fresh ? l.o : 0, q: fresh ? l.q : 0,
         };
+    }
+
+    // Drop telemetry for peers that have left the roster so long-lived peers
+    // do not accumulate entries keyed by monotonically increasing peer ids.
+    // Gated on roster changes so steady-state per-token acks pay only O(1)
+    // comparisons instead of scanning all maps and calling net.has().
+    let lastPeers = null, lastPeerLen = -1, lastPeerTail = null;
+    function prunePeers() {
+        const peers = net.peers;
+        if (!Array.isArray(peers)) return;
+        const tail = peers.length ? peers[peers.length - 1]?.id : null;
+        if (peers === lastPeers && peers.length === lastPeerLen && tail === lastPeerTail) return;
+        lastPeers = peers;
+        lastPeerLen = peers.length;
+        lastPeerTail = tail;
+        const alive = new Set(peers.map((p) => p.id));
+        for (const map of [loads, assigned, rtts, rttvars]) {
+            for (const id of map.keys()) {
+                if (!alive.has(id)) map.delete(id);
+            }
+        }
+    }
+
+    // Per-peer telemetry maps are capped at ROUTES with LRU eviction.
+    function putPeer(map, key, value) {
+        if (map.has(key)) map.delete(key);
+        else if (map.size >= ROUTES) map.delete(map.keys().next().value);
+        map.set(key, value);
     }
 
     // A peer's busy time per token round if it takes `more` positions in
@@ -528,10 +566,11 @@ export function makeRouter({
     // ASSIGN_TTL_MS, past its next ack: the ack is sent before the job runs,
     // so it does not include the new session yet.
     function assign(id, w) {
+        prunePeers();
         const now = performance.now();
         const a = assigned.get(id);
         const prior = a && now - a.at < ASSIGN_TTL_MS ? a : { n: 0, w: 0 };
-        assigned.set(id, { n: prior.n + 1, w: prior.w + w, at: now });
+        putPeer(assigned, id, { n: prior.n + 1, w: prior.w + w, at: now });
     }
 
     // Every per-boundary map is capped at ROUTES, oldest out first.
@@ -677,6 +716,7 @@ export function makeRouter({
         for (const key of links.keys()) {
             if (key.startsWith(`${s}|`)) links.delete(key);
         }
+        planned.delete(s);
         senders.delete(s);
         heading.delete(s);
         current.delete(s);
@@ -852,11 +892,12 @@ export function makeRouter({
             // (the wait can be re-armed for another peer after a repair), or
             // for an earlier prefill chunk than the one being waited on.
             if (w && w.to === from && (h.past === undefined || h.past === w.past)) {
+                prunePeers();
                 // The receiver's load, which plan() and rankAt() balance on.
                 if (from != null && Number.isFinite(h.w)) {
                     const nonNeg = (x, d) => (Number.isFinite(x) && x >= 0 ? x : d);
                     const p = Number.isFinite(h.p) && h.p > 0 ? h.p : null;
-                    loads.set(from, {
+                    putPeer(loads, from, {
                         w: Math.max(0, h.w), n: nonNeg(h.n, 0), p,
                         o: nonNeg(h.o, 0), q: nonNeg(h.q, 0), at: performance.now(),
                     });
@@ -868,15 +909,15 @@ export function makeRouter({
                 put(links, key, { ...links.get(key), rtt });
                 const prev = rtts.get(from);
                 if (prev == null) {
-                    rtts.set(from, rtt);
-                    rttvars.set(from, rtt / 2);
+                    putPeer(rtts, from, rtt);
+                    putPeer(rttvars, from, rtt / 2);
                 } else {
                     // Deviation first, against the old mean, as Jacobson/Karels
                     // specifies. `rtts` keeps its 0.8/0.2 weighting: plan() and
                     // rankAt() read it as a cost, and this must not move
                     // routing decisions.
-                    rttvars.set(from, 0.75 * (rttvars.get(from) ?? rtt / 2) + 0.25 * Math.abs(rtt - prev));
-                    rtts.set(from, 0.8 * prev + 0.2 * rtt);
+                    putPeer(rttvars, from, 0.75 * (rttvars.get(from) ?? rtt / 2) + 0.25 * Math.abs(rtt - prev));
+                    putPeer(rtts, from, 0.8 * prev + 0.2 * rtt);
                 }
                 acked(w.waits > 0);
                 clearAck(key);
@@ -1049,9 +1090,21 @@ export function makeRouter({
         const cut = r.cuts?.get(h.s)?.get(pos);
         if (cut !== undefined) return cut;
         // So does a later prefill chunk of a session whose first is still
-        // queued here. It is not counted as another session.
+        // queued here — provided the plan has not expired and its exit still
+        // has a live linked holder.
+        const now = performance.now();
         const prior = planned.get(h.s);
-        if (prior?.pos === pos) return prior.cut;
+        if (prior) {
+            if (now - prior.at >= ASSIGN_TTL_MS) {
+                planned.delete(h.s);
+            } else if (prior.pos === pos) {
+                if (prior.cut <= r.have
+                    && net.next(prior.cut).some((id) => id !== net.id && net.linked(id))) {
+                    return prior.cut;
+                }
+                planned.delete(h.s);
+            }
+        }
 
         // Every position I could stop at and who can pick it up there, e.g.
         // `{ 11: [c], 12: [d], 13: [q, f], 15: [] }`. Walk back from the
@@ -1077,17 +1130,16 @@ export function makeRouter({
         const me = loadOf(net.id);
         const them = ok.map((c) => loadOf(c.who));
         const take = (c) => {
-            planned.set(h.s, { n: c.at - pos, at: performance.now(), pos, cut: c.at });
+            put(planned, h.s, { n: c.at - pos, at: performance.now(), pos, cut: c.at });
             assign(c.who, net.reach(c.who, c.at));
             return c.at;
         };
         // Join the exit the sessions running here from `pos` use, including
         // ones planned and not yet run. Ties go to the further exit.
         const groups = r.groups?.(pos) ?? new Map();
-        for (const x of planned.values()) {
-            if (x.pos === pos && performance.now() - x.at < ASSIGN_TTL_MS) {
-                groups.set(x.cut, (groups.get(x.cut) ?? 0) + 1);
-            }
+        for (const [s, x] of planned) {
+            if (now - x.at >= ASSIGN_TTL_MS) { planned.delete(s); continue; }
+            if (x.pos === pos) groups.set(x.cut, (groups.get(x.cut) ?? 0) + 1);
         }
         // Prefix affinity, as an input to Join rather than a rule beside it, so
         // one place decides where a session goes and it already knows about
@@ -1441,8 +1493,12 @@ export function makeRouter({
         if (entry === net.id) {
             runJob(next, null, null);
         } else {
+            const hadPin = routes.has(`${s}|0`);
             pin(s, 0, entry);
-            forward(next, null);
+            if (!forward(next, null, null, null, null, { notify: false })) {
+                if (!hadPin) routes.delete(`${s}|0`);
+                return end();
+            }
         }
         return true;
     }

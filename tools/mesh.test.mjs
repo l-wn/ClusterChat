@@ -4248,6 +4248,77 @@ console.log('\nBucket 09: closed-loop adopt recovery, prefix state resets, relay
         [clamped?.w, clamped?.n, clamped?.p, clamped?.o, clamped?.q],
         [0, 0, null, 0, 0]);
 }
+{
+    // Issue #40: planned cut validates live exit + TTL and is cleared by drop(s);
+    // per-peer telemetry maps (loads/rtts/rttvars) prune departed peers.
+    const w = new World();
+    const p0 = w.join(0, 0, 5);
+    const p1 = w.join(1, 5, N);   // sole holder of exit 5
+    const p2 = w.join(2, 3, 5);   // live fallback holder covering 3..4 (not 5)
+    void p1; void p2;
+
+    // plan() selects cut 5 via peer 1 and caches it in `planned`.
+    const cut1 = p0.router.plan({ k: 'job', s: 's-plan-live', pos: 0 });
+    eq('Issue #40: initial plan() chooses furthest live exit 5', cut1, 5);
+
+    // Peer 1 departs between probe and job -> plan() must NOT return dead cut 5.
+    w.kill(1);
+    const cut2 = p0.router.plan({ k: 'job', s: 's-plan-live', pos: 0 });
+    eq('Issue #40: plan() invalidates planned cut whose exit peer departed and picks live exit 4',
+        cut2, 4);
+
+    // drop(s) (triggered by free) removes `planned` so a newly joined peer at 5 is chosen immediately.
+    const p3 = w.join(3, 5, N);
+    void p3;
+    p0.router.route({ k: 'free', s: 's-plan-live', to: 0 }, null, null, null);
+    const cut3 = p0.router.plan({ k: 'job', s: 's-plan-live', pos: 0 });
+    eq('Issue #40: drop(s) clears planned cut so plan() picks newly available exit 5', cut3, 5);
+
+    // Telemetry pruning: record acks for peer 2 and peer 3, then have peer 2 depart.
+    p0.router.acks.set('s-p2|4', { to: 2, past: 0, sentAt: performance.now() - 5, waits: 0, timer: null });
+    p0.router.route({ k: 'ack', s: 's-p2', to: 0, at: 4, past: 0, w: 2, n: 1, p: 1, o: 0, q: 0 },
+        null, null, 2);
+    ok('Issue #40: peer 2 recorded in loads/rtts/rttvars while active',
+        p0.router.loads.has(2) && p0.router.rtts.has(2) && p0.router.rttvars.has(2));
+
+    w.kill(2);
+    p0.router.acks.set('s-p3|5', { to: 3, past: 0, sentAt: performance.now() - 5, waits: 0, timer: null });
+    p0.router.route({ k: 'ack', s: 's-p3', to: 0, at: 5, past: 0, w: 1, n: 1, p: 1, o: 0, q: 0 },
+        null, null, 3);
+    ok('Issue #40: departed peer 2 is pruned from loads, rtts, and rttvars',
+        !p0.router.loads.has(2) && !p0.router.rtts.has(2) && !p0.router.rttvars.has(2));
+    ok('Issue #40: active peer 3 remains in loads, rtts, and rttvars',
+        p0.router.loads.has(3) && p0.router.rtts.has(3) && p0.router.rttvars.has(3));
+}
+{
+    // Issue #51: feed() returns false (and emits no err) when immediate forward() send fails,
+    // so runJob() emits tok(fed: false) and the enqueuer re-feeds cleanly without rebuilding.
+    const w = new World();
+    const entry = w.join(0, 0, 4);
+    const head = w.join(1, 4, N);
+    const asker = w.join(100);
+    void entry;
+
+    let droppedOnce = false;
+    const origSend = head.net.send.bind(head.net);
+    head.net.send = (to, h, payload) => {
+        if (!droppedOnce && h.k === 'job' && h.auto && h.pos === 0 && to === 0) {
+            droppedOnce = true;
+            return false;
+        }
+        return origSend(to, h, payload);
+    };
+
+    w.wire.length = 0;
+    const got = await streamed(asker, PROMPT, BUDGET);
+    eq('Issue #51: immediate feed() forward failure still produces exact reference tokens', got, CONTROL);
+    ok('Issue #51: dropped one closed-loop auto-feed send from head to entry', droppedOnce);
+    const errs = w.wire.filter((m) => m.k === 'err');
+    eq('Issue #51: failed feed() emits zero err messages on the wire', errs.length, 0);
+    eq('Issue #51: enqueuer completed turn with zero rebuilds', asker.router.repairs, 0);
+    ok('Issue #51: head emitted tok with fed: false after failed feed()',
+        w.wire.some((m) => m.k === 'tok' && m.fed === false));
+}
 
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail) console.log(`reproduce with:  node tools/mesh.test.mjs --seed ${SEED0} --fuzz-seed ${FUZZ_SEED}`);

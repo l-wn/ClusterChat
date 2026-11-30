@@ -10,6 +10,8 @@
 // send() and buffered(), route.js's ack timer). Nothing else here is on a
 // per-job path except forwarding the frames themselves.
 
+import { SLOT_STRIDE } from './serve-protocol.js';
+
 // How often the queued bytes of a draining channel are re-read. SCTP reports
 // no event as it drains below the low-water mark, only when it crosses it, and
 // a reading is two property reads — far less than the fragmenting this thread
@@ -35,7 +37,9 @@ export function installRtcHost({ post, buffered = null }) {
     function level(entry) {
         const n = entry.ch.bufferedAmount ?? 0;
         const slot = pcs.get(entry.pcId)?.slot;
-        if (buffered && slot != null) Atomics.store(buffered, slot, Math.min(n, 0x7fffffff));
+        if (buffered && slot != null) {
+            Atomics.store(buffered, slot * SLOT_STRIDE, Math.min(n, 0x7fffffff));
+        }
         return n;
     }
 
@@ -49,10 +53,10 @@ export function installRtcHost({ post, buffered = null }) {
             for (const [id, entry] of chans) {
                 const n = level(entry);
                 if (n > 0) busy = true;
-                levels.push([id, n]);
+                // Push readings for links without a shared-memory slot.
+                if (!buffered || pcs.get(entry.pcId)?.slot == null) levels.push([id, n]);
             }
-            // Without shared memory the readings have to be pushed.
-            if (!buffered && levels.length) post({ t: 'rtc', op: 'drain', levels });
+            if (levels.length) post({ t: 'rtc', op: 'drain', levels });
             if (!busy) { clearInterval(drain); drain = null; }
         }, DRAIN_MS);
     }
@@ -153,6 +157,7 @@ export function installRtcHost({ post, buffered = null }) {
         case 'send': {
             const entry = chans.get(m.ch);
             if (!entry) return;
+            const bytes = m.buf?.byteLength ?? 0;
             try {
                 entry.ch.send(m.buf);
             } catch (err) {
@@ -161,7 +166,14 @@ export function installRtcHost({ post, buffered = null }) {
                 post({ t: 'rtc', op: 'chev', ch: m.ch, type: 'error',
                        err: { message: err.message } });
             }
+            // Publish SCTP's bufferedAmount BEFORE advancing the cumulative
+            // sent counter; the worker reads sent before bufferedAmount so it
+            // can never observe a window that undercounts bytes in flight.
             level(entry);
+            const slot = pcs.get(entry.pcId)?.slot;
+            if (buffered && slot != null && bytes > 0) {
+                Atomics.add(buffered, slot * SLOT_STRIDE + 1, bytes);
+            }
             watchDrain();
             return;
         }
@@ -174,7 +186,10 @@ export function installRtcHost({ post, buffered = null }) {
             if (!rec) return;
             for (const id of rec.channels) chans.delete(id);
             pcs.delete(m.pc);
-            if (buffered && rec.slot != null) Atomics.store(buffered, rec.slot, 0);
+            if (buffered && rec.slot != null) {
+                Atomics.store(buffered, rec.slot * SLOT_STRIDE, 0);
+                Atomics.store(buffered, rec.slot * SLOT_STRIDE + 1, 0);
+            }
             try { rec.pc.close(); } catch { /* already gone */ }
             return;
         }

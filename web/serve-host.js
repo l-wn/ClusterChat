@@ -89,6 +89,7 @@ function capacityTable(engine, cache) {
     // Priced with the table and as rarely: it does not move at all while the
     // cluster's settings stand.
     try { cache.offload = engine.offloadCosts(); } catch { cache.offload = null; }
+    try { cache.claimCost = engine.claimCostFor(); } catch { cache.claimCost = null; }
     return out;
 }
 
@@ -151,7 +152,9 @@ function snapshot(engine, convIds, cache) {
         lastStopReason: engine.lastStopReason,
         lastPromptTokens: engine.lastPromptTokens,
         lastFed: engine.lastFed,
+        lastShared: engine.lastShared,
         lastProfile: engine.lastProfile,
+        hybrid: engine.hybrid,
         meshTag: engine.meshTag,
         manifest: engine.manifest ?? null,
         // The active chat as the id the client holds, not the object.
@@ -164,6 +167,7 @@ function snapshot(engine, convIds, cache) {
         // What a claim costs a tab that offloads a MoE model's experts,
         // which the table above cannot say: it is priced resident.
         offloadCost: engine.manifest ? cache.offload ?? null : null,
+        claimCost: engine.manifest ? cache.claimCost ?? null : null,
     };
 }
 
@@ -196,11 +200,49 @@ export function install(post) {
     // the conversation exists here before any switchTo or generate names it.
     const convs = new Map();        // id -> conversation
     const convIds = new Map();      // conversation -> id
+    // Negative ids for conversations created on this side (connect, active
+    // discard, reset), disjoint from the client's positive #convSeq.
+    let hostConvSeq = 0;
     // One generate() at a time, as the Engine already requires.
     let gen = null;
 
-    const capCache = { at: -Infinity, table: null };
-    const snap = () => (engine ? snapshot(engine, convIds, capCache) : null);
+    const capCache = { at: -Infinity, table: null, offload: null, claimCost: null };
+
+    function track(conv) {
+        if (!conv) return null;
+        let id = convIds.get(conv);
+        if (id == null) {
+            // Reclaim any earlier empty, untouched host-created replacement
+            // conversation that is no longer active so repeated discard()/reset()
+            // cycles cannot accumulate empty placeholders in convs/convIds.
+            for (const [cid, c] of [...convs]) {
+                if (cid < 0 && c !== engine?.conversation
+                    && c.history.length === 0 && c.session == null) {
+                    convs.delete(cid);
+                    convIds.delete(c);
+                }
+            }
+            id = --hostConvSeq;
+            convs.set(id, conv);
+            convIds.set(conv, id);
+        }
+        return id;
+    }
+
+    function unfile(conv) {
+        if (!conv) return;
+        const id = convIds.get(conv);
+        if (id != null) {
+            convs.delete(id);
+            convIds.delete(conv);
+        }
+    }
+
+    const snap = () => {
+        if (!engine) return null;
+        if (engine.conversation) track(engine.conversation);
+        return snapshot(engine, convIds, capCache);
+    };
 
     let coalescing = null;
     let lastChange = -Infinity;
@@ -290,6 +332,7 @@ export function install(post) {
             };
             const r = await engine.connect({ room, relayOnly, chats, sessions, snaps, ctx,
                                              platform });
+            track(engine.conversation);
             // `weightsUrl` goes back because the page tokenizes too — see
             // web/serve-client.js's connect().
             return { manifest: r.manifest, canPrompt: r.canPrompt,
@@ -317,10 +360,20 @@ export function install(post) {
         switchTo({ conv }) { engine.switchTo(convs.get(conv)); return { conv }; },
         newChat({ conv }) { return file(conv, engine.newChat()); },
         discard({ conv }) {
-            engine.discard(conv == null ? undefined : convs.get(conv));
+            const target = conv == null ? engine.conversation : convs.get(conv);
+            if (conv != null && !target) return null;
+            engine.discard(conv == null ? undefined : target);
+            unfile(target);
+            track(engine.conversation);
             return null;
         },
-        reset() { engine.reset(); return null; },
+        reset() {
+            const prev = engine.conversation;
+            engine.reset();
+            unfile(prev);
+            track(engine.conversation);
+            return null;
+        },
 
         seat() { return engine.net.seat(); },
         unseat() { engine.net.unseat(); return null; },
@@ -343,24 +396,29 @@ export function install(post) {
     // out of the `for await` (web/turn.js). So it is not a command: tokens are
     // streamed as they come, and a `genreturn` from the page finalizes the
     // generator the same way a break does.
-    async function runGenerate(id, text, opts) {
-        const it = engine.generate(text, opts)[Symbol.asyncIterator]();
-        gen = { id, it };
-        try {
-            for (;;) {
-                const { value, done } = await it.next();
-                if (done || gen?.id !== id) break;
-                // ctxLen is read per token by the page (peer.js's token
-                // counter), so it rides along rather than forcing a snapshot.
-                post({ t: 'tok', id, chunk: value, ctxLen: engine.ctxLen });
+    function runGenerate(id, text, opts) {
+        const g = { id, it: null, returning: false, err: null, done: null };
+        if (!gen) gen = g;
+        g.done = (async () => {
+            try {
+                if (g.returning) return;
+                const it = engine.generate(text, opts)[Symbol.asyncIterator]();
+                g.it = it;
+                for (;;) {
+                    const { value, done } = await it.next();
+                    if (done || g.returning) break;
+                    // ctxLen is read per token by the page (peer.js's token
+                    // counter), so it rides along rather than forcing a snapshot.
+                    post({ t: 'tok', id, chunk: value, ctxLen: engine.ctxLen });
+                }
+                if (!g.returning) post({ t: 'gend', id, ok: true, snap: snap() });
+            } catch (err) {
+                if (g.returning) g.err = err;
+                else post({ t: 'gend', id, ok: false, err: packError(err), snap: snap() });
+            } finally {
+                if (gen === g && !g.returning) gen = null;
             }
-            post({ t: 'gend', id, ok: true, snap: snap() });
-        } catch (err) {
-            post({ t: 'gend', id, ok: false, err: packError(err),
-                   snap: snap() });
-        } finally {
-            if (gen?.id === id) gen = null;
-        }
+        })();
     }
 
     async function handle(msg) {
@@ -368,31 +426,36 @@ export function install(post) {
         if (m.t === 'rtc') { rtc?.handle(m); return; }
         if (m.t === 'gen') { runGenerate(m.id, m.text, m.opts); return; }
         if (m.t === 'genreturn') {
+            let ok = true, err = null;
             const g = gen;
             if (g?.id === m.id) {
-                gen = null;
-                // stop() first, then finalize. The page has stopped consuming,
-                // which is what stop() means — and it is also what unblocks
-                // this: runGenerate always has a next() in flight, and an
-                // async generator queues return() behind it, so a generator
-                // suspended waiting for a token that is no longer coming would
-                // never run its cleanup. Halting the loop ends that wait, the
-                // generator runs its own finally (halt, then drain the tokens
-                // already fed), and return() resolves after it.
-                //
-                // Breaking out of the loop in the page is not itself a stop
-                // (web/turn.js breaks at a stop sequence and reads
-                // lastStopReason only when it has no reason of its own), so
-                // nothing reads the reason this sets.
+                // Keep `gen` pointing at `g` with `returning = true` so
+                // runGenerate() suppresses its 'gend' post while g.it.return()
+                // runs engine.generate()'s finally blocks (halt + drain +
+                // lastFed + #generating = false).
+                g.returning = true;
                 try { engine.stop(); } catch { /* not generating any more */ }
-                try { await g.it.return(); } catch { /* already sent as gend */ }
+                try {
+                    if (g.it) await g.it.return();
+                } catch (e) {
+                    ok = false;
+                    err = e;
+                }
+                await g.done;
+                // If an in-flight it.next() rejected, AsyncGenerator.return()
+                // resolves cleanly, so surface the error captured by runGenerate.
+                if (ok && g.err) { ok = false; err = g.err; }
+                if (gen === g) gen = null;
             }
             // Answered only now, and with a fresh snapshot, because the page
             // is waiting on this: web/turn.js reads `lastFed` and calls
             // rewind() the moment its loop ends, and both have to see the
-            // settled context. A `break` on this side awaits return() before
-            // the next line runs, so the page's must too.
-            post({ t: 'returned', id: m.id, snap: snap() });
+            // settled context.
+            post({
+                t: 'returned', id: m.id, ok,
+                ...(err && { err: packError(err) }),
+                snap: snap(),
+            });
             return;
         }
         if (m.t !== 'cmd') return;
