@@ -9,9 +9,10 @@
 // The Runner is the real one from web/model/stage.js on tools/stub-gpu.mjs.
 
 import { Runner } from '../web/model/stage.js';
-import { makeGpu, D, L, N, weightsFor, pieceFor } from './stub-gpu.mjs';
+import { makeGpu, D, L, N, weightsFor, pieceFor, marker } from './stub-gpu.mjs';
 import { Mesh } from '../web/net.js';
 import { DEFAULT_CTX as N_MAX, SLOTS, positions } from '../web/split.js';
+import { expertKey, EXPERT_DISK_VERSION } from '../web/model/expert-disk.js';
 
 globalThis.location = { origin: 'http://localhost:8000' };
 globalThis.WebSocket = class { addEventListener() {} send() {} close() {} readyState = 1; };
@@ -288,6 +289,279 @@ console.log('\na tab pinned by ?at=/?blocks=/?gb= has no loop to wake');
     ok('raising the limit stays silent', notes().length === 0, JSON.stringify(notes()));
     ok('and the holding is unchanged', runner.lo === 2 && runner.hi === 4,
         `holds ${runner.lo}-${runner.hi}`);
+}
+
+console.log('\ngrowth failures roll back reserved buffers and local state (Issue #36)');
+{
+    // Helper: create a grower with optional extra peers (to force left or right growth),
+    // custom GPU hooks, and custom load function.
+    function makeGrowCase({ extraPeers = [], load = null, onGpu = () => {} } = {}) {
+        const net = new Mesh({});
+        net.ready.catch(() => {});
+        Object.assign(net, {
+            id: 0, blocks: L, positions: N, minBlocks: 1, range: [2, 4],
+            peers: [{ id: 0, lo: 2, hi: 4, have: 4, ready: true }, ...extraPeers],
+        });
+        net.send = () => false;
+        const gpu = makeGpu();
+        const runner = new Runner(gpu.device, D, weightsFor(2, 4),
+            { lo: 2, hi: 4, have: 4, nMax: N_MAX, tMax: 8, slots: SLOTS, idleMs: 0 });
+        runner.lastJobAt = -60000;
+        const baseAlloc = gpu.allocated();
+        const baseVram = runner.vramBytes;
+        onGpu(gpu, runner);
+        const events = [];
+        const engine = Engine.forTest({
+            net, router: null, runner, dims: D, device: gpu.device,
+            vramLimit: Infinity, grow: true, load, growRetryMs: [10, 20],
+            onEvent: (type, detail) => events.push({ type, detail }),
+        });
+        return { engine, runner, gpu, events, baseAlloc, baseVram };
+    }
+
+    // 1. OOM on growLeft and growRight leaks zero buffers and preserves state.
+    for (const dir of ['left', 'right']) {
+        const extraPeers = dir === 'right' ? [{ id: 1, lo: 0, hi: 2, have: 2, ready: true }] : [];
+        const { runner, gpu, events, baseAlloc, baseVram } = makeGrowCase({
+            extraPeers,
+            onGpu: (g) => {
+                let pops = 0;
+                g.device.popErrorScope = async () => (++pops === 2 ? { message: 'oom' } : null);
+            },
+        });
+        await settle();
+        ok(`OOM on grow${dir} stops cleanly without leaking GPU buffers`,
+            gpu.allocated() === baseAlloc && runner.vramBytes === baseVram,
+            `alloc=${gpu.allocated()} vs ${baseAlloc}, vram=${runner.vramBytes} vs ${baseVram}`);
+        ok(`OOM on grow${dir} preserves lo/hi/have/blocks`,
+            runner.lo === 2 && runner.hi === 4 && runner.have === 4 && runner.blocks === 2,
+            `lo=${runner.lo} hi=${runner.hi} have=${runner.have} blocks=${runner.blocks}`);
+        ok(`OOM on grow${dir} never announces grow`, !events.some((e) => e.type === 'grow'));
+    }
+
+    // 2. Permanent 4xx download failure on growLeft and growRight rolls back cleanly.
+    for (const dir of ['left', 'right']) {
+        const extraPeers = dir === 'right' ? [{ id: 1, lo: 0, hi: 2, have: 2, ready: true }] : [];
+        const { runner, gpu, events, baseAlloc, baseVram } = makeGrowCase({
+            extraPeers,
+            load: async () => { throw Object.assign(new Error('404 not found'), { permanent: true }); },
+        });
+        await settle();
+        ok(`4xx on grow${dir} frees reserved GPU buffers`,
+            gpu.allocated() === baseAlloc && runner.vramBytes === baseVram,
+            `alloc=${gpu.allocated()} vs ${baseAlloc}, vram=${runner.vramBytes} vs ${baseVram}`);
+        ok(`4xx on grow${dir} leaves hi === have and blocks === layers.length`,
+            runner.lo === 2 && runner.hi === 4 && runner.have === 4
+            && runner.blocks === 2 && runner.w.layers.length === 2,
+            `lo=${runner.lo} hi=${runner.hi} have=${runner.have} blocks=${runner.blocks} layers=${runner.w.layers.length}`);
+        ok(`4xx on grow${dir} emits grow-stopped and no grow`,
+            events.some((e) => e.type === 'status' && e.detail.code === 'grow-stopped')
+            && !events.some((e) => e.type === 'grow'));
+    }
+
+    // 3. Non-device-loss #check(r) failure (NaN output) after prepend / append rolls back
+    //    local range, buffers, and uploaded weights so local holds() matches the mesh.
+    for (const dir of ['left', 'right']) {
+        const extraPeers = dir === 'right' ? [{ id: 1, lo: 0, hi: 2, have: 2, ready: true }] : [];
+        const created = [], destroyed = new Set();
+        const { runner, gpu, events, baseVram } = makeGrowCase({
+            extraPeers,
+            onGpu: (g) => {
+                // Record buffers allocated after initial runner setup (before warmup uniforms).
+                let track = true;
+                const origCreate = g.device.createBuffer;
+                g.device.createBuffer = (desc) => {
+                    const b = origCreate(desc);
+                    if (track) created.push(b);
+                    const origDestroy = b.destroy;
+                    b.destroy = () => { destroyed.add(b); origDestroy(); };
+                    return b;
+                };
+                g.stopTracking = () => { track = false; };
+            },
+            load: async (p) => {
+                // Allocate one real tracked buffer inside the returned piece to verify weight cleanup,
+                // then stop tracking before warmup() caches kernel uniforms.
+                const piece = pieceFor(p);
+                piece.q_proj = gpu.device.createBuffer({ size: 256 });
+                piece.bytes = 256;
+                gpu.stopTracking();
+                gpu.setFill((bytes) => new Float32Array(bytes / 4).fill(NaN));
+                return piece;
+            },
+        });
+        await settle();
+        ok(`non-device-loss #check failure on grow${dir} rolls back lo/hi/have/blocks`,
+            runner.lo === 2 && runner.hi === 4 && runner.have === 4
+            && runner.blocks === 2 && runner.w.layers.length === 2,
+            `lo=${runner.lo} hi=${runner.hi} have=${runner.have} blocks=${runner.blocks} layers=${runner.w.layers.length}`);
+        ok(`non-device-loss #check failure on grow${dir} frees reserved + weight GPU buffers`,
+            created.length > 0 && created.every((b) => destroyed.has(b)) && runner.vramBytes === baseVram,
+            `created=${created.length} destroyed=${created.filter((b) => destroyed.has(b)).length} vram=${runner.vramBytes} vs ${baseVram}`);
+        ok(`non-device-loss #check failure on grow${dir} never announces grow`,
+            !events.some((e) => e.type === 'grow'));
+    }
+
+    // 4. Synchronous throw inside growLeft()/growRight() still pops both error scopes.
+    {
+        let scopeDepth = 0;
+        const { events } = makeGrowCase({
+            onGpu: (g, r) => {
+                g.device.pushErrorScope = () => { scopeDepth++; };
+                g.device.popErrorScope = async () => { scopeDepth--; return null; };
+                r.growLeft = () => { throw new Error('sync alloc failure'); };
+            },
+        });
+        await settle();
+        ok('synchronous throw in growLeft pops both error scopes', scopeDepth === 0,
+            `scopeDepth=${scopeDepth}`);
+        ok('synchronous throw in growLeft emits grow-stopped',
+            events.some((e) => e.type === 'status' && e.detail.code === 'grow-stopped'));
+    }
+}
+
+console.log('\ndisk expert-offload GPU-loss reload attaches store.disk.reader and closes OPFS workers (Issue #22)');
+{
+    // 1. drop() closes #reader.
+    let dropClosed = 0;
+    const fakeReader1 = { close() { dropClosed++; } };
+    const net1 = new Mesh({});
+    net1.ready.catch(() => {});
+    const e1 = Engine.forTest({ net: net1, router: null, reader: fakeReader1 });
+    e1.drop();
+    ok('drop() closes #reader', dropClosed === 1, `closed=${dropClosed}`);
+
+    // 2. Permanent GPU loss closes #reader.
+    let lostClosed = 0;
+    const fakeReader2 = { close() { lostClosed++; } };
+    const net2 = new Mesh({});
+    net2.ready.catch(() => {});
+    Object.assign(net2, { id: 0, blocks: L, positions: N, minBlocks: 2, range: [2, 4] });
+    net2.send = () => false;
+    const gpu2 = makeGpu();
+    let lose2 = null;
+    gpu2.device.lost = new Promise((resolve) => { lose2 = resolve; });
+    const runner2 = new Runner(gpu2.device, D, weightsFor(2, 4),
+        { lo: 2, hi: 4, have: 4, nMax: N_MAX, tMax: 8, slots: SLOTS, idleMs: 0 });
+    Engine.forTest({ net: net2, router: null, runner: runner2, dims: D, device: gpu2.device, reader: fakeReader2 });
+    lose2({ reason: 'unknown', message: 'fatal' });
+    await settle();
+    ok('permanent GPU loss closes #reader', lostClosed === 1, `closed=${lostClosed}`);
+
+    // 3. GPU-loss #reload() in disk offload mode closes old reader, opens a fresh reader,
+    //    sets store.disk.reader on the new ExpertStore, and drop() terminates all workers.
+    const DMOE = {
+        ...D,
+        moe: { nExp: 4, K: 2, inter: 8, sharedInter: 0, sharedGate: false,
+               normTopk: true, nExpS: 4, layers: new Set([0, 1, 2, 3, 4, 5]) },
+    };
+    const recBytes = 4096;
+    const expertsDescMap = {};
+    for (let b = 0; b < L; b++) {
+        expertsDescMap[`block_${String(b).padStart(2, '0')}`] = {
+            file: `block_${String(b).padStart(2, '0')}.experts.bin`,
+            experts: 4, record_bytes: recBytes, align: 4096, size: 4 * recBytes,
+            slices: [
+                { name: 'gate', offset: 0, size: 1024 },
+                { name: 'up', offset: 1024, size: 1024 },
+                { name: 'down', offset: 2048, size: 1024 },
+            ],
+        };
+    }
+    const manifest = {
+        model: 'tiny-moe', dtype: 'f32', n_layer: L, hidden: D.hidden,
+        n_head: D.n_heads, n_kv_head: D.n_kv_heads, head_dim: D.head_dim,
+        ffn: D.ffn, vocab: D.vocab, tied_lm_head: false,
+        moe_num_experts: 4, moe_top_k: 2, moe_intermediate_size: 8,
+        experts: expertsDescMap,
+    };
+    const key = expertKey(manifest);
+    const doneLayers = Object.fromEntries(Array.from({ length: L }, (_, b) => [b, { done: 4 * recBytes }]));
+    const opfsManifest = JSON.stringify({ version: EXPERT_DISK_VERSION, key, layers: doneLayers });
+
+    let liveWorkers = 0, spawnedWorkers = 0;
+    const prevWorker = globalThis.Worker;
+    const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    globalThis.Worker = class StubWorker {
+        constructor() { liveWorkers++; spawnedWorkers++; this.terminated = false; }
+        postMessage(msg) {
+            queueMicrotask(() => {
+                if (this.terminated) return;
+                const extra = msg.op === 'read'
+                    ? { bufs: msg.reqs.map(([, , len]) => new ArrayBuffer(len)) }
+                    : {};
+                this.onmessage?.({ data: { id: msg.id, ok: true, ...extra } });
+            });
+        }
+        terminate() { if (!this.terminated) { this.terminated = true; liveWorkers--; } }
+    };
+    const dirHandle = {
+        getDirectoryHandle: async () => dirHandle,
+        getFileHandle: async () => ({
+            getFile: async () => ({ text: async () => opfsManifest }),
+            createWritable: async () => ({ write: async () => {}, close: async () => {} }),
+        }),
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: { storage: { persist: async () => true, getDirectory: async () => dirHandle } },
+    });
+
+    try {
+        const net3 = new Mesh({});
+        net3.ready.catch(() => {});
+        Object.assign(net3, {
+            id: 0, blocks: L, positions: N, minBlocks: 1, range: [2, 4],
+            peers: [{ id: 0, lo: 2, hi: 4, have: 4, ready: true }],
+        });
+        net3.send = () => false;
+        net3.claim = async (_cap, at) => { net3.range = at; return at; };
+
+        let lose3 = null;
+        const openDev = () => {
+            const { device } = makeGpu();
+            device.lost = new Promise((resolve) => { lose3 = resolve; });
+            return device;
+        };
+        const dev3 = openDev();
+        const runner3 = new Runner(dev3, DMOE, weightsFor(2, 4),
+            { lo: 2, hi: 4, have: 4, nMax: N_MAX, tMax: 32, slots: SLOTS, idleMs: 0 });
+        let oldReaderClosed = 0;
+        const oldReader = { close() { oldReaderClosed++; } };
+
+        const events3 = [];
+        const e3 = Engine.forTest({
+            net: net3, router: null, runner: runner3, dims: DMOE, device: dev3,
+            manifest, offload: { mode: 'disk', readers: 2, vramBytes: 64 * 1024, ramBytes: 4 * 1024 * 1024 },
+            reader: oldReader,
+            load: async (p) => ({ ...pieceFor(p), router: marker(`R${p - 1}`) }),
+            openDevice: async () => openDev(),
+            serveArgs: { sessions: 2, slots: 1, ctx: 64, autoGrow: false },
+            onEvent: (type, detail) => events3.push({ type, detail }),
+        });
+
+        lose3({ reason: 'unknown', message: 'device lost during disk offload' });
+        await new Promise((resolve) => setTimeout(resolve, 150));
+
+        ok('reload closed the old OPFS reader', oldReaderClosed === 1, `oldReaderClosed=${oldReaderClosed}`);
+        ok('reload recovered with a new runner and expert store',
+            !!e3.runner && !!e3.runner.experts,
+            JSON.stringify(events3.filter((e) => e.type === 'status').map((e) => [e.detail.code, e.detail.text])));
+        ok('reloaded ExpertStore has disk.reader attached (not undefined)',
+            !!e3.runner?.experts?.disk?.reader && e3.runner.experts.disk.reader !== oldReader);
+        ok('reloaded ExpertStore attached its offloaded layer',
+            e3.runner?.experts?.attached?.has(0) === true);
+        ok('reloaded reader opened its workers', spawnedWorkers >= 2 && liveWorkers === 2,
+            `spawned=${spawnedWorkers}, live=${liveWorkers}`);
+
+        e3.drop();
+        ok('drop() after reload closes all OPFS reader workers', liveWorkers === 0, `live=${liveWorkers}`);
+    } finally {
+        if (prevWorker === undefined) delete globalThis.Worker;
+        else globalThis.Worker = prevWorker;
+        if (prevNavDesc) Object.defineProperty(globalThis, 'navigator', prevNavDesc);
+        else delete globalThis.navigator;
+    }
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

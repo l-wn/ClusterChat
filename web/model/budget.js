@@ -8,8 +8,10 @@ import { GEMV_ROWS_MAX } from './kernels.js';
 import { scratchBytes, segScratchBytes } from './model.js';
 import { COALESCE_WINDOW } from './stage.js';
 import { T_MAX } from '../route.js';
-import { blockBytes, offloadBlockBytes, expertCacheBytes, endBytes,
-         DEFAULT_CTX, SLOTS, SESSIONS, SNAP_SLOTS } from '../split.js';
+import { blockBytes, offloadBlockBytes, expertCacheBytes, endBytes, positions,
+         claimPositions, DEFAULT_CTX, SLOTS, SESSIONS, SNAP_SLOTS } from '../split.js';
+
+export { claimPositions };
 
 // The least an offloading tab's expert store is given when the page set no
 // `?expertVram=`. The store's floor for the layers held (split.js
@@ -37,11 +39,18 @@ export function claimCost(d, { ctx = DEFAULT_CTX, sessions = SESSIONS, slots = S
     const off = !!(offload && d.moe);
     const auto = off && expertVram == null;
     const cache1 = auto ? expertCacheBytes(d, 1) : 0;
-    const fixed = scratchBytes(d, off ? COALESCE_WINDOW * T_MAX : T_MAX, ctx)
+    const embed = endBytes(d, 'embed');
+    const head = endBytes(d, 'head');
+    const base = scratchBytes(d, off ? COALESCE_WINDOW * T_MAX : T_MAX, ctx)
         + (batch ? segScratchBytes(d, GEMV_ROWS_MAX) : 0)
-        + Math.max(endBytes(d, 'embed'), endBytes(d, 'head'))
         + (off ? expertVram ?? Math.max(EXPERT_VRAM, cache1) : 0);
+    const fixed = base + Math.max(embed, head);
     const per = (off ? offloadBlockBytes : blockBytes)(d, { nMax: ctx, sessions, slots, snaps })
         + (auto ? cache1 * d.moe.K / d.moe.nExp * d.moe.layers.size / d.n_layer : 0);
-    return { fixed, per };
+    // Whole-model claims hold L blocks plus both end tables. On an untied
+    // model both tables live in VRAM, which can exceed `fixed + (L + 2) * per`
+    // by `min(embed, head) - 2 * per` (notably under MoE expert offload).
+    const ends = d.tied_lm_head === false ? embed + head : Math.max(embed, head);
+    const whole = Math.max(fixed + positions(d.n_layer) * per, base + ends + d.n_layer * per);
+    return { fixed, per, whole };
 }

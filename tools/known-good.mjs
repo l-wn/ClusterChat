@@ -67,7 +67,7 @@ for (const id of SEEDS) {
         // lend to hold it all with experts offloaded (budget.js claimCost).
         const ctx = Math.min(DEFAULT_CTX, man.n_pos ?? Infinity);
         const cost = d.moe ? claimCost(dimsFromManifest(man), { ctx, snaps: SNAP_SLOTS, offload: true }) : null;
-        const gib = (cost ? cost.fixed + positions(d.n_layer) * cost.per
+        const gib = (cost ? cost.whole
             : modelBytes(d, { nMax: ctx, snaps: SNAP_SLOTS })) / GIB;
         const info = await model.repo.info();
         const params = info.params ?? null;

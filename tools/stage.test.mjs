@@ -19,8 +19,9 @@
 import { Runner, MAX_QUEUE, MAX_SESSION_QUEUE, COALESCE_WINDOW } from '../web/model/stage.js';
 import { adoptPages, freePages } from '../web/model/model.js';
 import { fromF16 } from '../web/f16.js';
+import { pleRingBytes, qsaStateBytes, recurrentStateBytes, replayLayerBytes } from '../web/split.js';
 import { device, D, L, N, SINGLE, BLOCK_TENSORS, marker, weightsFor, pieceFor,
-         resetTrace, takeTrace, makeGpu, DH, LAYER_TYPES, hybridWeightsFor } from './stub-gpu.mjs';
+         resetTrace, takeTrace, makeGpu, DH, LAYER_TYPES, hybridWeightsFor, hybridPieceFor } from './stub-gpu.mjs';
 
 let pass = 0, fail = 0;
 const ok = (name, cond, detail = '') => {
@@ -2171,6 +2172,232 @@ console.log('\nprefix-adopted boundary logs never record past a missing prefix')
     await r.run({ k: 'job', s: 'b', pos: 0, past: 0, n: 4, ids: [1, 1, 1, 1], opts: {} }, null);
     eq('after rebuild from past 0, boundary log records contiguously',
         r.logs.get('b')?.get(4)?.len, 4);
+}
+
+console.log('\ngrowth on QSA + PLE models keeps frame.qsa, pleRing, warm cache, and vramBytes exact');
+{
+    const qsaTypes = ['linear_attention', 'indexed_attention', 'full_attention',
+                      'linear_attention', 'indexed_attention', 'full_attention'];
+    const DQ = {
+        ...DH,
+        layer_types: qsaTypes,
+        ple: { layer: 0, conv_kernel: 4, dilation: 2, embed_dim: 4, ngram_size: 2, heads_per_ngram: 1 },
+        indexer: { nHeads: 1, headDim: 8, budget: 8, ratio: 4, blockTopk: 2 },
+    };
+    const qsaPiece = (p) => {
+        if (p === 0 || p === N - 1) return pieceFor(p);
+        const kind = qsaTypes[p - 1];
+        if (kind === 'linear_attention') return hybridPieceFor(1); // linear tensors
+        return { kind, ...pieceFor(2) }; // full/indexed tensors with q_proj
+    };
+    const qsaWeights = (lo, hi) => {
+        const w = { layers: [] };
+        for (let p = Math.max(lo, 1); p < Math.min(hi, N - 1); p++) w.layers.push(qsaPiece(p));
+        if (lo === 0) w.wte = marker('wte');
+        if (hi === N) { w.norm = marker('norm'); w.lm_head = marker('head'); }
+        return w;
+    };
+
+    const destroyed = new Set();
+    const gpu = makeGpu();
+    const origCreate = gpu.device.createBuffer;
+    gpu.device.createBuffer = (desc) => {
+        const b = origCreate(desc);
+        const origDestroy = b.destroy;
+        b.destroy = () => { destroyed.add(b); origDestroy(); };
+        return b;
+    };
+    const r = new Runner(gpu.device, DQ, qsaWeights(3, 5),
+        { lo: 3, hi: 5, nMax: 16, tMax: 4, slots: 2, sessions: 2, pageTokens: 4, idleMs: 0 });
+    eq('initial allocated bytes match vramBytes before any kernel uniforms', gpu.allocated(), r.vramBytes);
+    await r.warmup();
+    let uniforms = gpu.allocated() - r.vramBytes;
+    ok('warm cache allocated before growth', r.warm !== null);
+
+    // Grow left onto block 1 (indexed_attention), then block 0 (linear_attention + PLE).
+    const res1 = r.growLeft();
+    r.prepend(qsaPiece(2), res1);
+    ok('prepend indexed_attention drops warm cache without leaking', r.warm === null);
+    eq('after prepend indexed_attention: allocated - uniforms === vramBytes',
+        gpu.allocated() - uniforms, r.vramBytes);
+    eq('after prepend indexed_attention: frame.qsa aligned',
+        r.free[0].qsa.map(Boolean), [true, false, false]);
+
+    await r.warmup(); // recreate warm cache with indexed_attention (rawK/pooled)
+    uniforms = gpu.allocated() - r.vramBytes;
+    const warmQsa1 = r.warm.qsa[0];
+    const res0 = r.growLeft();
+    r.prepend(qsaPiece(1), res0);
+    ok('prepend destroyed warm QSA rawK and pooled buffers',
+        destroyed.has(warmQsa1.rawK) && destroyed.has(warmQsa1.pooled));
+    eq('after prepend PLE linear_attention: allocated - uniforms === vramBytes',
+        gpu.allocated() - uniforms, r.vramBytes);
+    ok('PLE linear_attention frame entry has pleRing', !!r.free[0].recurrent[0]?.pleRing);
+    eq('after prepend PLE: frame.qsa shifted and aligned',
+        r.free[0].qsa.map(Boolean), [false, true, false, false]);
+
+    // Recreate warm cache (now has both pleRing and QSA rawK/pooled), then grow right
+    // onto block 4 (indexed_attention) and block 5 (full_attention).
+    await r.warmup();
+    uniforms = gpu.allocated() - r.vramBytes;
+    const warmPle = r.warm.recurrent[0]?.pleRing;
+    const warmQsa2 = r.warm.qsa[1];
+    ok('warm cache has pleRing and qsa before growRight', !!warmPle && !!warmQsa2?.rawK);
+    r.growRight();
+    r.append(qsaPiece(5));
+    ok('growRight destroyed warm pleRing and QSA buffers',
+        destroyed.has(warmPle) && destroyed.has(warmQsa2.rawK) && destroyed.has(warmQsa2.pooled));
+    eq('after growRight indexed_attention: allocated - uniforms === vramBytes',
+        gpu.allocated() - uniforms, r.vramBytes);
+    eq('after growRight indexed_attention: frame.qsa aligned',
+        r.free[0].qsa.map(Boolean), [false, true, false, false, true]);
+
+    r.growRight();
+    r.append(qsaPiece(6));
+    eq('after growRight full_attention: allocated - uniforms === vramBytes',
+        gpu.allocated() - uniforms, r.vramBytes);
+    eq('after growRight full_attention: frame.qsa aligned',
+        r.free[0].qsa.map(Boolean), [false, true, false, false, true, false]);
+    const expectedFrameBytes = Math.max(r.maxPages * 4, 16)
+        + 2 * recurrentStateBytes(DQ) + pleRingBytes(DQ)
+        + 2 * qsaStateBytes(DQ, r.maxPages * r.pageTokens);
+    eq('frame.bytes matches exact sum of recurrent + pleRing + qsa', r.free[0].bytes, expectedFrameBytes);
+
+    // Rollback helpers: cancelGrowLeft, cancelGrowRight, undoPrepend, undoAppend.
+    const gpu2 = makeGpu();
+    const r2 = new Runner(gpu2.device, DQ, qsaWeights(3, 5),
+        { lo: 3, hi: 5, nMax: 16, tMax: 4, slots: 2, sessions: 2, pageTokens: 4, idleMs: 0 });
+    const baseAlloc = gpu2.allocated(), baseVram = r2.vramBytes;
+
+    const cRes = r2.growLeft();
+    ok('growLeft allocates buffers before cancel', gpu2.allocated() > baseAlloc);
+    r2.cancelGrowLeft(cRes);
+    eq('cancelGrowLeft frees every reserved buffer', gpu2.allocated(), baseAlloc);
+    eq('cancelGrowLeft leaves vramBytes unchanged', r2.vramBytes, baseVram);
+
+    r2.growRight();
+    ok('growRight mutates hi/blocks/allocated before cancel',
+        r2.hi === 6 && r2.blocks === 3 && gpu2.allocated() > baseAlloc);
+    r2.cancelGrowRight();
+    eq('cancelGrowRight restores allocated bytes', gpu2.allocated(), baseAlloc);
+    eq('cancelGrowRight restores vramBytes', r2.vramBytes, baseVram);
+    eq('cancelGrowRight restores hi/blocks/frame arrays',
+        [r2.hi, r2.blocks, r2.free[0].recurrent.length, r2.free[0].qsa.length], [5, 2, 2, 2]);
+
+    const uLeft = r2.growLeft();
+    r2.prepend(qsaPiece(2), uLeft);
+    r2.undoPrepend(qsaPiece(2));
+    eq('undoPrepend restores allocated, vramBytes, lo, blocks, blockLo',
+        [gpu2.allocated(), r2.vramBytes, r2.lo, r2.blocks, r2.blockLo],
+        [baseAlloc, baseVram, 3, 2, 2]);
+
+    r2.growRight();
+    r2.append(qsaPiece(5));
+    r2.undoAppend(qsaPiece(5));
+    eq('undoAppend restores allocated, vramBytes, hi, have, blocks',
+        [gpu2.allocated(), r2.vramBytes, r2.hi, r2.have, r2.blocks],
+        [baseAlloc, baseVram, 5, 5, 2]);
+}
+
+console.log('\n#snapClear sweeps leased snapshots so adopting jobs never read destroyed buffers');
+{
+    const destroyed = new Set();
+    const gpu = makeGpu();
+    const origCreate = gpu.device.createBuffer;
+    gpu.device.createBuffer = (desc) => {
+        const b = origCreate(desc);
+        const origDestroy = b.destroy;
+        b.destroy = () => { destroyed.add(b); origDestroy(); };
+        return b;
+    };
+    const r = new Runner(gpu.device, DH, hybridWeightsFor(0, 5),
+        { lo: 0, hi: 5, nMax: 32, tMax: 4, slots: 2, sessions: 2, pageTokens: 4,
+          idleMs: 0, peerId: 'p1', snapEvery: 1 });
+    await r.run({ k: 'job', s: 'a', pos: 0, past: 0, n: 4, ids: [1, 1, 1, 1],
+                  hash: 'h4', opts: {} }, null);
+    eq('probe leases snapshot for session b',
+        r.probe({ k: 'probe', s: 'b', pos: 0, hashes: ['h4'] }, 5), 1);
+    ok('lease exists before growth', r.leases.has('b'));
+
+    r.growRight();
+    r.append(hybridPieceFor(5));
+    eq('growth sweeps leases before destroying snapshots', r.leases.size, 0);
+
+    gpu.takeMoves();
+    let adoptErr = null;
+    try {
+        await r.run({ k: 'job', s: 'b', pos: 0, past: 4, n: 4, ids: [1, 1, 1, 1],
+                      adopt: 1, opts: {} }, null);
+    } catch (e) { adoptErr = e; }
+    ok('adopting after growth is refused as busy', !!adoptErr?.busy, adoptErr?.message);
+    const badCopies = gpu.takeMoves().filter((m) => m.src && destroyed.has(m.src));
+    eq('zero copyBufferToBuffer calls from destroyed snapshot buffers', badCopies.length, 0);
+}
+
+console.log('\n#specSlot and #snapSlot handle concurrent growth during async popErrorScope');
+{
+    const trackScoped = (gpu) => {
+        const scoped = [], destroyed = new Set();
+        let inScope = false;
+        const origCreate = gpu.device.createBuffer;
+        gpu.device.createBuffer = (desc) => {
+            const b = origCreate(desc);
+            if (inScope) scoped.push(b);
+            const origDestroy = b.destroy;
+            b.destroy = () => { destroyed.add(b); origDestroy(); };
+            return b;
+        };
+        const origPush = gpu.device.pushErrorScope;
+        gpu.device.pushErrorScope = (f) => { inScope = true; return origPush(f); };
+        return { scoped, destroyed, stopScope: () => { inScope = false; } };
+    };
+
+    // #specSlot race: growRight fires while #specSlot awaits popErrorScope().
+    const gpu1 = makeGpu();
+    const tr1 = trackScoped(gpu1);
+    let racedSpec = false, firstAttemptBufs = [];
+    const origPop1 = gpu1.device.popErrorScope;
+    const r1 = new Runner(gpu1.device, DH, hybridWeightsFor(0, 4),
+        { lo: 0, hi: 4, nMax: 32, tMax: 8, slots: 2, sessions: 2, pageTokens: 4, idleMs: 0 });
+    gpu1.device.popErrorScope = async () => {
+        tr1.stopScope();
+        if (!racedSpec) {
+            racedSpec = true;
+            firstAttemptBufs = tr1.scoped.splice(0);
+            r1.growRight();
+            r1.append(hybridPieceFor(4));
+        }
+        return origPop1();
+    };
+    await r1.run({ k: 'job', s: 's1', pos: 0, past: 0, n: 2, ids: [1, 2], drafts: [2], opts: {} }, null);
+    const specSlot = r1.specLive.get('s1');
+    ok('spec slot rebuilt after concurrent growRight', racedSpec && specSlot?.layers.length === r1.blocks);
+    ok('every stale specSlot buffer from the raced attempt was destroyed',
+        firstAttemptBufs.length > 0 && firstAttemptBufs.every((b) => tr1.destroyed.has(b)));
+
+    // #snapSlot race: growRight fires while #snapSlot awaits popErrorScope().
+    const gpu2 = makeGpu();
+    const tr2 = trackScoped(gpu2);
+    let racedSnap = false, staleSnapBufs = [];
+    const origPop2 = gpu2.device.popErrorScope;
+    const r2 = new Runner(gpu2.device, DH, hybridWeightsFor(0, 4),
+        { lo: 0, hi: 4, nMax: 32, tMax: 4, slots: 2, sessions: 2, pageTokens: 4,
+          idleMs: 0, peerId: 'p1', snapEvery: 1 });
+    gpu2.device.popErrorScope = async () => {
+        tr2.stopScope();
+        if (!racedSnap) {
+            racedSnap = true;
+            staleSnapBufs = tr2.scoped.splice(0);
+            r2.growRight();
+            r2.append(hybridPieceFor(4));
+        }
+        return origPop2();
+    };
+    await r2.run({ k: 'job', s: 's2', pos: 0, past: 0, n: 4, ids: [1, 1, 1, 1],
+                   hash: 'h4', opts: {} }, null);
+    ok('snapSlot discarded stale snapshot after concurrent growRight', racedSnap && r2.snaps.size === 0);
+    ok('every stale snapSlot buffer from the raced attempt was destroyed',
+        staleSnapBufs.length > 0 && staleSnapBufs.every((b) => tr2.destroyed.has(b)));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

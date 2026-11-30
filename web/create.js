@@ -349,7 +349,7 @@ function sizesOf(man, id) {
         for (const s of SNAPS) {
             if (full) {
                 const c = claimCost(full, { ctx: n, sessions, slots, snaps: s, offload: true });
-                t[`${n}_${s}`] = (c.fixed + N * c.per) / GIB;
+                t[`${n}_${s}`] = c.whole / GIB;
                 each = Math.max(each, c.fixed);
                 // The same claim with the cache set by the creator: `fixed0`
                 // is what a person keeps beside it, `pieces` the cache Auto

@@ -11,10 +11,10 @@
 
 import { adapterLabel } from './model/kernels.js';
 import { checkDims, scratchBytes } from './model/model.js';
-import { claimCost, EXPERT_VRAM } from './model/budget.js';
+import { claimCost, claimPositions, EXPERT_VRAM } from './model/budget.js';
 import { autoMode } from './moe-settings.js';
 import { loadManifest, loadBlock, loadEmbed, loadHead, loadMtp, dimsFromManifest,
-         expertsDesc, loadFileInto, activeWeights } from './model/loader.js';
+         expertsDesc, loadFileInto, activeWeights, destroyTensors } from './model/loader.js';
 import { makePle, httpPleReader } from './ple.js';
 import { makeExpertStore, expertHostPlan, defaultExpertRam, UPLOAD_COST } from './model/experts.js';
 import { ingestExperts, OpfsExpertReader, persistStorage, expertFileName,
@@ -57,6 +57,26 @@ const lossSettled = (device) => device?.lost
 // Bytes formatted as the VRAM pill shows them (web/peer.js's refresh), so a
 // status note and the pill print the same number the same way.
 const gib = (b) => `${(b / 2 ** 30).toFixed(2)} GiB`;
+
+// Destroy newly uploaded weight buffers from `weights` that are not still
+// referenced on `keep` (e.g., tied wte/lm_head or reused final norm).
+function destroyUnsharedWeights(weights, keep) {
+    if (!weights) return;
+    const kept = new Set();
+    if (keep) {
+        for (const k of ['wte', 'lm_head', 'norm', 'mixer_norm', 'mixer_down', 'mixer_up']) {
+            if (keep[k]) kept.add(keep[k]);
+        }
+    }
+    const drop = (obj) => {
+        if (!obj || typeof obj !== 'object') return;
+        for (const v of Object.values(obj)) {
+            if (v && !kept.has(v)) destroyTensors(v);
+        }
+    };
+    drop(weights);
+    if (weights.experts) drop(weights.experts);
+}
 
 // A prefill chunk's answer, as a profile sample (web/profile.js).
 const keepChunk = (samples, a) => samples.push({ kind: 'prefill', n: a.n, rt: a.rt,
@@ -176,7 +196,8 @@ export class Engine {
     static forTest({ net, router, runner = null, dims = null, device = null,
                      vramLimit = Infinity, grow = false, onEvent = () => {},
                      load = null, growRetryMs = GROW_RETRY_MS,
-                     openDevice = null, serveArgs = null } = {}) {
+                     openDevice = null, serveArgs = null,
+                     manifest = null, offload = null, reader = null } = {}) {
         const engine = new Engine({ onEvent });
         engine.#loadOverride = load;
         engine.#openOverride = openDevice;
@@ -185,7 +206,10 @@ export class Engine {
         engine.#net = net;
         engine.#router = router;
         engine.#runner = runner;
+        engine.#manifest = manifest;
         engine.#dims = dims;
+        engine.#offload = offload ? offloadOpts(offload) : null;
+        engine.#reader = reader;
         engine.#canPrompt = true;
         engine.#role = runner ? 'worker' : 'spectator';
         engine.#vramLimit = vramLimit;
@@ -410,6 +434,7 @@ export class Engine {
             }
             this.#role = 'spectator';
             this.#runner = null;
+            this.#closeReader();
             net.claim(0).catch(() => {});
             return {
                 role: 'spectator', held: null, error: true, code: 'lend-failed', cause: err,
@@ -503,9 +528,9 @@ export class Engine {
         const clamp = (n) => Math.max(0, Math.min(Math.floor(n) || 0, N));
         if (blocks != null) return clamp(blocks);
         if (vram != null) {
-            const { fixed, per } = claimCost(d, { ctx, sessions, slots, snaps, offload: !!off,
-                                                  expertVram: off?.vramBytes ?? null, batch: this.#batch });
-            return clamp((vram - fixed) / per);
+            const cost = claimCost(d, { ctx, sessions, slots, snaps, offload: !!off,
+                                        expertVram: off?.vramBytes ?? null, batch: this.#batch });
+            return claimPositions(cost, vram, N);
         }
         return clamp(floor ?? floorBlocks(d, N));
     }
@@ -719,6 +744,43 @@ export class Engine {
                 : rightDepth < leftDepth ? 'right'
                 : side;
 
+            let reserved = null;
+            let rightGrown = false;
+            let committed = false;
+            let weights = null;
+            let prevEnd = null;
+            const rollback = async () => {
+                if (committed) {
+                    const undo = () => {
+                        if (dir === 'left') r.undoPrepend(weights, prevEnd);
+                        else r.undoAppend(weights, prevEnd);
+                    };
+                    if (this.#runner === r) await r.schedule(undo);
+                    else undo();
+                    committed = false;
+                    rightGrown = false;
+                    reserved = null;
+                    destroyUnsharedWeights(weights, r.w);
+                    weights = null;
+                    return;
+                }
+                if (weights) {
+                    destroyUnsharedWeights(weights, r.w);
+                    weights = null;
+                }
+                if (reserved) {
+                    const res = reserved;
+                    reserved = null;
+                    if (this.#runner === r) await r.schedule(() => r.cancelGrowLeft(res));
+                    else r.cancelGrowLeft(res);
+                }
+                if (rightGrown) {
+                    rightGrown = false;
+                    if (this.#runner === r) await r.schedule(() => r.cancelGrowRight());
+                    else r.cancelGrowRight();
+                }
+            };
+
             try {
                 // The cost of the position being added: that block's weights
                 // and its KV or recurrent state, or an end's table.
@@ -753,23 +815,64 @@ export class Engine {
                 }
 
                 const p = dir === 'left' ? r.lo - 1 : r.hi;
-                device.pushErrorScope('out-of-memory');
-                device.pushErrorScope('validation');
-                const reserved = dir === 'left' ? r.growLeft() : (r.growRight(), null);
-                const validation = await device.popErrorScope();
-                const oom = await device.popErrorScope();
-                if (oom || validation) {
+                // Serialize buffer reservation and layout mutation through the
+                // runner's queue so error scopes and block indices cannot race
+                // with in-flight passes or async slot allocations.
+                const alloc = await r.schedule(async () => {
+                    if (this.#runner !== r) return { stale: true };
+                    device.pushErrorScope('out-of-memory');
+                    device.pushErrorScope('validation');
+                    let res = null, validation = null, oom = null;
+                    try {
+                        res = dir === 'left' ? r.growLeft() : (r.growRight(), null);
+                    } finally {
+                        validation = await device.popErrorScope();
+                        oom = await device.popErrorScope();
+                    }
+                    if (oom || validation) {
+                        if (dir === 'left') r.cancelGrowLeft(res);
+                        else r.cancelGrowRight();
+                        return { error: oom ?? validation };
+                    }
+                    return { reserved: res };
+                });
+                if (alloc.stale) return;
+                if (alloc.error) {
                     throw new Error(`GPU ran out of memory extending the KV cache for position ` +
-                        `${p} (${(oom ?? validation).message || 'out of memory'})`);
+                        `${p} (${alloc.error.message || 'out of memory'})`);
+                }
+                reserved = alloc.reserved;
+                rightGrown = dir === 'right';
+                if (this.#runner !== r) {
+                    await rollback();
+                    return;
                 }
 
-                const weights = await this.#loadForGrowth(device, d, p, r);
+                weights = await this.#loadForGrowth(device, d, p, r);
 
-                if (this.#runner !== r) return;
-                if (dir === 'left') r.prepend(weights, reserved);
-                else r.append(weights);
+                if (this.#runner !== r) {
+                    await rollback();
+                    return;
+                }
+                const endNames = d.hc ? ['mixer_norm', 'mixer_down', 'mixer_up'] : ['norm'];
+                const didCommit = await r.schedule(() => {
+                    if (this.#runner !== r) return false;
+                    prevEnd = { wte: r.w.wte, lm_head: r.w.lm_head };
+                    for (const n of endNames) prevEnd[n] = r.w[n];
+                    if (dir === 'left') r.prepend(weights, reserved);
+                    else r.append(weights);
+                    reserved = null;
+                    rightGrown = false;
+                    committed = true;
+                    return true;
+                });
+                if (!didCommit) {
+                    await rollback();
+                    return;
+                }
                 await this.#check(r);
                 if (this.#runner !== r) return;
+                committed = false;
 
                 // Announced only once the position is downloaded and warmed up.
                 net.grow(r.lo, r.hi);
@@ -782,7 +885,13 @@ export class Engine {
             } catch (err) {
                 // A lost GPU: #onLost() reloads and starts a new loop.
                 await lossSettled(device);
-                if (this.#runner !== r) return;
+                if (this.#runner !== r) {
+                    if (reserved) { r.cancelGrowLeft(reserved); reserved = null; }
+                    if (rightGrown) { r.cancelGrowRight(); rightGrown = false; }
+                    if (weights && !committed) { destroyUnsharedWeights(weights, r.w); weights = null; }
+                    return;
+                }
+                await rollback();
                 const r2 = this.#runner;
                 this.#emit('status', {
                     code: 'grow-stopped', cause: err,
@@ -916,17 +1025,30 @@ export class Engine {
                 + `it near 1 GB. Free some disk space, or open the link in a normal window.`),
                 { cause: err, name: 'QuotaExceededError' });
         }
+        if (this.#runner?.experts !== store) return;
         if (!this.#reader) {
             // `?expertReaders=` tunes the OPFS read width. Measured neutral on
             // the 30B (the disk tier is not read-parallelism bound: per token
             // the 48 cut round-trips dominate, disk wait is ~40% of them), so
             // the default stays 4; the knob is kept for faster storage.
-            this.#reader = await OpfsExpertReader.open([], {
+            const reader = await OpfsExpertReader.open([], {
                 dir: [EXPERT_DISK_DIR, key], workers: this.#offload.readers ?? 4 });
-            store.setDisk({ reader: this.#reader });
+            if (this.#runner?.experts !== store) {
+                reader.close();
+                return;
+            }
+            this.#reader = reader;
         }
+        store.setDisk({ reader: this.#reader });
         await this.#reader.openLayer(layer, desc, expertFileName(b));
         store.attach(layer);
+    }
+
+    // Close and release the OPFS expert reader workers, if open.
+    #closeReader() {
+        const reader = this.#reader;
+        this.#reader = null;
+        reader?.close();
     }
 
     // What position `p` will add to `r.vramBytes`, from the manifest's file
@@ -1009,6 +1131,7 @@ export class Engine {
             : size(held) > 1 ? [held[0], held[1] - 1] : null;
         this.#device = null;
         this.#runner = null;
+        this.#closeReader();
         this.#good = null;
         this.#role = 'spectator';
         const wake = this.#growWake;
@@ -1069,6 +1192,7 @@ export class Engine {
             this.#device = null;
             device?.destroy();
             this.#runner = null;
+            this.#closeReader();
             this.#role = 'spectator';
             net.release();
             this.#emit('status', {
@@ -1284,7 +1408,7 @@ export class Engine {
     // End the active chat and start a new one.
     reset() { this.discard(); }
 
-    drop() { this.#net?.stop(); }
+    drop() { this.#closeReader(); this.#net?.stop(); }
 
     // --- Read-only state, for the caller's rendering ---
 

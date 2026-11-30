@@ -25,7 +25,7 @@
 import { makeBufferedArray, unpackError } from './serve-protocol.js';
 import { installRtcHost } from './rtc-host.js';
 import { source as tokenizerSource } from './model/tokenizer.js';
-import { OFFLOAD_DEFAULT_BYTES } from './split.js';
+import { OFFLOAD_DEFAULT_BYTES, claimPositions } from './split.js';
 
 // A snapshot before the worker has sent one. Every field reads as "nothing
 // yet", which is what the page showed before connect() resolved anyway.
@@ -306,7 +306,7 @@ export class EngineClient {
             const net = this.snap.net;
             if (!net?.positions || !(bytes > 0)) return 0;
             const budget = Number.isFinite(bytes) ? bytes : OFFLOAD_DEFAULT_BYTES;
-            const n = Math.max(0, Math.min(Math.floor((budget - cost.fixed) / cost.per) || 0, net.positions));
+            const n = claimPositions(cost, budget, net.positions);
             return n >= Math.max(1, net.minBlocks || 1) ? n : 0;
         }
         const table = this.snap.capacity;
@@ -324,7 +324,9 @@ export class EngineClient {
         const c = this.snap.offloadCost;
         if (!c || !experts?.mode || experts.mode === 'resident') return null;
         return experts.vramBytes != null
-            ? { fixed: c.set.fixed + experts.vramBytes, per: c.set.per } : c.auto;
+            ? { fixed: c.set.fixed + experts.vramBytes, per: c.set.per,
+                ...(c.set.whole != null && { whole: c.set.whole + experts.vramBytes }) }
+            : c.auto;
     }
 
     // The worker's own state, for web/dev/harness.js. Includes `lag`, the

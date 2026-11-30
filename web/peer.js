@@ -485,7 +485,7 @@ function wholeModel() {
     const offload = (expertsParam()?.mode ?? 'resident') !== 'resident';
     const cost = offload ? engine.claimCostFor(expertsParam()) : null;
     if (!cost || !engine.net?.positions) return { total: posBytes.reduce((a, b) => a + b, 0), each: 0 };
-    return { total: cost.fixed + engine.net.positions * cost.per, each: cost.fixed };
+    return { total: cost.whole ?? (cost.fixed + engine.net.positions * cost.per), each: cost.fixed };
 }
 
 function positionWeights(manifest) {

@@ -62,9 +62,10 @@ export const MAX_CTX = CONTEXTS.at(-1);
 // a length in CONTEXTS and to the model's `nPos`, so it is always one the
 // rope table and every peer agree on.
 export function runnerCtx(asked, mesh, nPos = Infinity) {
+    const maxPos = nPos > 0 ? nPos : Infinity;
     const want = Math.floor(asked ?? mesh ?? DEFAULT_CTX);
-    const cap = Math.min(Number.isFinite(want) ? want : DEFAULT_CTX, nPos > 0 ? nPos : Infinity);
-    return CONTEXTS.filter((n) => n <= cap).at(-1) ?? Math.min(CONTEXTS[0], nPos);
+    const cap = Math.min(Number.isFinite(want) ? want : DEFAULT_CTX, maxPos);
+    return CONTEXTS.filter((n) => n <= cap).at(-1) ?? Math.min(CONTEXTS[0], maxPos);
 }
 
 // Full-context KV caches a runner's page pool is sized for at the default
@@ -249,6 +250,10 @@ export const costDims = (m) => ({
     hc: m.hc ? { count: m.hc.count, lowrank: m.hc.lowrank } : undefined,
     // The PLE section, for pleRingBytes() on its one layer.
     ple: m.ple,
+    // Qwen2 projection biases, for formulaWeightBytes().
+    attn_bias: m.attn_bias ?? m.attnBias,
+    // The MTP draft head, for mtpBytes().
+    mtp: m.mtp,
     // For endBytes(): the embedding and LM head tables.
     vocab:        m.vocab,
     tied_lm_head: m.tied_lm_head,
@@ -566,12 +571,13 @@ export function endBytes(d, end) {
 // claims it: without its experts file, plus K slots of expert cache (the
 // share engine.js #capacity reserves per block). Dense models are unchanged.
 export function positionBytes(manifest, { nMax, sessions, snaps, offload = false } = {}) {
-    if (!storedBytes(manifest)) return null;
-    const d = { ...costDims(manifest), n_pos: manifest.n_pos };
-    const opts = { nMax, ...(sessions && { sessions }), ...(snaps && { snaps }) };
-    const slots = offload && d.moe ? expertCacheBytes(d, 1) * d.moe.K / d.moe.nExp : 0;
-    const block = (i) => (slots && d.moe.layers.has(i)
-        ? offloadBlockBytes(d, { ...opts, index: i }) + slots : blockBytes(d, { ...opts, index: i }));
+    const d = costDims(manifest);
+    if (!d.stored) return null;
+    d.n_pos = manifest.n_pos;
+    const opts = { nMax, ...(sessions && { sessions, slots: poolSlots(sessions) }), ...(snaps && { snaps }) };
+    const cachePer = offload && d.moe ? expertCacheBytes(d, 1) * d.moe.K / d.moe.nExp : 0;
+    const block = (i) => (cachePer && d.moe.layers.has(i)
+        ? offloadBlockBytes(d, { ...opts, index: i }) + cachePer : blockBytes(d, { ...opts, index: i }));
     return [endBytes(d, 'embed'),
         ...Array.from({ length: d.n_layer }, (_, i) => block(i)),
         endBytes(d, 'head') + mtpBytes(d, opts)];
@@ -599,6 +605,16 @@ export const DEFAULT_BYTES = 1.5 * 2 ** 30;
 // How many blocks fit in `bytes`, rounded down. 0 when one block does not fit.
 export function budgetBlocks(d, L, bytes = DEFAULT_BYTES, opts) {
     return Math.min(L, Math.floor(bytes / blockBytes(d, opts)));
+}
+
+// How many of `N` positions fit in `vram` bytes given a budget.js claimCost()
+// result. Caps at `N - 1` when `vram` covers `fixed + N * per` but falls short
+// of the whole-model price `cost.whole` (both end tables on an untied model).
+// Lives here so serve-client.js (main thread) and engine.js (worker) share one
+// rule without pulling the model layer onto the main thread.
+export function claimPositions(cost, vram, N) {
+    const n = Math.max(0, Math.min(Math.floor((vram - cost.fixed) / cost.per) || 0, N));
+    return n === N && cost.whole != null && vram < cost.whole ? Math.max(0, N - 1) : n;
 }
 
 // The minimum range in blocks, rounded up. At least one: if every block of a

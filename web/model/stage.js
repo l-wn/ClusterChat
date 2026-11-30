@@ -175,6 +175,9 @@ export class Runner {
         // KV is allocated for the whole claim, so the VRAM is committed up
         // front and an appended block has a cache to index.
         this.blocks = blockHi - blockLo;
+        // Incremented whenever blockLo/blocks changes (growth or rollback), so
+        // async allocations (#specSlot, #snapSlot) detect a concurrent shift.
+        this.layoutGen = 0;
 
         // The KV pool holds `slots` full contexts' worth of pages, and
         // `sessions` frames draw from it. A chat uses pages for the tokens it
@@ -436,40 +439,47 @@ export class Runner {
     // `specSlots` are leased, or the GPU has no memory for a new one: nothing
     // has changed yet, so the sender re-sends the job as a plain one.
     async #specSlot(session) {
-        const live = this.specLive.get(session);
-        if (live) return live;
-        const refuse = (why) => {
-            this.counts.nospec++;
-            return Object.assign(new Error(`no speculative replay slot here (${why})`), { nospec: true });
-        };
-        // An offloading Runner never verifies: a verify pass routes several
-        // times a plain token's distinct experts and would thrash the expert
-        // pool (measurement showed it dead). The nospec refusal reaches the
-        // enqueuer, which re-sends plain and decodes the rest of the turn
-        // without speculation — no new flag, no protocol change.
-        if (this.experts) throw refuse('expert offload');
-        let slot = this.specFree.pop() ?? this.#specSteal();
-        if (!slot) {
-            if (this.specLive.size >= this.specSlots) throw refuse(`${this.specSlots} in use`);
-            const { device } = this;
-            device.pushErrorScope?.('out-of-memory');
-            const layers = [];
-            let bytes = 0;
-            for (let i = 0; i < this.blocks; i++) {
-                const kind = this.d.layer_types?.[this.blockLo + i] ?? 'full_attention';
-                if (kind !== 'linear_attention') { layers.push(null); continue; }
-                layers.push(makeReplayLayer(device, this.d));
-                bytes += replayLayerBytes(this.d);
+        for (;;) {
+            const live = this.specLive.get(session);
+            if (live) return live;
+            const refuse = (why) => {
+                this.counts.nospec++;
+                return Object.assign(new Error(`no speculative replay slot here (${why})`), { nospec: true });
+            };
+            // An offloading Runner never verifies: a verify pass routes several
+            // times a plain token's distinct experts and would thrash the expert
+            // pool (measurement showed it dead). The nospec refusal reaches the
+            // enqueuer, which re-sends plain and decodes the rest of the turn
+            // without speculation — no new flag, no protocol change.
+            if (this.experts) throw refuse('expert offload');
+            let slot = this.specFree.pop() ?? this.#specSteal();
+            if (!slot) {
+                if (this.specLive.size >= this.specSlots) throw refuse(`${this.specSlots} in use`);
+                const { device } = this;
+                const gen = this.layoutGen;
+                device.pushErrorScope?.('out-of-memory');
+                const layers = [];
+                let bytes = 0;
+                for (let i = 0; i < this.blocks; i++) {
+                    const kind = this.d.layer_types?.[this.blockLo + i] ?? 'full_attention';
+                    if (kind !== 'linear_attention') { layers.push(null); continue; }
+                    layers.push(makeReplayLayer(device, this.d));
+                    bytes += replayLayerBytes(this.d);
+                }
+                const oom = await device.popErrorScope?.();
+                if (oom) {
+                    for (const rp of layers) if (rp) for (const k of SLOT_BUFS) rp[k].destroy();
+                    throw refuse('out of GPU memory');
+                }
+                if (this.layoutGen !== gen) {
+                    for (const rp of layers) if (rp) for (const k of SLOT_BUFS) rp[k].destroy();
+                    continue;
+                }
+                slot = { layers, bytes };
             }
-            const oom = await device.popErrorScope?.();
-            if (oom) {
-                for (const rp of layers) if (rp) for (const k of SLOT_BUFS) rp[k].destroy();
-                throw refuse('out of GPU memory');
-            }
-            slot = { layers, bytes };
+            this.specLive.set(session, slot);
+            return slot;
         }
-        this.specLive.set(session, slot);
-        return slot;
     }
 
     // The slot of the least recently used session that has been idle for
@@ -510,6 +520,22 @@ export class Runner {
         }
     }
 
+    // Undo a block addition during growth rollback: drop free slots and trim
+    // the rolled-back position from every live replay slot.
+    #specShrink(atStart) {
+        for (const slot of this.specFree) {
+            for (const rp of slot.layers) if (rp) for (const k of SLOT_BUFS) rp[k].destroy();
+        }
+        this.specFree = [];
+        for (const slot of this.specLive.values()) {
+            const rp = atStart ? slot.layers.shift() : slot.layers.pop();
+            if (rp) {
+                for (const k of SLOT_BUFS) rp[k].destroy();
+                slot.bytes -= replayLayerBytes(this.d);
+            }
+        }
+    }
+
     // GPU sampling's buffers (kernels.js topkRows): the two it ping-pongs
     // between, and the readback of the candidates, sized for `sampleRows` rows
     // of TOPK_MAX. Made the first time this Runner samples.
@@ -538,7 +564,10 @@ export class Runner {
         if (!warm) return;
         for (const buf of [...warm.K, ...warm.V]) buf?.destroy();
         for (const rc of warm.recurrent) {
-            if (rc) for (const buf of [rc.S, rc.histQ, rc.histK, rc.histV]) buf.destroy();
+            if (rc) for (const b of stateBufs(rc)) rc[b].destroy();
+        }
+        for (const qs of warm.qsa ?? []) {
+            if (qs) for (const b of stateBufs(qs)) qs[b].destroy();
         }
     }
 
@@ -600,16 +629,27 @@ export class Runner {
             if (reserved.kind === 'linear_attention') {
                 this.pool.K.unshift(null);
                 this.pool.V.unshift(null);
+                const frameBytes = reserved.frameBytes ?? recurrentStateBytes(this.d);
                 for (const { frame, recurrent } of reserved.frames) {
                     frame.recurrent.unshift(recurrent);
-                    frame.bytes += recurrentStateBytes(this.d);
+                    frame.qsa.unshift(null);
+                    frame.bytes += frameBytes;
                 }
             } else {
                 this.pool.K.unshift(reserved.K);
                 this.pool.V.unshift(reserved.V);
                 this.pool.bytes += reserved.bytes * 2;
-                for (const frame of [...this.free, ...this.live.values()]) {
-                    frame.recurrent.unshift(null);
+                if (reserved.kind === 'indexed_attention') {
+                    for (const { frame, qsa } of reserved.frames) {
+                        frame.recurrent.unshift(null);
+                        frame.qsa.unshift(qsa);
+                        frame.bytes += reserved.frameBytes;
+                    }
+                } else {
+                    for (const frame of [...this.free, ...this.live.values()]) {
+                        frame.recurrent.unshift(null);
+                        frame.qsa.unshift(null);
+                    }
                 }
             }
             // The next warmup() recreates it at the new size.
@@ -620,6 +660,7 @@ export class Runner {
             this.#snapClear();
             this.blocks++;
             this.blockLo--;
+            this.layoutGen++;
         }
         this.weightBytes += weights.bytes ?? 0;
         this.lo = p;
@@ -636,29 +677,64 @@ export class Runner {
     growLeft() {
         if (this.lo <= 0) throw new Error('nothing left to grow: already at position 0');
         if (this.lo <= 1) return null;
-        const kind = this.d.layer_types?.[this.lo - 2] ?? 'full_attention';
+        const idx = this.lo - 2;
+        const kind = this.d.layer_types?.[idx] ?? 'full_attention';
         // Recurrent state is per session: one per frame. KV is one pair of
         // pool buffers per peer.
         if (kind === 'linear_attention') {
+            const ple = this.d.ple?.layer === idx;
+            const frameBytes = recurrentStateBytes(this.d) + (ple ? pleRingBytes(this.d) : 0);
             return {
                 kind,
+                frameBytes,
                 frames: [...this.free, ...this.live.values()].map((frame) => ({
-                    frame, recurrent: makeRecurrentState(this.device, this.d),
+                    frame, recurrent: makeRecurrentState(this.device, this.d, ple),
                 })),
             };
         }
         const bytes = this.#poolBufferBytes();
-        return {
+        const out = {
             kind,
             bytes,
             K: makeStorage(this.device, bytes),
             V: makeStorage(this.device, bytes),
         };
+        if (kind === 'indexed_attention') {
+            const frameMax = this.maxPages * this.pageTokens;
+            out.frameBytes = qsaStateBytes(this.d, frameMax);
+            out.frames = [...this.free, ...this.live.values()].map((frame) => ({
+                frame, qsa: makeQsaState(this.device, this.d, frameMax),
+            }));
+        }
+        return out;
+    }
+
+    // Destroy GPU buffers reserved by growLeft() that were never committed by
+    // prepend() (e.g., on OOM, download failure, or runner replacement).
+    cancelGrowLeft(reserved) {
+        if (!reserved) return;
+        reserved.K?.destroy();
+        reserved.V?.destroy();
+        for (const entry of reserved.frames ?? []) {
+            if (entry.recurrent) for (const b of stateBufs(entry.recurrent)) entry.recurrent[b].destroy();
+            if (entry.qsa) for (const b of stateBufs(entry.qsa)) entry.qsa[b].destroy();
+        }
     }
 
     // Bytes of one layer's K (or V) pool buffer.
     #poolBufferBytes() {
         return kvRowBytes(this.d) * this.pool.pageTokens * this.pool.nPages;
+    }
+
+    // Per-frame state bytes for one block at global index `idx`.
+    #frameLayerBytes(idx, kind) {
+        if (kind === 'linear_attention') {
+            return recurrentStateBytes(this.d) + (this.d.ple?.layer === idx ? pleRingBytes(this.d) : 0);
+        }
+        if (kind === 'indexed_attention') {
+            return qsaStateBytes(this.d, this.maxPages * this.pageTokens);
+        }
+        return 0;
     }
 
     // Reserve and attach the state for the position at `hi`, then raise `hi`.
@@ -672,21 +748,36 @@ export class Runner {
         const N = positions(this.d.n_layer);
         if (this.hi >= N) throw new Error('nothing left to grow: already at the last position');
         if (this.hi < N - 1) {
-            const kind = this.d.layer_types?.[this.hi - 1] ?? 'full_attention';
+            const idx = this.hi - 1;
+            const kind = this.d.layer_types?.[idx] ?? 'full_attention';
             if (kind === 'linear_attention') {
+                const ple = this.d.ple?.layer === idx;
+                const frameBytes = this.#frameLayerBytes(idx, kind);
                 this.pool.K.push(null);
                 this.pool.V.push(null);
                 for (const frame of [...this.free, ...this.live.values()]) {
-                    frame.recurrent.push(makeRecurrentState(this.device, this.d));
-                    frame.bytes += recurrentStateBytes(this.d);
+                    frame.recurrent.push(makeRecurrentState(this.device, this.d, ple));
+                    frame.qsa.push(null);
+                    frame.bytes += frameBytes;
                 }
             } else {
                 const bytes = this.#poolBufferBytes();
                 this.pool.K.push(makeStorage(this.device, bytes));
                 this.pool.V.push(makeStorage(this.device, bytes));
                 this.pool.bytes += bytes * 2;
-                for (const frame of [...this.free, ...this.live.values()]) {
-                    frame.recurrent.push(null);
+                if (kind === 'indexed_attention') {
+                    const frameMax = this.maxPages * this.pageTokens;
+                    const qBytes = this.#frameLayerBytes(idx, kind);
+                    for (const frame of [...this.free, ...this.live.values()]) {
+                        frame.recurrent.push(null);
+                        frame.qsa.push(makeQsaState(this.device, this.d, frameMax));
+                        frame.bytes += qBytes;
+                    }
+                } else {
+                    for (const frame of [...this.free, ...this.live.values()]) {
+                        frame.recurrent.push(null);
+                        frame.qsa.push(null);
+                    }
                 }
             }
             this.#dropWarm();
@@ -695,8 +786,113 @@ export class Runner {
             this.#indexClear();
             this.#snapClear();
             this.blocks++;
+            this.layoutGen++;
         }
         this.hi++;
+    }
+
+    // Roll back an uncommitted growRight() step: destroy the newly allocated
+    // pool/frame buffers and decrement blocks and hi.
+    cancelGrowRight() {
+        if (this.hi <= this.have) {
+            throw new Error(`nothing to cancel: hi (${this.hi}) <= have (${this.have})`);
+        }
+        const p = this.hi - 1;
+        const N = positions(this.d.n_layer);
+        if (p < N - 1) {
+            const idx = p - 1;
+            const kind = this.d.layer_types?.[idx] ?? 'full_attention';
+            this.pool.K.pop()?.destroy();
+            this.pool.V.pop()?.destroy();
+            if (kind !== 'linear_attention') {
+                this.pool.bytes -= this.#poolBufferBytes() * 2;
+            }
+            const frameBytes = this.#frameLayerBytes(idx, kind);
+            for (const frame of [...this.free, ...this.live.values()]) {
+                const rc = frame.recurrent.pop();
+                if (rc) for (const b of stateBufs(rc)) rc[b].destroy();
+                const qs = frame.qsa.pop();
+                if (qs) for (const b of stateBufs(qs)) qs[b].destroy();
+                frame.bytes -= frameBytes;
+            }
+            this.#dropWarm();
+            this.#specShrink(false);
+            this.#indexClear();
+            this.#snapClear();
+            this.blocks--;
+            this.layoutGen++;
+        }
+        this.hi--;
+    }
+
+    // Roll back a committed prepend() when the warm-up check fails without
+    // losing the device, keeping local state aligned with the mesh roster.
+    undoPrepend(weights, prevEnd = null) {
+        const p = this.lo;
+        if (p >= this.have) throw new Error('nothing to undo: range is empty');
+        if (p === 0) {
+            const endNames = this.d.hc ? ['mixer_norm', 'mixer_down', 'mixer_up'] : ['norm'];
+            if (prevEnd) {
+                if (prevEnd.wte === undefined) delete this.w.wte; else this.w.wte = prevEnd.wte;
+                for (const n of endNames) {
+                    if (prevEnd[n] === undefined) delete this.w[n]; else this.w[n] = prevEnd[n];
+                }
+            } else {
+                delete this.w.wte;
+            }
+        } else {
+            const idx = p - 1;
+            const kind = this.d.layer_types?.[idx] ?? 'full_attention';
+            this.w.layers.shift();
+            this.pool.K.shift()?.destroy();
+            this.pool.V.shift()?.destroy();
+            if (kind !== 'linear_attention') {
+                this.pool.bytes -= this.#poolBufferBytes() * 2;
+            }
+            const frameBytes = this.#frameLayerBytes(idx, kind);
+            for (const frame of [...this.free, ...this.live.values()]) {
+                const rc = frame.recurrent.shift();
+                if (rc) for (const b of stateBufs(rc)) rc[b].destroy();
+                const qs = frame.qsa.shift();
+                if (qs) for (const b of stateBufs(qs)) qs[b].destroy();
+                frame.bytes -= frameBytes;
+            }
+            this.#dropWarm();
+            this.#specShrink(true);
+            this.#indexClear();
+            this.#snapClear();
+            this.blocks--;
+            this.blockLo++;
+            this.layoutGen++;
+        }
+        this.weightBytes -= weights?.bytes ?? 0;
+        this.lo = p + 1;
+        return this.lo;
+    }
+
+    // Roll back a committed append() (and its preceding growRight()) when the
+    // warm-up check fails without losing the device.
+    undoAppend(weights, prevEnd = null) {
+        const p = this.have - 1;
+        if (p < this.lo) throw new Error('nothing to undo: range is empty');
+        const N = positions(this.d.n_layer);
+        if (p === N - 1) {
+            const endNames = this.d.hc ? ['mixer_norm', 'mixer_down', 'mixer_up'] : ['norm'];
+            if (prevEnd) {
+                if (prevEnd.lm_head === undefined) delete this.w.lm_head; else this.w.lm_head = prevEnd.lm_head;
+                for (const n of endNames) {
+                    if (prevEnd[n] === undefined) delete this.w[n]; else this.w[n] = prevEnd[n];
+                }
+            } else {
+                delete this.w.lm_head;
+            }
+        } else if (p > 0) {
+            this.w.layers.pop();
+        }
+        this.weightBytes -= weights?.bytes ?? 0;
+        this.have = p;
+        if (this.hi > this.have) this.cancelGrowRight();
+        return this.have;
     }
 
     // Whether this Runner can run a job whose cursor is at `pos`. Several
@@ -1606,6 +1802,7 @@ export class Runner {
             return low;
         }
         const { device } = this;
+        const gen = this.layoutGen;
         device.pushErrorScope?.('out-of-memory');
         const layers = [];
         let bytes = 0;
@@ -1626,7 +1823,7 @@ export class Runner {
             }
         }
         const oom = await device.popErrorScope?.();
-        if (oom) {
+        if (oom || this.layoutGen !== gen) {
             for (const rc of layers) if (rc) for (const b of stateBufs(rc)) rc[b].destroy();
             return null;
         }
@@ -1687,8 +1884,10 @@ export class Runner {
 
     // Everything the snapshots held. Called where the block layout changes: a
     // snapshot's layers are indexed by local block, so none of them lines up
-    // any more.
+    // any more. Leases are swept first so no adopting job can read a destroyed
+    // snapshot buffer.
     #snapClear() {
+        this.#sweepLeases(true);
         for (const snap of this.snaps.values()) {
             for (const rc of snap.layers) if (rc) for (const b of stateBufs(rc)) rc[b].destroy();
         }
