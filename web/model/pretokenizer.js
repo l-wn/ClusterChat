@@ -6,14 +6,164 @@
 // applies. The default splitRe for a checkpoint with no explicit Split step.
 export const PRETOK_RE = /'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+/gu;
 
-// tokenizers' Rust regex crate supports an inline case-insensitive group,
-// "(?i:...)", which ECMAScript regex syntax lacks. The patterns in use (GPT-4's
-// o200k/cl100k split, which Llama 3 reuses) have it in one place, the literal
-// ASCII contractions ('s, 't, …). Nothing else in them is case-sensitive:
-// \p{L}, \p{N} and \s match either case. So removing the inline group and
-// compiling the whole pattern case-insensitive gives the same matches.
+const isAsciiLetter = (ch) => (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+
+// Non-ASCII codepoints that participate in Unicode simple case folding with
+// ASCII letters (CaseFolding.txt C+S), matching Rust's regex crate and /iu:
+//   's'/'S' <-> U+017F (ſ, LATIN SMALL LETTER LONG S)
+//   'k'/'K' <-> U+212A (K, KELVIN SIGN)
+const ASCII_FOLD_EXTRA = { s: '\u017f', k: '\u212a' };
+
+const foldAsciiLetter = (ch) => {
+    const lo = ch.toLowerCase();
+    return lo + lo.toUpperCase() + (ASCII_FOLD_EXTRA[lo] ?? '');
+};
+
+// Expand a single Rust regex inline case-insensitive group `(?i:...)` into an
+// equivalent ECMAScript non-capturing group without using the global /i flag.
+// Keeping /gu (without /i) ensures \p{Lu} and \p{Ll} remain case-sensitive in
+// patterns like o200k_base.
+function expandCaseInsensitiveGroup(pattern, start) {
+    let out = '(?:';
+    let i = start;
+    let depth = 1;
+    let inClass = false;
+
+    while (i < pattern.length) {
+        const ch = pattern[i];
+        if (ch === '\\') {
+            if (i + 1 >= pattern.length) {
+                throw new Error(`dangling escape in regex ${JSON.stringify(pattern)}`);
+            }
+            const next = pattern[i + 1];
+            if ('pPxuck'.includes(next)) {
+                throw new Error(`unsupported escape \\${next} inside (?i:...) in ${JSON.stringify(pattern)}`);
+            }
+            out += ch + next;
+            i += 2;
+            continue;
+        }
+        if (inClass) {
+            if (ch === ']') {
+                inClass = false;
+                out += ']';
+                i++;
+                continue;
+            }
+            if (isAsciiLetter(ch) && i + 2 < pattern.length
+                && pattern[i + 1] === '-' && isAsciiLetter(pattern[i + 2])) {
+                const end = pattern[i + 2];
+                const sameCase = (ch >= 'a' && ch <= 'z' && end >= 'a' && end <= 'z')
+                    || (ch >= 'A' && ch <= 'Z' && end >= 'A' && end <= 'Z');
+                if (!sameCase) {
+                    throw new Error(`unsupported mixed-case range ${ch}-${end} inside (?i:...)`);
+                }
+                const loStart = ch.toLowerCase();
+                const loEnd = end.toLowerCase();
+                let extra = '';
+                if (loStart <= 's' && 's' <= loEnd) extra += '\u017f';
+                if (loStart <= 'k' && 'k' <= loEnd) extra += '\u212a';
+                out += `${loStart}-${loEnd}${loStart.toUpperCase()}-${loEnd.toUpperCase()}${extra}`;
+                i += 3;
+                continue;
+            }
+            const sym = String.fromCodePoint(pattern.codePointAt(i));
+            if (sym.length === 1 && isAsciiLetter(sym)) {
+                out += foldAsciiLetter(sym);
+            } else if (sym.toLowerCase() !== sym.toUpperCase()) {
+                throw new Error(`unsupported non-ASCII cased character ${JSON.stringify(sym)} inside (?i:...)`);
+            } else {
+                out += sym;
+            }
+            i += sym.length;
+            continue;
+        }
+        if (ch === '[') {
+            inClass = true;
+            out += '[';
+            i++;
+            continue;
+        }
+        if (ch === '(') {
+            if (pattern[i + 1] === '?') {
+                const ok = pattern.startsWith('(?:', i) || pattern.startsWith('(?=', i)
+                    || pattern.startsWith('(?!', i) || pattern.startsWith('(?<=', i)
+                    || pattern.startsWith('(?<!', i);
+                if (!ok) {
+                    throw new Error(`unsupported group inside (?i:...) in ${JSON.stringify(pattern)}`);
+                }
+            }
+            depth++;
+            out += '(';
+            i++;
+            continue;
+        }
+        if (ch === ')') {
+            depth--;
+            out += ')';
+            i++;
+            if (depth === 0) return { expanded: out, nextIndex: i };
+            continue;
+        }
+        const sym = String.fromCodePoint(pattern.codePointAt(i));
+        if (sym.length === 1 && isAsciiLetter(sym)) {
+            out += `[${foldAsciiLetter(sym)}]`;
+        } else if (sym.toLowerCase() !== sym.toUpperCase()) {
+            throw new Error(`unsupported non-ASCII cased character ${JSON.stringify(sym)} inside (?i:...)`);
+        } else {
+            out += sym;
+        }
+        i += sym.length;
+    }
+    throw new Error(`unclosed (?i:...) group in ${JSON.stringify(pattern)}`);
+}
+
+// tokenizers' Rust regex crate supports inline case-insensitive groups,
+// "(?i:...)", which older ECMAScript runtimes lack. Compiling the whole regex
+// with /giu would fold \p{Lu} and \p{Ll} together under Unicode mode and break
+// o200k_base camelCase splitting, so each (?i:...) group is expanded locally
+// and compiled with /gu.
 export function translateHfRegex(pattern) {
-    return new RegExp(pattern.replace(/\(\?i:/g, '(?:'), 'giu');
+    let out = '';
+    let i = 0;
+    let inClass = false;
+    while (i < pattern.length) {
+        const ch = pattern[i];
+        if (ch === '\\') {
+            if (i + 1 >= pattern.length) {
+                throw new Error(`dangling escape in regex ${JSON.stringify(pattern)}`);
+            }
+            out += ch + pattern[i + 1];
+            i += 2;
+            continue;
+        }
+        if (inClass) {
+            if (ch === ']') inClass = false;
+            out += ch;
+            i++;
+            continue;
+        }
+        if (ch === '[') {
+            inClass = true;
+            out += '[';
+            i++;
+            continue;
+        }
+        if (ch === '(' && pattern[i + 1] === '?') {
+            if (pattern.startsWith('(?i:', i)) {
+                const { expanded, nextIndex } = expandCaseInsensitiveGroup(pattern, i + 4);
+                out += expanded;
+                i = nextIndex;
+                continue;
+            }
+            if (/^\(\?[a-zA-Z-]+[:)]/.test(pattern.slice(i))) {
+                throw new Error(`unsupported inline regex modifier in ${JSON.stringify(pattern)}`);
+            }
+        }
+        out += ch;
+        i++;
+    }
+    return new RegExp(out, 'gu');
 }
 
 // Validate the pre_tokenizer and return { splitDigits, splitRe }: whether a

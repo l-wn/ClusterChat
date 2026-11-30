@@ -111,7 +111,18 @@ export function chatNotice(manifest, template = null) {
 // Off by default: at the mesh's token rate, a reasoning trace of hundreds to
 // thousands of tokens would delay the answer.
 export function wrapTurn(format, text, opts = {}) {
-    return (formats.get(format) ?? formats.get('transcript')).wrap(text, opts);
+    const fmt = formats.get(format) ?? formats.get('transcript');
+    return fmt.wrap ? fmt.wrap(text, opts) : fmt.wrapParts(text, opts).map((p) => p.text).join('');
+}
+
+// Same as wrapTurn(), but returns `[{ text, special }]` segments so the
+// tokenizer encodes only template delimiters with special-token matching while
+// user and system text are always encoded literally (preventing prompt/role
+// injection via literal `<|im_end|>`, `<|im_start|>`, `<|eot_id|>`, etc.).
+export function wrapTurnParts(format, text, opts = {}) {
+    const fmt = formats.get(format) ?? formats.get('transcript');
+    if (fmt.wrapParts) return fmt.wrapParts(text, opts);
+    return [{ text: fmt.wrap(text, opts), special: true }];
 }
 
 // Where to cut a reply that did not stop on its own, matched against the
@@ -137,38 +148,91 @@ export const hasThinking = (format) => Boolean(formats.get(format)?.thinking);
 
 registerFormat('transcript', {
     stop: /\n[ \t]*[A-Z][A-Za-z0-9 ._'-]{0,24}:/,
-    wrap: (text, { first } = {}) => `${first ? '' : '\n'}User: ${text}\nAssistant:`,
+    wrapParts: (text, { first } = {}) => [
+        { text: `${first ? '' : '\n'}User: `, special: false },
+        { text, special: false },
+        { text: '\nAssistant:', special: false },
+    ],
 });
 
 registerFormat('chatml', {
     stop: /<\|im_(?:start|end)\|>/,
-    wrap(text, { first, system } = {}) {
+    wrapParts(text, { first, system } = {}) {
         const sys = system ?? SYSTEM;
-        const open = first ? `<|im_start|>system\n${sys}<|im_end|>\n` : '<|im_end|>\n';
-        return `${open}<|im_start|>user\n${text}<|im_end|>\n<|im_start|>assistant\n`;
+        const parts = first
+            ? [
+                { text: '<|im_start|>', special: true },
+                { text: `system\n${sys}`, special: false },
+                { text: '<|im_end|>', special: true },
+                { text: '\n', special: false },
+            ]
+            : [
+                { text: '<|im_end|>', special: true },
+                { text: '\n', special: false },
+            ];
+        parts.push(
+            { text: '<|im_start|>', special: true },
+            { text: `user\n${text}`, special: false },
+            { text: '<|im_end|>', special: true },
+            { text: '\n', special: false },
+            { text: '<|im_start|>', special: true },
+            { text: 'assistant\n', special: false },
+        );
+        return parts;
     },
 });
 
 registerFormat('qwen', {
     stop: /<\|im_(?:start|end)\|>/,
     thinking: true,
-    wrap(text, { first, system, thinking = false } = {}) {
+    wrapParts(text, { first, system, thinking = false } = {}) {
         const sys = system ?? QWEN_SYSTEM;
         const sysBody = thinking ? `${QWEN_REASONING_INSTRUCTIONS}\n\n${sys}` : sys;
-        const open = first ? `<|im_start|>system\n${sysBody}<|im_end|>\n` : '<|im_end|>\n';
-        const think = thinking ? '<think>\n' : '<think>\n\n</think>\n\n';
-        return `${open}<|im_start|>user\n${text}<|im_end|>\n<|im_start|>assistant\n${think}`;
+        const parts = first
+            ? [
+                { text: '<|im_start|>', special: true },
+                { text: `system\n${sysBody}`, special: false },
+                { text: '<|im_end|>', special: true },
+                { text: '\n', special: false },
+            ]
+            : [
+                { text: '<|im_end|>', special: true },
+                { text: '\n', special: false },
+            ];
+        parts.push(
+            { text: '<|im_start|>', special: true },
+            { text: `user\n${text}`, special: false },
+            { text: '<|im_end|>', special: true },
+            { text: '\n', special: false },
+            { text: `<|im_start|>assistant\n${thinking ? '<think>\n' : '<think>\n\n</think>\n\n'}`, special: true },
+        );
+        return parts;
     },
 });
 
 registerFormat('llama3', {
     stop: /<\|(?:start_header_id|eot_id)\|>/,
-    wrap(text, { first, system } = {}) {
+    wrapParts(text, { first, system } = {}) {
         const sys = system ?? LLAMA3_SYSTEM;
-        const open = first
-            ? `<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n${sys}<|eot_id|>`
-            : '<|eot_id|>';
-        return `${open}<|start_header_id|>user<|end_header_id|>\n\n${text}<|eot_id|>`
-            + `<|start_header_id|>assistant<|end_header_id|>\n\n`;
+        const parts = first
+            ? [
+                { text: '<|begin_of_text|><|start_header_id|>', special: true },
+                { text: 'system', special: false },
+                { text: '<|end_header_id|>', special: true },
+                { text: `\n\n${sys}`, special: false },
+                { text: '<|eot_id|>', special: true },
+            ]
+            : [{ text: '<|eot_id|>', special: true }];
+        parts.push(
+            { text: '<|start_header_id|>', special: true },
+            { text: 'user', special: false },
+            { text: '<|end_header_id|>', special: true },
+            { text: `\n\n${text}`, special: false },
+            { text: '<|eot_id|><|start_header_id|>', special: true },
+            { text: 'assistant', special: false },
+            { text: '<|end_header_id|>', special: true },
+            { text: '\n\n', special: false },
+        );
+        return parts;
     },
 });

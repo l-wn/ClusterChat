@@ -64,11 +64,23 @@ export function makeCluster({ engine, template, info, sampling = {}, count: toke
     // context length now; `marks` is where it can be continued from (below).
     const recent = [];
     let queue = Promise.resolve();
+    // Render template delimiters (`special: true`) separately from untrusted
+    // system/user/assistant/tool text (`special: false`) so prepare(), turn(),
+    // openTokens(), and count() all tokenize identically and prevent injection.
+    const renderParts = (msgs, opts) => (template.renderParts
+        ? template.renderParts(msgs, opts)
+        : [{ text: template.render(msgs, opts), special: true }]);
+    const openParts = () => template.openParts ?? [{ text: template.open, special: true }];
+    const joinParts = (parts) => parts.map((p) => p.text).join('');
+    const countParts = async (parts) => (tokens === encode
+        ? (await tokens(parts)).length
+        : (await tokens(joinParts(parts))).length);
+
     // The assistant-turn opener's length in tokens, measured once. A template
     // that does not export one records no 'prompt' marks, so such a cluster
     // keeps exactly the reuse it had before.
     let openLen = null;
-    const openTokens = async () => (openLen ??= (await tokens(template.open)).length);
+    const openTokens = async () => (openLen ??= await countParts(openParts()));
 
     const check = (req) => {
         if (!Array.isArray(req.messages) || !req.messages.some((m) => m.role === 'user')) {
@@ -176,11 +188,12 @@ export function makeCluster({ engine, template, info, sampling = {}, count: toke
         const msgs = req.messages.map(norm);
 
         const hit = bestHit(key, msgs);
-        const prompt = !hit
-            ? template.render(req.messages, { tools, system: req.system, first: true })
-            : hit.mark.kind === 'prompt' ? template.open
-            : template.render(req.messages.slice(hit.mark.i + 1), { first: false });
-        const fresh = (await tokens(prompt)).length;
+        const parts = !hit
+            ? renderParts(req.messages, { tools, system: req.system, first: true })
+            : hit.mark.kind === 'prompt' ? openParts()
+            : renderParts(req.messages.slice(hit.mark.i + 1), { first: false });
+        const prompt = joinParts(parts);
+        const fresh = await countParts(parts);
         const cached = hit?.mark.len ?? 0;
         const total = cached + fresh;
         if (total >= engine.ctxMax) {
@@ -189,10 +202,10 @@ export function makeCluster({ engine, template, info, sampling = {}, count: toke
                 + 'created with a longer context.'), { tokens: total, max: engine.ctxMax });
         }
         onPrepare?.({ prompt, fresh, cached, reused: hit?.mark.kind ?? null });
-        return { tools, key, msgs, hit, prompt, fresh, cached };
+        return { tools, key, msgs, hit, prompt, parts, fresh, cached };
     }
 
-    async function* turn(req, { tools, key, msgs, hit, prompt }) {
+    async function* turn(req, { tools, key, msgs, hit, prompt, parts }) {
         let entry;
         if (hit) {
             entry = hit.entry;
@@ -238,7 +251,7 @@ export function makeCluster({ engine, template, info, sampling = {}, count: toke
         const opts = { ...sampling, temp: req.temperature ?? sampling.temp,
                        maxTokens: req.maxTokens ?? Infinity, chat: true, thinking: false };
         const done = runTurn(engine, null, opts, {
-            prompt, turnRe: stopRe(template.format),
+            prompt, parts, turnRe: stopRe(template.format),
             onToken: ({ text }) => {
                 const t = parser.feed(text);
                 if (t) { shown += t; events.push({ type: 'text', text: t }); }
@@ -323,8 +336,7 @@ export function makeCluster({ engine, template, info, sampling = {}, count: toke
     // The prompt tokens a request would take on a new chat.
     async function count(req) {
         check(req);
-        const text = template.render(req.messages, { tools: req.tools ?? [], system: req.system });
-        return (await tokens(text)).length;
+        return countParts(renderParts(req.messages, { tools: req.tools ?? [], system: req.system }));
     }
 
     return { chat, count, info };

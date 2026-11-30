@@ -64,7 +64,7 @@ await load(tokenizerUrl);
 
 const dumps = [];
 for (const f of files) {
-    const ids = await encode(readFileSync(f, 'utf8'));
+    const ids = await encode(readFileSync(f, 'utf8'), { allowSpecial: true });
     if (ids.length >= min) dumps.push({ f, ids });
 }
 if (dumps.length < 2) {

@@ -1270,7 +1270,7 @@ export class Engine {
 
     // Shared setup: the prompt's ids, the budget, and which limit applies.
     async #prepare(text, { temp, topK, rep, freq, pres, ngram, maxTokens = Infinity, prof = 0,
-                           spec = false }) {
+                           spec = false, allowSpecial = false, parts = null }) {
         this.#stopRequested = false;
         this.#router.resetRepairs();
         // `rep`/`freq`/`pres`/`ngram` are passed through. The router turns
@@ -1281,7 +1281,7 @@ export class Engine {
         const opts = { temp, topK, rep, freq, pres, ngram, prof, spec };
         const samples = [];
         this.#lastProfile = { level: prof, samples };
-        const promptIds = await encode(text);
+        const promptIds = parts ? await encode(parts) : await encode(text, { allowSpecial });
         this.#lastPromptTokens = promptIds.length;
         const ctx = this.ctxMax;
         const room = ctx - this.#router.ctxLen - promptIds.length;

@@ -21,49 +21,112 @@ const TOOL_RULES = '\n</tools>\n\nIf you choose to call a function ONLY reply in
 // The assistant-turn opener every render() ends on. A context that stops here
 // is ready to generate, so cli/core.js feeds just this to regenerate a reply
 // it already has the prompt for.
-export const open = '<|im_start|>assistant\n<think>\n\n</think>\n\n';
+export const openParts = [
+    { text: '<|im_start|>assistant\n<think>\n\n</think>\n\n', special: true },
+];
+export const open = openParts[0].text;
 
-// The prompt text for `msgs`, ending on an open assistant turn.
+// Segmented prompt for `msgs`, ending on an open assistant turn: template
+// control tokens carry `special: true`, while system/user/assistant/tool text
+// and tool definitions/arguments carry `special: false` so untrusted content
+// can never emit control token IDs.
 //
 // `first`: `msgs` is the whole chat, so the system turn comes first.
 // Otherwise `msgs` continues a chat whose context ends on the model's last
 // reply, which the generator left unclosed, so the text opens by closing it.
-export function render(msgs, { tools = [], system = null, first = true } = {}) {
-    let out = first ? systemTurn(system ?? QWEN_SYSTEM, tools) : '<|im_end|>\n';
+export function renderParts(msgs, { tools = [], system = null, first = true } = {}) {
+    const parts = first
+        ? systemTurnParts(system ?? QWEN_SYSTEM, tools)
+        : [{ text: '<|im_end|>', special: true }, { text: '\n', special: false }];
     // The template gives only the assistant turns after the last real user
     // message a <think> block.
     const lastQuery = msgs.findLastIndex((m) => m.role === 'user');
     msgs.forEach((m, i) => {
-        if (m.role === 'user') out += `<|im_start|>user\n${m.text.trim()}<|im_end|>\n`;
-        else if (m.role === 'assistant') out += assistant(m, i > lastQuery) + '<|im_end|>\n';
-        else if (m.role === 'tool') {
-            if (msgs[i - 1]?.role !== 'tool') out += '<|im_start|>user';
-            out += `\n<tool_response>\n${m.text.trim()}\n</tool_response>`;
-            if (msgs[i + 1]?.role !== 'tool') out += '<|im_end|>\n';
+        if (m.role === 'user') {
+            parts.push(
+                { text: '<|im_start|>', special: true },
+                { text: `user\n${m.text.trim()}`, special: false },
+                { text: '<|im_end|>', special: true },
+                { text: '\n', special: false },
+            );
+        } else if (m.role === 'assistant') {
+            parts.push(...assistantParts(m, i > lastQuery),
+                { text: '<|im_end|>', special: true },
+                { text: '\n', special: false });
+        } else if (m.role === 'tool') {
+            if (msgs[i - 1]?.role !== 'tool') {
+                parts.push(
+                    { text: '<|im_start|>', special: true },
+                    { text: 'user', special: false },
+                );
+            }
+            parts.push(
+                { text: '\n', special: false },
+                { text: '<tool_response>', special: true },
+                { text: `\n${m.text.trim()}\n`, special: false },
+                { text: '</tool_response>', special: true },
+            );
+            if (msgs[i + 1]?.role !== 'tool') {
+                parts.push(
+                    { text: '<|im_end|>', special: true },
+                    { text: '\n', special: false },
+                );
+            }
         } else throw new Error(`unexpected message role "${m.role}"`);
     });
-    return out + open;
+    parts.push(...openParts);
+    return parts;
 }
 
-function systemTurn(system, tools) {
+export function render(msgs, opts) {
+    return renderParts(msgs, opts).map((p) => p.text).join('');
+}
+
+function systemTurnParts(system, tools) {
     const text = system.trim();
-    if (!tools.length) return text ? `<|im_start|>system\n${text}<|im_end|>\n` : '';
+    if (!tools.length) {
+        return text
+            ? [
+                { text: '<|im_start|>', special: true },
+                { text: `system\n${text}`, special: false },
+                { text: '<|im_end|>', special: true },
+                { text: '\n', special: false },
+            ]
+            : [];
+    }
     const list = tools.map((t) => '\n' + pyJson({ type: 'function', function: {
         name: t.name, description: t.description ?? '', parameters: t.schema ?? {} } })).join('');
-    return `<|im_start|>system\n${TOOL_INTRO}${list}${TOOL_RULES}${text ? '\n\n' + text : ''}<|im_end|>\n`;
+    return [
+        { text: '<|im_start|>', special: true },
+        { text: `system\n${TOOL_INTRO}${list}`, special: false },
+        { text: TOOL_RULES, special: true },
+        ...(text ? [{ text: `\n\n${text}`, special: false }] : []),
+        { text: '<|im_end|>', special: true },
+        { text: '\n', special: false },
+    ];
 }
 
-function assistant(m, think) {
+function assistantParts(m, think) {
     const text = m.text.trim();
-    let out = `<|im_start|>assistant\n${think ? '<think>\n\n</think>\n\n' : ''}${text}`;
+    const parts = [
+        { text: `<|im_start|>assistant\n${think ? '<think>\n\n</think>\n\n' : ''}`, special: true },
+    ];
+    if (text) parts.push({ text, special: false });
     (m.calls ?? []).forEach((c, i) => {
-        out += (i ? '\n' : text ? '\n\n' : '') + `<tool_call>\n<function=${c.name}>\n`;
+        const sep = i ? '\n' : text ? '\n\n' : '';
+        if (sep) parts.push({ text: sep, special: false });
+        let body = `\n<function=${c.name}>\n`;
         for (const [k, v] of Object.entries(c.args ?? {})) {
-            out += `<parameter=${k}>\n${pyString(v)}\n</parameter>\n`;
+            body += `<parameter=${k}>\n${pyString(v)}\n</parameter>\n`;
         }
-        out += '</function>\n</tool_call>';
+        body += '</function>\n';
+        parts.push(
+            { text: '<tool_call>', special: true },
+            { text: body, special: false },
+            { text: '</tool_call>', special: true },
+        );
     });
-    return out;
+    return parts;
 }
 
 // Jinja's `tojson` (Python's json.dumps): ", " and ": " separators.

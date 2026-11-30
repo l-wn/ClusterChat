@@ -91,13 +91,13 @@ export function activeWeights() {
 const STALL_MS = 20000;
 
 // A fetch whose request is bounded by a deadline. The body is not: a caller
-// that needs both bounded uses loadFile(). This is for the small JSON files,
-// whose body arrives in one packet.
-async function fetchBounded(url, stallMs = STALL_MS) {
+// that needs both bounded uses loadFile(). This is for the small JSON files
+// and single-row range reads, whose body arrives in one packet.
+async function fetchBounded(url, stallMs = STALL_MS, headers = null) {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), stallMs);
     try {
-        return await fetch(url, { signal: ac.signal });
+        return await fetch(url, { ...(headers && { headers }), signal: ac.signal });
     } catch (err) {
         throw ac.signal.aborted ? new Error(`${url}: no response for ${stallMs}ms`) : err;
     } finally {
@@ -105,15 +105,16 @@ async function fetchBounded(url, stallMs = STALL_MS) {
     }
 }
 
-// Retries a thrown fetch or a 5xx with backoff. A 4xx means the request is
-// wrong and is not retried. Each request is bounded by a deadline, so a hung
-// one reaches the retry below.
-export async function fetchRetry(url, { retries = 3, delayMs = 500, stallMs } = {}) {
+// Retries a thrown fetch, a 429, or a 5xx with backoff. Other 4xx statuses
+// mean the request is wrong and are not retried. Each request is bounded by a
+// deadline, so a hung one reaches the retry below.
+export async function fetchRetry(url, { retries = 3, delayMs = 500, stallMs, headers } = {}) {
     let lastErr;
     for (let attempt = 0; attempt <= retries; attempt++) {
         try {
-            const r = await fetchBounded(url, stallMs);
-            if (r.ok || r.status < 500) return r;
+            const r = await fetchBounded(url, stallMs, headers);
+            if (r.ok || (r.status < 500 && r.status !== 429)) return r;
+            r.body?.cancel().catch(() => {});
             lastErr = new Error(`${url}: ${r.status}`);
         } catch (err) {
             lastErr = err;

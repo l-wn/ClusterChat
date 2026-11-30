@@ -11,7 +11,7 @@
 // No DOM, so tools/mesh.gpu.test.mjs runs the same cut arithmetic as the page.
 
 import { decode } from './model/tokenizer.js';
-import { wrapTurn } from './prompt.js';
+import { wrapTurnParts } from './prompt.js';
 
 // With thinking on, the text up to the first `</think>` is reasoning and the
 // rest is the answer. Returns [reasoning, answer]. reasoning is null when
@@ -37,11 +37,16 @@ const REASONS = {
 // when the engine ends or the stop sequence appears, whichever is first.
 //
 // `prompt` is text already wrapped by the caller (the CLI renders its own
-// turns), fed as it is in place of wrapTurn()'s.
-export async function runTurn(engine, text, opts, { chat, turnRe, onToken, prompt = null } = {}) {
-    prompt ??= opts.chat
-        ? wrapTurn(chat, text, { first: !engine.ctxLen, thinking: opts.thinking })
-        : text;
+// turns), fed as it is in place of wrapTurnParts()'s. `parts` carries the
+// corresponding `{ text, special }` segments so template delimiters match
+// special tokens while user/tool content is encoded literally.
+export async function runTurn(engine, text, opts, { chat, turnRe, onToken, prompt = null, parts = null } = {}) {
+    if (prompt == null && opts.chat) {
+        parts = wrapTurnParts(chat, text, { first: !engine.ctxLen, thinking: opts.thinking });
+        prompt = parts.map((p) => p.text).join('');
+    } else {
+        prompt ??= text;
+    }
 
     const t0 = performance.now();
     let tPrefillDone = null;
@@ -50,7 +55,8 @@ export async function runTurn(engine, text, opts, { chat, turnRe, onToken, promp
     let cutAt = -1;
     let stopped = null;
 
-    for await (const chunk of engine.generate(prompt, opts)) {
+    const genOpts = parts ? { ...opts, parts } : opts;
+    for await (const chunk of engine.generate(prompt, genOpts)) {
         if (tPrefillDone == null) tPrefillDone = performance.now();
         ids.push(chunk.tokenId);
         shown = chunk.text;

@@ -26,6 +26,7 @@
 // recomputed from the seed as a source of truth.
 
 import { toF16 } from './f16.js';
+import { fetchRetry } from './model/loader.js';
 import { isSource, openSource } from './model/sources.js';
 
 const MASK64 = (1n << 64n) - 1n;
@@ -131,18 +132,92 @@ export function dequantPleRow(cfg, rec, out, off) {
     out.set(toF16(f32), off);
 }
 
+// Default max concurrent row reads issued by fetchPleRows(). Bounds browser
+// connection pressure and prevents HTTP 429 storms on long prompts.
+export const PLE_CONCURRENCY = 24;
+
+// Maximum full-file HTTP 200 fallback size when a server ignores Range.
+// Matches web/hf/repo.js's RANGE_200_MAX: larger tables must be served with
+// HTTP 206 Range support rather than buffering or pinning hundreds of MiB.
+export const PLE_200_MAX = 32 * 1024 * 1024;
+
+async function readBounded200(r, url, maxFullBytes) {
+    const clRaw = r.headers?.get?.('content-length');
+    const cl = clRaw != null && /^\d+$/.test(clRaw.trim()) ? Number(clRaw.trim()) : null;
+    if (cl !== null && cl > maxFullBytes) {
+        await r.body?.cancel?.().catch(() => {});
+        const err = new Error(`${url}: server ignored Range (HTTP 200, Content-Length ${cl} `
+            + `exceeds ${maxFullBytes} bytes); the server must honor Range requests`);
+        err.noRange = true;
+        throw err;
+    }
+    if (r.body?.getReader) {
+        const reader = r.body.getReader();
+        const chunks = [];
+        let total = 0;
+        try {
+            for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+                total += chunk.byteLength;
+                if (total > maxFullBytes) {
+                    await reader.cancel().catch(() => {});
+                    const err = new Error(`${url}: server ignored Range (HTTP 200 body exceeded `
+                        + `${maxFullBytes} bytes); the server must honor Range requests`);
+                    err.noRange = true;
+                    throw err;
+                }
+                chunks.push(chunk);
+            }
+        } finally {
+            reader.releaseLock();
+        }
+        if (cl !== null && total < cl) {
+            throw new Error(`${url}: truncated HTTP 200 body (${total} of ${cl} bytes)`);
+        }
+        const out = new Uint8Array(total);
+        let off = 0;
+        for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+        return out;
+    }
+    const buf = new Uint8Array(await r.arrayBuffer());
+    if (buf.byteLength > maxFullBytes) {
+        const err = new Error(`${url}: server ignored Range (HTTP 200, body ${buf.byteLength} `
+            + `exceeds ${maxFullBytes} bytes); the server must honor Range requests`);
+        err.noRange = true;
+        throw err;
+    }
+    return buf;
+}
+
 // The f16 payload for a run of tokens: each token's `heads` rows laid end to
 // end ([T, dim]). Rows are deduplicated across the run before the reader is
-// asked (a prompt repeats n-grams constantly).
-export async function fetchPleRows(cfg, reader, rowIds) {
+// asked (a prompt repeats n-grams constantly), and fetched with bounded
+// concurrency.
+export async function fetchPleRows(cfg, reader, rowIds, { concurrency = PLE_CONCURRENCY } = {}) {
     const uniq = new Map();
     for (const r of rowIds) if (!uniq.has(r)) uniq.set(r, null);
-    await Promise.all([...uniq.keys()].map(async (r) => {
-        const rec = await reader.read(r);
-        const one = new Uint16Array(cfg.width);
-        dequantPleRow(cfg, rec, one, 0);
-        uniq.set(r, one);
-    }));
+    const keys = [...uniq.keys()];
+    if (keys.length) {
+        const limit = Math.max(1, Math.min(keys.length, concurrency));
+        let next = 0;
+        let failed = false;
+        const worker = async () => {
+            while (!failed && next < keys.length) {
+                const r = keys[next++];
+                const rec = await reader.read(r);
+                if (rec.byteLength !== cfg.rowBytes) {
+                    throw new Error(`PLE row ${r}: got ${rec.byteLength} bytes, expected ${cfg.rowBytes}`);
+                }
+                const one = new Uint16Array(cfg.width);
+                dequantPleRow(cfg, rec, one, 0);
+                uniq.set(r, one);
+            }
+        };
+        await Promise.all(Array.from({ length: limit }, () =>
+            worker().catch((err) => { failed = true; throw err; })));
+    }
     const out = new Uint16Array(rowIds.length * cfg.width);
     for (let i = 0; i < rowIds.length; i++) out.set(uniq.get(rowIds[i]), i * cfg.width);
     return out;
@@ -174,31 +249,132 @@ export function rowLru(max) {
 // For a model loaded from a source (web/model/sources.js) there is no
 // ple.bin anywhere: a row is asked of the source, which reads that row of the
 // checkpoint's table and converts it.
-export function httpPleReader(baseUrl, cfg, { cacheRows = 8192 } = {}) {
+export function httpPleReader(baseUrl, cfg, { cacheRows = 8192, maxFullBytes = PLE_200_MAX,
+                                              retries, delayMs, stallMs } = {}) {
     const lru = rowLru(cacheRows);
+    const inFlight = new Map();
     const url = `${baseUrl}/${cfg.file}`;
-    return {
-        async read(row) {
-            const hit = lru.get(row);
-            if (hit) return hit;
-            const at = row * cfg.rowBytes;
-            if (isSource(baseUrl)) {
-                const source = await openSource(baseUrl);
-                const rec = new Uint8Array(await source.buffer(cfg.file, null, { from: at, to: at + cfg.rowBytes }));
-                lru.set(row, rec);
-                return rec;
-            }
-            const r = await fetch(url, { headers: { Range: `bytes=${at}-${at + cfg.rowBytes - 1}` } });
-            if (!r.ok) throw new Error(`${url}: ${r.status} reading PLE row ${row}`);
+    let fullFile = null;
+    // null = not yet probed, true = server returned 206, false = server returned 200
+    let rangeSupport = null;
+    let probePromise = null;
+    let noRangeErr = null;
+
+    const sliceFull = (buf, row, at) => {
+        if (at + cfg.rowBytes > buf.length) {
+            throw new Error(`${url}: HTTP 200 body is ${buf.length} bytes, truncated before `
+                + `PLE row ${row} (need ${at + cfg.rowBytes} bytes)`);
+        }
+        // Copy out the single row via .slice() so cached row records never
+        // retain a strong reference to the whole ple.bin ArrayBuffer.
+        return buf.slice(at, at + cfg.rowBytes);
+    };
+
+    const fetchHttpRow = async (row, at) => {
+        const r = await fetchRetry(url, {
+            headers: { Range: `bytes=${at}-${at + cfg.rowBytes - 1}` },
+            ...(retries !== undefined && { retries }),
+            ...(delayMs !== undefined && { delayMs }),
+            ...(stallMs !== undefined && { stallMs }),
+        });
+        if (!r.ok) throw new Error(`${url}: ${r.status} reading PLE row ${row}`);
+        if (r.status === 206) {
+            rangeSupport = true;
             const buf = new Uint8Array(await r.arrayBuffer());
-            if (buf.length < cfg.rowBytes) {
-                throw new Error(`${url}: ${buf.length} bytes for PLE row ${row}; the server `
-                    + `must honor Range requests (row records are ${cfg.rowBytes} B)`);
+            if (buf.length !== cfg.rowBytes) {
+                throw new Error(`${url}: HTTP 206 returned ${buf.length} bytes for PLE row ${row}, `
+                    + `expected ${cfg.rowBytes}`);
             }
-            // A server that ignored Range answered with the whole file.
-            const rec = buf.length === cfg.rowBytes ? buf : buf.subarray(at, at + cfg.rowBytes);
+            lru.set(row, buf);
+            return buf;
+        }
+        if (r.status === 200) {
+            // A server that ignored Range answered with the whole file. Reject
+            // large tables immediately without buffering, and cap small fallback
+            // reads to `maxFullBytes`.
+            if (cfg.rows != null && cfg.rows * cfg.rowBytes > maxFullBytes) {
+                await r.body?.cancel?.().catch(() => {});
+                noRangeErr = new Error(`${url}: server ignored Range (HTTP 200) for `
+                    + `${cfg.rows * cfg.rowBytes}-byte PLE table (limit ${maxFullBytes} bytes); `
+                    + `the server must honor Range requests`);
+                throw noRangeErr;
+            }
+            let buf;
+            try {
+                buf = await readBounded200(r, url, maxFullBytes);
+            } catch (err) {
+                if (err.noRange) noRangeErr = err;
+                throw err;
+            }
+            const rec = sliceFull(buf, row, at);
+            rangeSupport = false;
+            if (cfg.rows == null || buf.length >= cfg.rows * cfg.rowBytes) {
+                fullFile ??= buf;
+            }
             lru.set(row, rec);
             return rec;
+        }
+        throw new Error(`${url}: unexpected HTTP ${r.status} reading PLE row ${row}`);
+    };
+
+    return {
+        read(row) {
+            if (!Number.isInteger(row) || row < 0 || (cfg.rows != null && row >= cfg.rows)) {
+                return Promise.reject(new RangeError(`${url}: PLE row ${row} out of range [0, ${cfg.rows})`));
+            }
+            const hit = lru.get(row);
+            if (hit) return Promise.resolve(hit);
+            if (noRangeErr) return Promise.reject(noRangeErr);
+            const at = row * cfg.rowBytes;
+            if (fullFile) {
+                let rec;
+                try { rec = sliceFull(fullFile, row, at); }
+                catch (err) { return Promise.reject(err); }
+                lru.set(row, rec);
+                return Promise.resolve(rec);
+            }
+            const pending = inFlight.get(row);
+            if (pending) return pending;
+
+            const p = (async () => {
+                if (isSource(baseUrl)) {
+                    const source = await openSource(baseUrl);
+                    const rec = new Uint8Array(await source.buffer(cfg.file, null, { from: at, to: at + cfg.rowBytes }));
+                    if (rec.byteLength !== cfg.rowBytes) {
+                        throw new Error(`${url}: source returned ${rec.byteLength} bytes for PLE row ${row}, `
+                            + `expected ${cfg.rowBytes}`);
+                    }
+                    lru.set(row, rec);
+                    return rec;
+                }
+                // Gate the first batch behind a single probe request so a server
+                // that ignores Range never triggers PLE_CONCURRENCY simultaneous
+                // full-file HTTP 200 downloads.
+                while (rangeSupport === null && probePromise) {
+                    await probePromise.catch(() => {});
+                    if (noRangeErr) throw noRangeErr;
+                    const again = lru.get(row);
+                    if (again) return again;
+                    if (fullFile) {
+                        const rec = sliceFull(fullFile, row, at);
+                        lru.set(row, rec);
+                        return rec;
+                    }
+                }
+                if (noRangeErr) throw noRangeErr;
+                if (rangeSupport === null) {
+                    const probe = fetchHttpRow(row, at);
+                    probePromise = probe;
+                    try { return await probe; }
+                    finally { if (probePromise === probe) probePromise = null; }
+                }
+                return await fetchHttpRow(row, at);
+            })().finally(() => {
+                if (inFlight.get(row) === p) inFlight.delete(row);
+            });
+
+            inFlight.set(row, p);
+            return p;
         },
     };
 }

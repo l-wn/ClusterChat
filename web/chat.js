@@ -13,7 +13,7 @@ import { loadManifest, loadWeights, dimsFromManifest, activeWeights } from './mo
 import { forwardIds } from './model/generate.js';
 import { penaltyState, sampleFromLogitsRow } from './model/sampling.js';
 import { encode, decode } from './model/tokenizer.js';
-import { chatFormat, wrapTurn, stopRe, hasThinking } from './prompt.js';
+import { chatFormat, wrapTurnParts, stopRe, hasThinking } from './prompt.js';
 import { splitReasoning } from './turn.js';
 import { makeMessage } from './message.js';
 
@@ -278,13 +278,12 @@ async function submit() {
 }
 
 async function respond(text, opts, out) {
-    // Chat mode continues a transcript; raw mode continues the text. Only the
-    // new text is encoded. The rest is in the cache.
-    const prompt = opts.chat
-        ? wrapTurn(CHAT, text, { first: !state.ctxIds.length, thinking: opts.thinking })
-        : text;
-
-    const promptIds = await encode(prompt);
+    // Chat mode continues a transcript with template delimiters encoded as
+    // special tokens and user text encoded literally; raw mode continues the
+    // typed text literally (unless opts.allowSpecial is opted in).
+    const promptIds = opts.chat
+        ? await encode(wrapTurnParts(CHAT, text, { first: !state.ctxIds.length, thinking: opts.thinking }))
+        : await encode(text, { allowSpecial: Boolean(opts.allowSpecial) });
 
     // Check the room before running anything, so a prompt that cannot fit does
     // not partly fill the cache.
