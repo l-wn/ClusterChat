@@ -29,7 +29,7 @@ export function checkDims(d) {
     // (Qwen3.8-27B: 24*256 = 6144 vs 5120). o_proj maps qDim back to hidden.
     if (!d.hybrid && !d.qkNorm && d.n_heads * d.head_dim !== d.hidden)
         problems.push(`n_heads*head_dim (${d.n_heads * d.head_dim}) != hidden (${d.hidden})`);
-    if (d.hybrid && d.linear.nV % d.linear.nK !== 0)
+    if (d.linear && d.linear.nV % d.linear.nK !== 0)
         problems.push(`linear.nV (${d.linear.nV}) not divisible by linear.nK (${d.linear.nK})`);
     if (d.n_heads % d.n_kv_heads !== 0)
         problems.push(`n_heads (${d.n_heads}) not divisible by n_kv_heads (${d.n_kv_heads})`);
@@ -60,6 +60,8 @@ export function checkDims(d) {
     }
     if (d.indexer) {
         const ix = d.indexer;
+        if (d.attnBias)
+            problems.push('attn_bias (k_bias) is not supported with QSA indexed_attention');
         if (ix.headDim % 2 !== 0)
             problems.push(`indexer head_dim (${ix.headDim}) must be even: raw keys are f16 pairs`);
         if (ix.budget % ix.ratio !== 0)
@@ -705,6 +707,9 @@ export function moeFfnExperts(device, pass, d, L, s, T_new,
 // (kernels.js k_bias_scores says why).
 function attend(device, pass, d, layer, cache, s, q, k, v, out, T_new, T_past,
                 sel = null, kBias = null) {
+    if (kBias && sel) {
+        throw new Error('attend: k_bias is not supported with QSA sparse selection (sel)');
+    }
     const D = d.head_dim, nH = d.n_heads, nKV = d.n_kv_heads;
     const stride = sel ? d.indexer.budget + d.indexer.ratio : 0;
     const T_act = sel ? stride - 1 : T_past + T_new;
@@ -1275,7 +1280,7 @@ export function randomWeights(device, d, seed = 1234) {
             q_proj:                   mat(d.n_heads * D, H),
             k_proj:                   mat(kvDim, H),
             v_proj:                   mat(kvDim, H),
-            o_proj:                   mat(H, H),
+            o_proj:                   mat(H, d.n_heads * D),
             post_attention_layernorm: ones(H),
             gate_proj:                mat(d.ffn, H),
             up_proj:                  mat(d.ffn, H),
@@ -1288,10 +1293,10 @@ export function randomWeights(device, d, seed = 1234) {
 // Parameter count and stored byte size of a full-attention config, without
 // allocating anything.
 export function weightBudget(d) {
-    const H = d.hidden, D = d.head_dim, kvDim = d.n_kv_heads * D;
+    const H = d.hidden, D = d.head_dim, kvDim = d.n_kv_heads * D, qDim = d.n_heads * D;
     const perLayer = 2 * H                       // the two RMSNorm weights
-        + d.n_heads * D * H + 2 * kvDim * H + H * H   // q, k, v, o
-        + 3 * d.ffn * H;                              // gate, up, down
+        + 2 * qDim * H + 2 * kvDim * H           // q, k, v, o
+        + 3 * d.ffn * H;                         // gate, up, down
     // The embedding table counts twice when the LM head is not tied to it.
     const embeddings = d.vocab * H * (d.tied_lm_head === false ? 2 : 1);
     const params = embeddings + H + d.n_layer * perLayer;

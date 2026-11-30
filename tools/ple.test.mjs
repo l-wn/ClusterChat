@@ -127,6 +127,18 @@ console.log('\n--- row records and readers');
         const lru = rowLru(2);
         lru.set(1, 'a'); lru.set(2, 'b'); lru.get(1); lru.set(3, 'c');
         ok('the LRU evicts the least recently used', lru.get(2) === undefined && lru.get(1) === 'a');
+
+        // Overwriting an existing key must refresh its LRU recency.
+        const lru2 = rowLru(2);
+        lru2.set(1, 'a'); lru2.set(2, 'b'); lru2.set(1, 'a2'); lru2.set(3, 'c');
+        ok('rowLru.set() refreshes recency on existing key overwrite',
+            lru2.get(2) === undefined && lru2.get(1) === 'a2' && lru2.get(3) === 'c');
+
+        // makePle() rejects unsupported ngram_size !== 3.
+        let ngramErr = null;
+        try { makePle({ ...section, ngram_size: 4, head_offsets: [0, 1, 2, 3, 4, 5], head_vocab_sizes: [10, 10, 10, 10, 10, 10] }); }
+        catch (e) { ngramErr = e; }
+        ok('makePle() rejects ngram_size !== 3', /ngram_size 4/.test(ngramErr?.message ?? ''), ngramErr?.message);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

@@ -2850,6 +2850,210 @@ console.log('\nBucket 06: PLE speculative replay, forwardIds readback, conv1d/QS
             wg.length === 9 && wg.every(([x, y, z]) =>
                 Number.isInteger(x) && Number.isInteger(y) && x >= 1 && x <= 65535 && y >= 1 && y <= 65535 && z >= 1));
     }
+
+    // Bucket 07 fixes: readback unmap on prof.map() failure, mapkick unmap throw,
+    // gpuprof unsigned 64-bit timestamps, attend kBias+sel rejection, rectangular
+    // o_proj in randomWeights/weightBudget, getPipeline entry key & round_f16 rne16.
+    console.log('\n--- bucket 07: readback unmap, mapkick, gpuprof, model & kernels');
+    {
+        const { mapRead } = await import('../web/model/mapkick.js');
+        const { makeGpuProf } = await import('../web/model/gpuprof.js');
+
+        // 1. Runner #pass() unmaps readback when prof?.map() rejects so the next job succeeds.
+        {
+            const gpu = makeGpu();
+            const dTiny = {
+                hidden: 8, n_layer: 1, n_heads: 2, n_kv_heads: 2, head_dim: 4,
+                ffn: 16, vocab: 16, n_pos: 32, group: 1, rms_eps: 1e-5, rope_theta: 10000,
+                tied_lm_head: true,
+            };
+            // Enable timestamp-query on stub device, enforce WebGPU mapped-state invariant
+            // on MAP_READ buffers, and fail the first profiler mapAsync.
+            gpu.device.features = new Set(['timestamp-query']);
+            let failProfOnce = true;
+            const origCreate = gpu.device.createBuffer.bind(gpu.device);
+            gpu.device.createQuerySet = ({ count }) => ({ count, destroy() {} });
+            gpu.device.createBuffer = (desc) => {
+                const buf = origCreate(desc);
+                if (desc.usage & GPUBufferUsage.MAP_READ) {
+                    const isProfMap = desc.size === 4096 * 8;
+                    const origMap = buf.mapAsync.bind(buf);
+                    const origUnmap = buf.unmap.bind(buf);
+                    let mapped = false;
+                    buf.mapAsync = async (...args) => {
+                        if (isProfMap && failProfOnce) {
+                            failProfOnce = false;
+                            throw new Error('prof map failed');
+                        }
+                        if (mapped) throw new Error('buffer is already mapped');
+                        await origMap(...args);
+                        mapped = true;
+                    };
+                    buf.unmap = () => { mapped = false; origUnmap(); };
+                }
+                return buf;
+            };
+            const w = M.randomWeights(gpu.device, dTiny, 7);
+            const r = new Runner(gpu.device, dTiny, w, { lo: 0, hi: 3, have: 3, nMax: 16, tMax: 8, slots: 2, idleMs: 0 });
+            let failed = null;
+            try {
+                await r.run({ k: 'job', s: 's1', pos: 0, past: 0, n: 1, ids: [1], opts: { temp: 0 }, prof: 1 }, null);
+            } catch (e) { failed = e; }
+            ok('Runner #pass rejects when prof.map() fails', /prof map failed/.test(failed?.message ?? ''), failed?.message);
+            // Subsequent job must succeed without "buffer is already mapped" error.
+            const next = await r.run({ k: 'job', s: 's2', pos: 0, past: 0, n: 1, ids: [2], opts: { temp: 0 } }, null);
+            ok('readback buffer was unmapped on prof.map() failure so next job succeeds',
+                typeof next.token === 'number' && Number.isInteger(next.token), JSON.stringify(next));
+        }
+
+        // 2. mapkick: if k.buf.unmap() throws, k.dead is set, k.p is cleared, and mapRead still succeeds.
+        {
+            let kickMaps = 0;
+            const fakeDev = {
+                createBuffer: () => ({
+                    mapAsync: () => { kickMaps++; return Promise.resolve(); },
+                    unmap: () => { throw new Error('kick unmap failed'); },
+                }),
+            };
+            let realMapped = 0;
+            const realBuf = {
+                mapAsync: () => new Promise((res) => setTimeout(() => { realMapped++; res(); }, 10)),
+            };
+            await mapRead(fakeDev, realBuf, 0, 16, true);
+            await mapRead(fakeDev, realBuf, 0, 16, true);
+            ok('mapRead recovers cleanly when kick unmap() throws and disables further kicks',
+                realMapped === 2 && kickMaps === 1, `realMapped=${realMapped}, kickMaps=${kickMaps}`);
+        }
+
+        // 3. gpuprof: unsigned 64-bit timestamps with bit 63 set report positive durations, not 0.
+        {
+            const highTs = (1n << 63n) + 1_000_000n;
+            const endTs = highTs + 2_500_000n; // +2.5 ms
+            const dev = {
+                features: new Set(['timestamp-query']),
+                createQuerySet: ({ count }) => ({ count }),
+                createBuffer: ({ size }) => {
+                    const ab = new ArrayBuffer(size);
+                    return {
+                        _ab: ab,
+                        mapAsync: async () => {},
+                        getMappedRange: (off, len) => ab.slice(off, off + len),
+                        unmap: () => {},
+                    };
+                },
+            };
+            const prof = makeGpuProf(dev, 1);
+            const enc = {
+                beginComputePass: () => ({ end() {} }),
+                resolveQuerySet() {},
+                copyBufferToBuffer(_src, _sOff, dst) {
+                    const u64 = new BigUint64Array(dst._ab);
+                    u64[0] = highTs;
+                    u64[1] = endTs;
+                },
+            };
+            const p = prof.pass(enc, 'test');
+            p.end();
+            prof.finish(enc);
+            await prof.map();
+            const res = prof.collect();
+            ok('gpuprof decodes bit-63 timestamps as unsigned and reports 2.5ms',
+                res.gpuMs === 2.5, `got ${JSON.stringify(res)}`);
+        }
+
+        // 4. model.js: attend() rejects kBias combined with QSA sel.
+        {
+            const gpu = makeGpu();
+            const dQsaBias = {
+                hidden: 8, n_layer: 1, n_heads: 2, n_kv_heads: 2, head_dim: 4,
+                ffn: 16, vocab: 16, n_pos: 32, group: 1, rms_eps: 1e-5, rope_theta: 10000,
+                rot_dim: 4, attnBias: true, layer_types: ['indexed_attention'],
+                indexer: { nHeads: 1, headDim: 4, budget: 4, ratio: 2, blockTopk: 2 },
+            };
+            const w = M.randomWeights(gpu.device, dQsaBias, 11);
+            const L0 = w.layers[0];
+            L0.kind = 'indexed_attention';
+            L0.q_bias = K.makeStorage(gpu.device, 8 * 4);
+            L0.k_bias = K.makeStorage(gpu.device, 8 * 4);
+            L0.v_bias = K.makeStorage(gpu.device, 8 * 4);
+            L0.indexer_qk_proj = K.makeStorage(gpu.device, 8 * 8 * 4);
+            L0.indexer_q_norm = K.makeStorage(gpu.device, 4 * 4);
+            L0.indexer_k_norm = K.makeStorage(gpu.device, 4 * 4);
+            const cache = M.makeCache(gpu.device, dQsaBias, 32);
+            const scratch = M.makeScratch(gpu.device, dQsaBias, 8, 32);
+            let kBiasSelErr = null;
+            const enc = gpu.device.createCommandEncoder();
+            try {
+                // T_past + T_new = 6 > budget + ratio - 1 = 5 so qsaIndex returns non-null sel.
+                K.withPass(enc, (pass) => M.block(gpu.device, pass, dQsaBias, w, 0, cache, scratch, 1, 5));
+            } catch (e) { kBiasSelErr = e; }
+            ok('attend() rejects k_bias combined with QSA sparse selection (sel)',
+                /k_bias.*sel|sparse/i.test(kBiasSelErr?.message ?? ''), kBiasSelErr?.message);
+            ok('checkDims rejects attnBias + indexer at load time',
+                M.checkDims(dQsaBias).some((p) => /attn_bias.*indexed_attention/i.test(p)),
+                JSON.stringify(M.checkDims(dQsaBias)));
+        }
+
+        // 4b. model.js: checkDims handles full_attention + indexed_attention hybrids (hybrid=true, linear=undefined)
+        // and validates uniform linear_attention (hybrid=false, linear set).
+        {
+            const { dimsFromManifest } = await import('../web/model/loader.js');
+            const dIdxHybrid = dimsFromManifest({
+                hidden: 8, n_layer: 2, n_head: 2, n_kv_head: 2, head_dim: 4, ffn: 16, vocab: 16,
+                weight_layout: 'out_in', layer_types: ['full_attention', 'indexed_attention'],
+                indexer: { n_heads: 1, head_dim: 4, budget: 4, ratio: 2 },
+            });
+            eq('checkDims passes on full_attention + indexed_attention hybrid without throwing',
+                M.checkDims(dIdxHybrid), []);
+
+            const dUniformLinBad = dimsFromManifest({
+                hidden: 8, n_layer: 2, n_head: 2, n_kv_head: 2, head_dim: 4, ffn: 16, vocab: 16,
+                weight_layout: 'out_in', layer_types: ['linear_attention', 'linear_attention'],
+                linear_num_key_heads: 2, linear_num_value_heads: 3,
+                linear_key_head_dim: 4, linear_value_head_dim: 4, linear_conv_kernel_dim: 4,
+            });
+            ok('checkDims validates linear.nV % linear.nK on uniform linear_attention',
+                M.checkDims(dUniformLinBad).some((p) => /not divisible/.test(p)),
+                JSON.stringify(M.checkDims(dUniformLinBad)));
+        }
+
+        // 5. model.js: randomWeights() and weightBudget() use n_heads * head_dim for o_proj.
+        {
+            const gpu = makeGpu();
+            const dRect = {
+                hidden: 8, n_layer: 2, n_heads: 4, n_kv_heads: 2, head_dim: 4,
+                ffn: 16, vocab: 32, tied_lm_head: true, bytes: 4,
+            }; // qDim = 16 !== hidden = 8
+            const rw = M.randomWeights(gpu.device, dRect, 3);
+            eq('randomWeights o_proj uses H * (n_heads * head_dim) bytes',
+                rw.layers[0].o_proj.size, dRect.hidden * dRect.n_heads * dRect.head_dim * 4);
+            const wb = M.weightBudget(dRect);
+            const qDim = dRect.n_heads * dRect.head_dim, kvDim = dRect.n_kv_heads * dRect.head_dim;
+            const wantParams = dRect.vocab * dRect.hidden + dRect.hidden
+                + dRect.n_layer * (2 * dRect.hidden + 2 * qDim * dRect.hidden + 2 * kvDim * dRect.hidden + 3 * dRect.ffn * dRect.hidden);
+            eq('weightBudget counts rectangular o_proj width (n_heads * head_dim)', wb.params, wantParams);
+        }
+
+        // 6. kernels.js: getPipeline keys on entry point as well as code; round_f16 reuses rne16.
+        {
+            let created = [];
+            const fakeDev = {
+                createShaderModule: ({ code }) => ({ code }),
+                createComputePipeline: ({ compute: { entryPoint } }) => {
+                    const p = { entryPoint };
+                    created.push(entryPoint);
+                    return p;
+                },
+            };
+            const pA = K.getPipeline(fakeDev, 'fn a() {} fn b() {}', 'a');
+            const pB = K.getPipeline(fakeDev, 'fn a() {} fn b() {}', 'b');
+            const pA2 = K.getPipeline(fakeDev, 'fn a() {} fn b() {}', 'a');
+            ok('getPipeline caches distinct pipelines per entry point on identical WGSL code',
+                pA !== pB && pA === pA2 && created.join(',') === 'a,b', created.join(','));
+            ok('KERNEL.round_f16 delegates to shared rne16() helper',
+                K.KERNEL.round_f16.includes('fn rne16(') && K.KERNEL.round_f16.includes('rne16(a[i])'));
+        }
+    }
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

@@ -443,7 +443,8 @@ export function getPipeline(device, code, entry = 'main') {
     let perDevice = pipelineCache.get(device);
     if (!perDevice) { perDevice = new Map(); pipelineCache.set(device, perDevice); }
 
-    let pipe = perDevice.get(code);
+    const key = `${entry}\0${code}`;
+    let pipe = perDevice.get(key);
     if (pipe) return pipe;
 
     const module = device.createShaderModule({ code });
@@ -451,7 +452,7 @@ export function getPipeline(device, code, entry = 'main') {
         layout: 'auto',
         compute: { module, entryPoint: entry },
     });
-    perDevice.set(code, pipe);
+    perDevice.set(key, pipe);
     return pipe;
 }
 
@@ -459,7 +460,7 @@ export function getPipeline(device, code, entry = 'main') {
 // `hasDynamicOffset: true`.
 function getPipelineDyn(device, code, layoutSpec, entry = 'main') {
     const specKey = layoutSpec.join(',');
-    const pipeKey = `${code}\0dyn:${specKey}`;
+    const pipeKey = `${entry}\0${code}\0dyn:${specKey}`;
     const pCache = perDevice(pipelineCache, device);
     let pipe = pCache.get(pipeKey);
     if (pipe) return pipe;
@@ -2457,28 +2458,12 @@ KERNEL.round_f16 = /* wgsl */ `
 struct U { N: u32, rowLen: u32, _a: u32, _b: u32 }
 @group(0) @binding(0) var<storage, read_write> a: array<f32>;
 @group(0) @binding(1) var<uniform>             u: U;
-
+${RNE16_WGSL}
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.y * u.rowLen + gid.x;
   if (gid.x >= u.rowLen || i >= u.N) { return; }
-  let b = bitcast<u32>(a[i]);
-  let sign = b & 0x80000000u;
-  let m = b & 0x7fffffffu;
-  if (m > 0x7f800000u) { return; }                      // NaN
-  if (m > 0x477fe000u) { a[i] = bitcast<f32>(sign | 0x477fe000u); return; }   // past 65504
-  if (m < 0x38800000u) {
-    // Below 2^-14 the halves are multiples of 2^-24. Scaling by a power of
-    // two is exact, and round() is to nearest even.
-    let q = round(bitcast<f32>(m) * 16777216.0) / 16777216.0;
-    a[i] = bitcast<f32>(sign | bitcast<u32>(q));
-    return;
-  }
-  // Keep 10 of the 23 mantissa bits. A carry into the exponent is right.
-  let rest = m & 0x1fffu;
-  var r = m & ~0x1fffu;
-  if (rest > 0x1000u || (rest == 0x1000u && (r & 0x2000u) != 0u)) { r += 0x2000u; }
-  a[i] = bitcast<f32>(sign | r);
+  a[i] = rne16(a[i]);
 }
 `;
 

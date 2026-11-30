@@ -158,6 +158,7 @@ export function dimsFromManifest(manifest) {
     // checkpoint without `layer_types` has neither.
     const layer_types = manifest.layer_types ?? undefined;
     const hybrid = !!layer_types && new Set(layer_types).size > 1;
+    const hasLinear = !!layer_types?.includes('linear_attention');
 
     return {
         hidden:     manifest.hidden,
@@ -223,7 +224,7 @@ export function dimsFromManifest(manifest) {
                                  ?? Array.from({ length: manifest.n_layer }, (_, i) => i)),
             };
         })() : undefined,
-        linear: hybrid ? {
+        linear: hasLinear ? {
             nK:  manifest.linear_num_key_heads,
             nV:  manifest.linear_num_value_heads,
             Dk:  manifest.linear_key_head_dim,
@@ -281,7 +282,7 @@ export function checkManifest(manifest, d = dimsFromManifest(manifest)) {
     // from hidden (Qwen3.8-27B: 6144 vs 5120; Qwen3-30B-A3B: 4096 vs 2048).
     if (!d.hybrid && !d.qkNorm && d.n_heads * d.head_dim !== d.hidden)
         problems.push(`n_head*head_dim (${d.n_heads * d.head_dim}) != hidden (${d.hidden})`);
-    if (d.hybrid && d.linear.nV % d.linear.nK !== 0)
+    if (d.linear && d.linear.nV % d.linear.nK !== 0)
         problems.push(`linear_num_value_heads (${d.linear.nV}) not divisible by `
             + `linear_num_key_heads (${d.linear.nK}): l2NormalizeHeads' integer `
             + `group factor needs this`);
@@ -319,6 +320,8 @@ export function checkManifest(manifest, d = dimsFromManifest(manifest)) {
     if (d.indexer) {
         if (!indexed)
             problems.push(`an indexer section but no indexed_attention layer uses it`);
+        if (d.attnBias)
+            problems.push(`attn_bias (k_bias) is not supported with QSA indexed_attention`);
         if (d.indexer.budget % d.indexer.ratio)
             problems.push(`indexer budget (${d.indexer.budget}) not divisible by its `
                 + `compress ratio (${d.indexer.ratio}): the budget is spent in whole blocks`);
@@ -535,7 +538,14 @@ export async function loadFile(baseUrl, filename, onBytes,
         throw new Error(`${filename}: 206 without a usable Content-Range `
             + `(${first.range ?? 'absent'})`);
     }
-    if (total <= first.buf.byteLength) return first.buf;
+    if (first.buf.byteLength > total) {
+        throw new Error(`${filename}: range at 0 returned ${first.buf.byteLength} bytes, `
+            + `exceeding total ${total}`);
+    }
+    if (total === first.buf.byteLength) {
+        onBytes?.(total, total);
+        return first.buf;
+    }
 
     const out = new Uint8Array(total);
     out.set(new Uint8Array(first.buf), 0);
@@ -544,8 +554,23 @@ export async function loadFile(baseUrl, filename, onBytes,
 
     while (done < total) {
         const to = Math.min(done + CHUNK, total) - 1;
-        const { buf } = await fetchRange(url, done, to, { stallMs, retries });
+        const { status, buf } = await fetchRange(url, done, to, { stallMs, retries });
         if (!buf.byteLength) throw new Error(`${filename}: empty range at ${done}`);
+        if (status === 200) {
+            if (buf.byteLength !== total) {
+                throw new Error(`${filename}: HTTP 200 body size ${buf.byteLength} does not `
+                    + `match expected ${total}`);
+            }
+            onBytes?.(total, total);
+            return buf;
+        }
+        if (status !== 206) {
+            throw new Error(`${filename}: unexpected HTTP ${status} for range ${done}-${to}`);
+        }
+        if (done + buf.byteLength > total) {
+            throw new Error(`${filename}: range at ${done} returned ${buf.byteLength} bytes, `
+                + `exceeding total ${total}`);
+        }
         out.set(new Uint8Array(buf), done);
         done += buf.byteLength;
         onBytes?.(done, total);
@@ -571,6 +596,9 @@ export async function loadFileInto(baseUrl, filename, sink,
         // store), so a converting source need not cache the file too.
         for await (const chunk of source.file(filename, { from, to: bytes, keep })) {
             const n = chunk.byteLength;
+            if (done + n > bytes) {
+                throw new Error(`${filename}: source chunk at ${done} (${n} bytes) exceeds ${bytes}`);
+            }
             await sink(done, chunk);
             done += n;
             onBytes?.(done, bytes);
@@ -581,10 +609,24 @@ export async function loadFileInto(baseUrl, filename, sink,
         const to = Math.min(done + CHUNK, bytes) - 1;
         const { status, buf } = await fetchRange(url, done, to, { stallMs, retries });
         if (!buf.byteLength) throw new Error(`${filename}: empty range at ${done}`);
-        // A server that ignores Range answers 200 with the whole body; feed
-        // the part asked for and finish.
-        const got = status === 206 ? new Uint8Array(buf)
-                                   : new Uint8Array(buf, done, Math.min(bytes - done, buf.byteLength - done));
+        let got;
+        if (status === 206) {
+            if (done + buf.byteLength > bytes) {
+                throw new Error(`${filename}: range at ${done} returned ${buf.byteLength} bytes, `
+                    + `exceeding ${bytes}`);
+            }
+            got = new Uint8Array(buf);
+        } else if (status === 200) {
+            // A server that ignores Range answers 200 with the whole body; feed
+            // the part asked for and finish.
+            if (buf.byteLength !== bytes) {
+                throw new Error(`${filename}: HTTP 200 body size ${buf.byteLength} does not `
+                    + `match expected ${bytes}`);
+            }
+            got = new Uint8Array(buf, done, bytes - done);
+        } else {
+            throw new Error(`${filename}: unexpected HTTP ${status} for range ${done}-${to}`);
+        }
         // Counted before the sink runs: a sink may transfer the chunk's
         // buffer to a worker (the OPFS ingest does), and a view on a detached
         // buffer reads byteLength 0 — which would refetch this range forever.
@@ -629,25 +671,36 @@ async function uploadTensors(device, blob, entries, filename, expected, dtype = 
             // The entry's dtype overrides the file's: a q8 build mixes
             // quantized projections with f32 norm weights.
             const per = e.dtype ?? dtype;
+            if (!(per in DTYPES))
+                throw new Error(`${filename}:${name} has unsupported dtype ${per}`);
+            const elems = shape.reduce((a, b) => a * b, 1);
 
             if (per === 'q8') {
                 if (e.scales_offset === undefined || !e.group)
                     throw new Error(`${filename}:${name} is q8 but carries no scales/group`);
+                if (shape.length !== 2)
+                    throw new Error(`${filename}:${name} q8 tensor must be 2D, got [${shape}]`);
+                if (e.size !== elems)
+                    throw new Error(`${filename}:${name} q8 size is ${e.size} bytes, `
+                        + `expected ${elems} for [${shape}]`);
                 // Both views need 4-byte alignment. int8 blocks are N*K bytes
                 // with K divisible by 4, so every offset in the file is
                 // aligned.
-                if (e.offset % 4 || e.scales_offset % 4)
-                    throw new Error(`${filename}:${name} q8 offsets ${e.offset}/`
-                        + `${e.scales_offset} are not 4-byte aligned`);
+                if (e.offset % 4 || e.size % 4 || e.scales_offset % 4)
+                    throw new Error(`${filename}:${name} q8 offsets/size ${e.offset}/`
+                        + `${e.size}/${e.scales_offset} are not 4-byte aligned`);
                 // Every 2D q8 projection (all matmul weights; wte is also checked
                 // in checkManifest when tied to lm_head) packs 4 int8s per u32 along K.
-                if (name !== 'wte' && shape.length >= 2 && shape[1] % 4 !== 0)
+                if (name !== 'wte' && shape[1] % 4 !== 0)
                     throw new Error(`${filename}:${name} q8 inner dim K (${shape[1]}) `
                         + `must be a multiple of 4`);
                 const ngroup = Math.ceil(shape[1] / e.group);
                 if (e.scales_size !== shape[0] * ngroup * 4)
                     throw new Error(`${filename}:${name} scales are ${e.scales_size} bytes, `
                         + `expected ${shape[0] * ngroup * 4} for [${shape}] at group ${e.group}`);
+                if (e.offset < 0 || e.offset + e.size > blob.byteLength
+                    || e.scales_offset < 0 || e.scales_offset + e.scales_size > blob.byteLength)
+                    throw new Error(`${filename}:${name} q8 range exceeds file size ${blob.byteLength}`);
                 out[name] = uploadQ8(device,
                     new Uint8Array(blob, e.offset, e.size),
                     new Float32Array(blob, e.scales_offset, e.scales_size / 4),
@@ -657,11 +710,17 @@ async function uploadTensors(device, blob, entries, filename, expected, dtype = 
             }
 
             const { bytes, array: Arr, upload } = DTYPES[per];
+            if (e.size !== elems * bytes)
+                throw new Error(`${filename}:${name} size is ${e.size} bytes, `
+                    + `expected ${elems * bytes} for [${shape}] ${per}`);
             // A .bin is concatenated tensors, and every offset is aligned to
             // its tensor's element size.
             if (e.offset % bytes || e.size % bytes)
                 throw new Error(`${filename}:${name} offset ${e.offset}/size ${e.size} `
                     + `not aligned to ${per}`);
+            if (e.offset < 0 || e.offset + e.size > blob.byteLength)
+                throw new Error(`${filename}:${name} range [${e.offset}, ${e.offset + e.size}) `
+                    + `exceeds file size ${blob.byteLength}`);
             out[name] = upload(device, new Arr(blob, e.offset, e.size / bytes));
             total += e.size;
         }
@@ -844,6 +903,10 @@ export function uploadExpertRecords(device, blob, desc, d) {
         gate: [m.inter, d.hidden], up: [m.inter, d.hidden], down: [d.hidden, m.inter],
     };
     const n = desc.experts;
+    if (n !== m.nExp)
+        throw new Error(`${desc.file}: has ${n} experts, expected ${m.nExp}`);
+    if (!Number.isInteger(desc.record_bytes) || desc.record_bytes <= 0 || desc.record_bytes % 4 !== 0)
+        throw new Error(`${desc.file}: invalid record_bytes ${desc.record_bytes}`);
     if (blob.byteLength < n * desc.record_bytes)
         throw new Error(`${desc.file}: ${blob.byteLength} bytes for ${n} records of `
             + `${desc.record_bytes}`);
@@ -860,12 +923,26 @@ export function uploadExpertRecords(device, blob, desc, d) {
             if (!sl) throw new Error(`${desc.file}: no slice named ${name}`);
             if (sl.shape.length !== 2 || sl.shape[0] !== shape[0] || sl.shape[1] !== shape[1])
                 throw new Error(`${desc.file}:${name} shape [${sl.shape}], expected [${shape}]`);
+            const elems = shape[0] * shape[1];
             if (sl.dtype === 'q8') {
                 if (sl.scales_offset == null || !sl.group)
                     throw new Error(`${desc.file}:${name} is q8 but carries no scales/group`);
                 if (sl.shape[1] % 4 !== 0)
                     throw new Error(`${desc.file}:${name} q8 inner dim K (${sl.shape[1]}) `
                         + `must be a multiple of 4`);
+                if (sl.size !== elems)
+                    throw new Error(`${desc.file}:${name} q8 size is ${sl.size} bytes, `
+                        + `expected ${elems} for [${shape}]`);
+                if (sl.offset % 4 || sl.size % 4 || sl.scales_offset % 4)
+                    throw new Error(`${desc.file}:${name} q8 offsets/size ${sl.offset}/`
+                        + `${sl.size}/${sl.scales_offset} are not 4-byte aligned`);
+                const ngroup = Math.ceil(shape[1] / sl.group);
+                if (sl.scales_size !== shape[0] * ngroup * 4)
+                    throw new Error(`${desc.file}:${name} scales are ${sl.scales_size} bytes, `
+                        + `expected ${shape[0] * ngroup * 4} for [${shape}] at group ${sl.group}`);
+                if (sl.offset < 0 || sl.offset + sl.size > desc.record_bytes
+                    || sl.scales_offset < 0 || sl.scales_offset + sl.scales_size > desc.record_bytes)
+                    throw new Error(`${desc.file}:${name} q8 slice exceeds record_bytes (${desc.record_bytes})`);
                 const data = new Uint8Array(n * sl.size);
                 const scales = new Float32Array(n * (sl.scales_size / 4));
                 for (let e = 0; e < n; e++) {
@@ -877,6 +954,15 @@ export function uploadExpertRecords(device, blob, desc, d) {
                 out[name] = uploadQ8(device, data, scales, sl.group);
                 total += data.byteLength + scales.byteLength;
             } else if (sl.dtype === 'f32' || sl.dtype == null) {
+                if (sl.size !== elems * 4)
+                    throw new Error(`${desc.file}:${name} f32 size is ${sl.size} bytes, `
+                        + `expected ${elems * 4} for [${shape}]`);
+                if (sl.offset % 4 || sl.size % 4)
+                    throw new Error(`${desc.file}:${name} f32 offset/size ${sl.offset}/${sl.size} `
+                        + `not 4-byte aligned`);
+                if (sl.offset < 0 || sl.offset + sl.size > desc.record_bytes)
+                    throw new Error(`${desc.file}:${name} slice [${sl.offset}, ${sl.offset + sl.size}) `
+                        + `exceeds record_bytes (${desc.record_bytes})`);
                 const data = new Float32Array(n * (sl.size / 4));
                 for (let e = 0; e < n; e++) {
                     data.set(new Float32Array(blob, e * desc.record_bytes + sl.offset, sl.size / 4),
@@ -981,12 +1067,17 @@ export async function loadClient(device, { baseUrl, manifest, d,
     if (!d.tied_lm_head) {
         // Uses the same onBytes as client.bin: loadWeights() counts both
         // files as one unit of progress.
-        const lmBlob = await loadFile(baseUrl, 'lm_head.bin', onBytes,
-            { bytes: fileBytes(manifest, 'lm_head.bin') });
-        const head = await uploadTensors(device, lmBlob, manifest.files['lm_head.bin'],
-            'lm_head.bin', { lm_head: [d.vocab, d.hidden] }, dtype);
-        out.lm_head = head.lm_head;
-        out.bytes += head.bytes;
+        try {
+            const lmBlob = await loadFile(baseUrl, 'lm_head.bin', onBytes,
+                { bytes: fileBytes(manifest, 'lm_head.bin') });
+            const head = await uploadTensors(device, lmBlob, manifest.files['lm_head.bin'],
+                'lm_head.bin', { lm_head: [d.vocab, d.hidden] }, dtype);
+            out.lm_head = head.lm_head;
+            out.bytes += head.bytes;
+        } catch (err) {
+            destroyTensors(...Object.values(out));
+            throw err;
+        }
     }
     return out;
 }
@@ -1041,19 +1132,25 @@ export async function loadHead(device, { baseUrl, manifest, d, onBytes, have } =
     }
 
     const out = none();
+    let loadedNorm = null;
     if (haveEnd) {
         Object.assign(out, endHave);
     } else {
-        const norm = await loadNorm(device, { baseUrl, manifest, d, dtype });
-        for (const n of endNames) out[n] = norm[n];
-        out.bytes += norm.bytes;
+        loadedNorm = await loadNorm(device, { baseUrl, manifest, d, dtype });
+        for (const n of endNames) out[n] = loadedNorm[n];
+        out.bytes += loadedNorm.bytes;
     }
-    const blob = await loadFile(baseUrl, 'lm_head.bin', onBytes,
-        { bytes: fileBytes(manifest, 'lm_head.bin') });
-    const head = await uploadTensors(device, blob, manifest.files['lm_head.bin'],
-        'lm_head.bin', { lm_head: [d.vocab, d.hidden] }, dtype);
-    out.lm_head = head.lm_head;
-    out.bytes += head.bytes;
+    try {
+        const blob = await loadFile(baseUrl, 'lm_head.bin', onBytes,
+            { bytes: fileBytes(manifest, 'lm_head.bin') });
+        const head = await uploadTensors(device, blob, manifest.files['lm_head.bin'],
+            'lm_head.bin', { lm_head: [d.vocab, d.hidden] }, dtype);
+        out.lm_head = head.lm_head;
+        out.bytes += head.bytes;
+    } catch (err) {
+        if (loadedNorm) destroyTensors(...Object.values(loadedNorm));
+        throw err;
+    }
     return out;
 }
 
@@ -1123,22 +1220,31 @@ export async function loadWeights(device, { baseUrl, manifest, d,
         log(`${name} ${(b / 2 ** 20).toFixed(0)}/${(t / 2 ** 20).toFixed(0)} MiB`);
 
     let shared = null;
-    if (client) {
-        log('fetching client.bin…');
-        shared = await loadClient(device, { baseUrl, manifest, d, onBytes: mib('client.bin') });
-        done++;
-        log('client.bin uploaded');
-    }
-
     const layers = [];
-    for (let i = lo; i < hi; i++) {
-        const fn = `block_${String(i).padStart(2, '0')}.bin`;
-        log(`fetching ${fn}…`);
-        layers.push(await loadBlock(device, { baseUrl, manifest, d, index: i,
-                                              onBytes: mib(fn) }));
-        done++;
-        log(`${fn} uploaded`);
+    try {
+        if (client) {
+            log('fetching client.bin…');
+            shared = await loadClient(device, { baseUrl, manifest, d, onBytes: mib('client.bin') });
+            done++;
+            log('client.bin uploaded');
+        }
+
+        for (let i = lo; i < hi; i++) {
+            const fn = `block_${String(i).padStart(2, '0')}.bin`;
+            log(`fetching ${fn}…`);
+            layers.push(await loadBlock(device, { baseUrl, manifest, d, index: i,
+                                                  onBytes: mib(fn) }));
+            done++;
+            log(`${fn} uploaded`);
+        }
+    } catch (err) {
+        if (shared) destroyTensors(...Object.values(shared));
+        for (const layer of layers) {
+            if (layer.experts) destroyTensors(...Object.values(layer.experts));
+            destroyTensors(...Object.values(layer));
+        }
+        throw err;
     }
 
-    return { wte: shared?.wte, norm: shared?.norm, lm_head: shared?.lm_head, layers, manifest, d };
+    return { ...(shared ?? {}), layers, manifest, d };
 }

@@ -68,8 +68,10 @@ export const isSource = (ref) => schemeOf(ref) !== null;
 // only ever handed pinned references. A URL counts: a published weights
 // directory never changes (signal-server.js).
 export function isPinned(ref) {
+    if (typeof ref !== 'string') return false;
     const scheme = schemeOf(ref);
-    return scheme ? providers.get(scheme).pinned(ref) : typeof ref === 'string';
+    return scheme ? providers.get(scheme).pinned(ref)
+                  : (ref.startsWith('/') && !ref.startsWith('//')) || /^https?:\/\//.test(ref);
 }
 
 export function sourceName(ref) {

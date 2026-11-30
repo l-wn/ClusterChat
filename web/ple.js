@@ -33,10 +33,17 @@ const MASK64 = (1n << 64n) - 1n;
 // The manifest's `ple` section, normalized once: BigInt multipliers and
 // vocab sizes, plus the derived row geometry.
 export function makePle(ple) {
+    if (ple.ngram_size !== 3) {
+        throw new Error(`ple: ngram_size ${ple.ngram_size} is not supported (only 3 / trigrams)`);
+    }
     const heads = (ple.ngram_size - 1) * ple.heads_per_ngram;
     if (ple.head_offsets.length !== heads || ple.head_vocab_sizes.length !== heads) {
         throw new Error(`ple: ${heads} heads but ${ple.head_offsets.length} offsets / `
             + `${ple.head_vocab_sizes.length} vocab sizes`);
+    }
+    if ((ple.multipliers?.length ?? 0) < ple.ngram_size) {
+        throw new Error(`ple: expected at least ${ple.ngram_size} multipliers, `
+            + `got ${ple.multipliers?.length ?? 0}`);
     }
     return {
         file:      ple.file,
@@ -152,6 +159,7 @@ export function rowLru(max) {
             return v;
         },
         set(r, v) {
+            map.delete(r);
             map.set(r, v);
             if (map.size > max) map.delete(map.keys().next().value);
         },

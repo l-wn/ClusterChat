@@ -1001,9 +1001,14 @@ export class Engine {
         const desc = expertsDesc(manifest, b);
         if (this.#offload.mode === 'ram') {
             const w = store.parkWriter(layer);
-            await loadFileInto(baseUrl, desc.file, (at, bytes) => w.write(at, bytes),
-                               { bytes: desc.size, onBytes: step });
-            w.finish();
+            try {
+                await loadFileInto(baseUrl, desc.file, (at, bytes) => w.write(at, bytes),
+                                   { bytes: desc.size, onBytes: step });
+                w.finish();
+            } catch (err) {
+                w.abort();
+                throw err;
+            }
             return;
         }
         await persistStorage();

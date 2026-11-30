@@ -187,9 +187,10 @@ export async function resolveModel(ref, { fetch: fetcher, token, signal } = {}) 
     const parsed = parseModelRef(ref);
     const dtype = parsed.dtype ?? 'q8';
     const open = (id, revision) => httpRepo(id, { revision, fetch: fetcher, token, signal });
-    let id = parsed.id, revision = parsed.revision ?? 'main', redirect = null;
+    let id = parsed.id, revision = parsed.revision ?? 'main', redirect = null, prefetched = null;
     for (let hop = 0; ; hop++) {
-        const info = await open(id, revision).info();
+        const info = prefetched ?? await open(id, revision).info();
+        prefetched = null;
         const repo = httpRepo(id, { revision: info.sha, fetch: fetcher, token, signal, files: info.files });
         const hasWeights = hasSafetensors(info.files);
         const config = hasWeights && info.files.includes('config.json') ? await repo.json('config.json') : null;
@@ -209,10 +210,10 @@ export async function resolveModel(ref, { fetch: fetcher, token, signal } = {}) 
             return err;
         };
         if (hop >= HOPS) throw refuse(`following its originals did not reach a readable model in ${HOPS} steps`);
-        let next = null, closed = null;
+        let next = null, nextInfo = null, closed = null;
         for (const c of copy.candidates) {
             try {
-                await open(c.id, 'main').info();
+                nextInfo = await open(c.id, 'main').info();
                 next = c;
                 break;
             } catch (e) {
@@ -230,6 +231,7 @@ export async function resolveModel(ref, { fetch: fetcher, token, signal } = {}) 
                      why: `${id}: ${copy.why}; loading the original named by ${next.by}` };
         id = next.id;
         revision = 'main';
+        prefetched = nextInfo;
     }
 }
 

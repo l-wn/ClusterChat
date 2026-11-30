@@ -2521,13 +2521,24 @@ export class Runner {
         // profiling adds no latency. The readback is read first. A prefill
         // chunk at the end waits for the GPU instead, so jobs still run one
         // at a time.
-        await Promise.all([filling ? device.queue.onSubmittedWorkDone()
-                                   : readback.mapAsync(GPUMapMode.READ, 0, bytes), prof?.map()]);
+        const [rbRes, profRes] = await Promise.allSettled([
+            filling ? device.queue.onSubmittedWorkDone()
+                    : readback.mapAsync(GPUMapMode.READ, 0, bytes),
+            prof?.map(),
+        ]);
+        const rbMapped = !filling && rbRes.status === 'fulfilled';
+        if (rbRes.status === 'rejected' || profRes.status === 'rejected') {
+            if (rbMapped) readback.unmap();
+            throw rbRes.status === 'rejected' ? rbRes.reason : profRes.reason;
+        }
         const t3 = performance.now();
         let out = null;
         if (!filling) {
-            out = new Float32Array(readback.getMappedRange(0, bytes).slice(0));
-            readback.unmap();
+            try {
+                out = new Float32Array(readback.getMappedRange(0, bytes).slice(0));
+            } finally {
+                readback.unmap();
+            }
         }
         // A linear_attention block cannot give a prefix back the way a page
         // can, so what a later chat needs is the whole state at a position —
@@ -2575,8 +2586,12 @@ export class Runner {
         device.queue.submit([enc.finish()]);
         try {
             await mapRead(device, rb, 0, bytes, KICK_DEFAULT);
-            const sel = new Uint32Array(rb.getMappedRange(0, bytes).slice(0));
-            rb.unmap();
+            let sel;
+            try {
+                sel = new Uint32Array(rb.getMappedRange(0, bytes).slice(0));
+            } finally {
+                rb.unmap();
+            }
             await store.prepare(layer, sel, T, K);
             const e2 = device.createCommandEncoder({ label: lbl });
             // A warm-up's dummy token must not seed the RAM cache.

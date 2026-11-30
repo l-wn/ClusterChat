@@ -59,7 +59,6 @@ export const FAR = {
     olmo3: 'OLMo 3: alternating sliding-window layers with YaRN.',
     ernie5_5_moe: 'ERNIE 5.5: latent attention, grouped MoE, attention sinks.',
     mimo_v2: 'MiMo v2: grouped MoE with attention sinks.',
-    qwen4_exp_text: 'Qwen 4 (experimental): hyper-connections, the QSA indexer and the PLE table. The kernels exist on this branch; what is missing is converting it straight from HuggingFace (web/hf/ingest.js refuses it for now).',
 };
 
 const ENC_DEC = ['t5', 'bart', 'mt5', 'pegasus', 'marian', 'm2m_100', 'mbart', 'encoder-decoder', 'blenderbot'];

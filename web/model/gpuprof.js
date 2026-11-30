@@ -138,10 +138,10 @@ export function makeGpuProf(device, level) {
         },
 
         collect() {
-            const t = new BigInt64Array(used);
+            const t = new BigUint64Array(used);
             for (let c = 0; c < chunks.length; c++) {
                 const n = Math.min(QUERIES, used - c * QUERIES);
-                t.set(new BigInt64Array(chunks[c].map.getMappedRange(0, n * 8).slice(0)), c * QUERIES);
+                t.set(new BigUint64Array(chunks[c].map.getMappedRange(0, n * 8).slice(0)), c * QUERIES);
                 chunks[c].map.unmap();
             }
             const pool = pools.get(device);

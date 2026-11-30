@@ -7,7 +7,7 @@
 // and yielded a few thousand at a time. q8 scales run along a row, so a
 // tensor quantized in chunks has the same bytes as one quantized whole.
 
-import { toF16Scalar } from '../f16.js';
+import { toF16 } from '../f16.js';
 import { Q8_GROUP, PLE_GROUP, storedDtype } from './ingest.js';
 import { BYTES, PIECE, decode } from './safetensors.js';
 
@@ -62,7 +62,7 @@ export function quantizeQ8(a, n, K, group = Q8_GROUP) {
 // f32 → half bits, as numpy's astype(float16), refusing an overflow: real
 // weights are far below 65504, so one means the checkpoint is wrong.
 function toHalf(a, name) {
-    const out = toF16Scalar(a);
+    const out = toF16(a);
     for (let i = 0; i < out.length; i++) {
         // 65520 is where round-to-nearest leaves the largest finite half.
         if ((out[i] & 0x7fff) === 0x7bff && Math.abs(a[i]) >= 65520) {

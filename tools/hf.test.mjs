@@ -1916,6 +1916,85 @@ print("PARITY_OK")
         ok('tools/convert_hf.py parity: num_local_experts, partial_rotary_factor, dual RoPE, uniform layer_types, layer 1 & extra layers',
             pyOut.includes('PARITY_OK'), pyOut.trim());
     }
+
+    // Bucket 07 fixes: isPinned validation, resolveModel single-fetch redirect,
+    // FAR cleanup, and convert.js toF16 path + overflow guard.
+    console.log('\n--- bucket 07: isPinned, resolveModel redirect fetch, FAR & toF16');
+    {
+        const { FAR } = await import('../web/hf/verdict.js');
+        const { fileBytes } = await import('../web/hf/convert.js');
+
+        // 1. isPinned() rejects empty/unsafe/unknown-scheme/protocol-relative strings and accepts rooted paths & http(s).
+        ok('isPinned rejects empty, javascript:, file://, //host, typoed scheme, and relative strings',
+            !isPinned('') && !isPinned('javascript:alert(1)') && !isPinned('file:///etc/passwd')
+            && !isPinned('//host/x') && !isPinned('hff:org/model') && !isPinned('weights/local') && !isPinned(null));
+        ok('isPinned accepts rooted paths and http(s) URLs',
+            isPinned('/weights/model') && isPinned('https://example.com/m') && isPinned('http://127.0.0.1/m'));
+
+        // 2. FAR does not retain stale qwen4_exp_text entry.
+        ok('verdict.js FAR does not contain stale qwen4_exp_text', !Object.hasOwn(FAR, 'qwen4_exp_text'));
+
+        // 3. resolveModel() carries prefetched info across redirect hops without double-fetching.
+        const infoFetches = new Map();
+        const redirectFetch = async (url) => {
+            const s = String(url);
+            if (s.includes('/api/models/')) {
+                const repoId = s.split('/api/models/')[1].split('/revision/')[0];
+                infoFetches.set(repoId, (infoFetches.get(repoId) ?? 0) + 1);
+                if (repoId === 'copy/gguf-repo') {
+                    return new Response(JSON.stringify({
+                        sha: '1'.repeat(40),
+                        tags: ['gguf', 'base_model:quantized:orig/full-repo'],
+                        siblings: [{ rfilename: 'model.gguf' }],
+                    }), { status: 200 });
+                }
+                if (repoId === 'orig/full-repo') {
+                    return new Response(JSON.stringify({
+                        sha: '2'.repeat(40),
+                        tags: ['safetensors'],
+                        siblings: [{ rfilename: 'model.safetensors' }, { rfilename: 'config.json' }],
+                    }), { status: 200 });
+                }
+            }
+            if (s.includes('config.json')) {
+                return new Response(JSON.stringify({ model_type: 'llama' }), { status: 200 });
+            }
+            return new Response('not found', { status: 404 });
+        };
+        const resolved = await resolveModel('hf:copy/gguf-repo', { fetch: redirectFetch });
+        ok('resolveModel follows redirect and fetches target .info() only once',
+            resolved.id === 'orig/full-repo'
+            && infoFetches.get('copy/gguf-repo') === 1
+            && infoFetches.get('orig/full-repo') === 1,
+            JSON.stringify([...infoFetches]));
+
+        // 4. convert.js f16 path (toF16) converts accurately and still throws on overflow >= 65520.
+        const fakeShards = (vals) => ({
+            info: () => ({ bytes: vals.byteLength, dtype: 'F32' }),
+            rows: async () => vals,
+            pin: async () => false,
+            unpin() {},
+        });
+        const f16File = {
+            kind: 'tensors', size: 8,
+            entries: [{ name: 'w', offset: 0, size: 8 }],
+            specs: [{ name: 'w', shape: [2, 2], dtype: 'f16', parts: [{ key: 'w', r0: 0, n: 2 }] }],
+        };
+        const chunks = [];
+        for await (const c of fileBytes(fakeShards(new Float32Array([1.0, -2.5, 0.5, 65504.0])), f16File, 'f16')) {
+            chunks.push(c);
+        }
+        const u16 = new Uint16Array(chunks[0].buffer, chunks[0].byteOffset, 4);
+        ok('convert.js f16 path produces exact IEEE half bits',
+            u16[0] === 0x3c00 && u16[1] === 0xc100 && u16[2] === 0x3800 && u16[3] === 0x7bff,
+            Array.from(u16, (x) => x.toString(16)).join(','));
+        let ovfErr = null;
+        try {
+            for await (const _ of fileBytes(fakeShards(new Float32Array([1.0, 70000.0, 0, 0])), f16File, 'f16')) {}
+        } catch (e) { ovfErr = e; }
+        ok('convert.js f16 path rejects weight overflow >= 65520',
+            /overflowed f16/.test(ovfErr?.message ?? ''), ovfErr?.message);
+    }
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });
