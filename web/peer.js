@@ -726,12 +726,13 @@ function renderLanes(net) {
         // (showDownload's comment), so ask the download line instead.
         const loading = me ? downloading() : filling(p);
         const pct = Math.round(((have - p.lo) / (p.hi - p.lo)) * 100);
-        // The column is the weights, the same bytes the download line counts,
-        // so "0.6 GB downloading" is what is coming down. The chat memory its
-        // GPU reserves on top (the KV cache) is in the detail below.
+        // The column is the GPU memory its share of the model takes: the
+        // weights and the chat memory reserved on top (the KV cache), which
+        // is what a lender gives up. How much of that is the download is in
+        // the detail below, and the download line counts it as it arrives.
         const weights = laneBytes(net, p.lo, p.hi, posWeights);
         const bytes = laneBytes(net, p.lo, p.hi);
-        const size = weights != null ? gb(weights) : '';
+        const size = bytes != null ? gb(bytes) : '';
 
         lane.el.classList.toggle('me', me);
         lane.el.classList.toggle('loading', loading);
@@ -740,12 +741,12 @@ function renderLanes(net) {
         lane.have.style.width = `${((have - p.lo) / (p.hi - p.lo)) * 100}%`;
 
         if (lane.name.textContent !== name) lane.name.textContent = name;
-        const stat = size + (loading ? ' <i class="loading">downloading</i>' : '');
+        const stat = size + (loading ? ' <i class="loading">loading</i>' : '');
         if (lane.said !== stat) {
             lane.said = stat;
             lane.stat.innerHTML = stat;
         }
-        lane.stat.title = loading ? 'The model weights it is downloading' : 'The model weights it holds';
+        lane.stat.title = loading ? 'The GPU memory it will use once its weights are downloaded' : 'The GPU memory it uses';
 
         // describeRange() names the embedding for any range starting at 0,
         // empty or not.
@@ -753,14 +754,14 @@ function renderLanes(net) {
         const joined = `joined ${ago(now - firstSeen.get(p.id))}`;
         const lines = [
             `Holds ${held}${have < p.hi ? ` (${pct}% downloaded)` : ''}`,
-            // `weights` is null until the manifest has been read, and the lane
+            // `bytes` is null until the manifest has been read, and the lane
             // is drawn before that.
-            weights != null ? `${gb(weights)} of model weights · ${joined}` : joined,
+            bytes != null ? `${gb(bytes)} of GPU memory · ${joined}` : joined,
         ];
         // Its share of the model takes more GPU memory than it downloads:
         // room for the conversations running through it.
         if (weights != null && bytes > weights) {
-            lines.push(`+ ${gb(bytes - weights)} of chat memory (KV cache) = ${gb(bytes)} of GPU memory`);
+            lines.push(`= ${gb(weights)} of model weights (the download) + ${gb(bytes - weights)} of chat memory (KV cache)`);
         }
         if (ms != null) lines.push(`${Math.round(ms)} ms per word on your last reply`);
         const detail = lines.join('\n');
