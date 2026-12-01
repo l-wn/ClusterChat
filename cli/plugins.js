@@ -13,11 +13,13 @@
 
 import * as qwen from './templates/qwen.js';
 import * as chatml from './templates/chatml.js';
+import * as llama3 from './templates/llama3.js';
+import * as transcript from './templates/transcript.js';
 import anthropic from './protocols/anthropic.js';
 import openai from './protocols/openai.js';
 import claudeCode from './harnesses/claude-code.js';
 import opencode from './harnesses/opencode.js';
 
-export const templates = [qwen, chatml];
+export const templates = [qwen, chatml, llama3, transcript];
 export const protocols = [anthropic, openai];
 export const harnesses = [claudeCode, opencode];

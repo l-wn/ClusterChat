@@ -18,7 +18,7 @@ import { loadManifest, loadBlock, loadEmbed, loadHead, loadMtp, dimsFromManifest
 import { makePle, httpPleReader } from './ple.js';
 import { makeExpertStore, expertHostPlan, defaultExpertRam, UPLOAD_COST } from './model/experts.js';
 import { ingestExperts, OpfsExpertReader, persistStorage, expertFileName,
-         EXPERT_DISK_DIR } from './model/expert-disk.js';
+         expertKey, EXPERT_DISK_DIR } from './model/expert-disk.js';
 import { Runner, KEEP_WARM_MS, COALESCE_WINDOW } from './model/stage.js';
 import { encode, createStreamDecoder, source as tokenizerSource } from './model/tokenizer.js';
 import { isSource, openSource } from './model/sources.js';
@@ -158,7 +158,8 @@ export class Engine {
     #loadOverride = null;    // test-only replacement for #load
     #openOverride = null;    // test-only replacement for opening a new device in #reload
     #offload = null;         // normalized expert-offload opts (serve's `experts`), null when resident
-    #reader = null;          // the OPFS expert reader (offload mode 'disk')
+    #reader = null;          // the expert disk reader (offload mode 'disk')
+    #expertDisk = null;      // optional non-OPFS disk backend ({ ingestStore, openReader }, cli/expert-disk.js)
     #device = null;          // the device the runner lives on. A loss of any other is ignored
     #serveArgs = null;       // how serve() sized the runner, for a reload after a loss
     #good = null;            // [lo, hi): the holding the last whole pass ran on
@@ -174,13 +175,14 @@ export class Engine {
     // later chat with the same prefix can be handed them (stage.js
     // #indexPages; off with ?share=0).
     constructor({ onEvent = () => {}, mtp = false, warm = true, batch = true,
-                  share = true, pleReader = null } = {}) {
+                  share = true, pleReader = null, expertDisk = null } = {}) {
         this.#onEvent = onEvent;
         this.#mtpWanted = mtp;
         this.#keepWarm = warm;
         this.#batch = batch;
         this.#share = share;
         this.#pleReader = pleReader;
+        this.#expertDisk = expertDisk;
     }
 
     // Test-only: build an Engine around an existing net/router/runner,
@@ -1029,24 +1031,39 @@ export class Engine {
             }
             return;
         }
-        await persistStorage();
-        // A private window keeps site storage in memory and caps it (Chrome:
-        // ~1 GB, measured 2026-11, while estimate() still reports 10 GiB — so
-        // no precheck can tell); a full disk refuses the same way. Either
-        // ends the ingest with QuotaExceededError, early and cheaply: say
-        // which two things it can be.
         let key;
-        try {
-            ({ key } = await ingestExperts({ baseUrl, manifest,
-                layers: new Map([[b, desc]]),
-                onProgress: ({ done, total }) => step(done, total) }));
-        } catch (err) {
-            if (err?.name !== 'QuotaExceededError' && !/quota/i.test(err?.message ?? '')) throw err;
-            throw Object.assign(new Error(`the browser would not store this model's experts on disk `
-                + `(${(desc.size / 2 ** 30).toFixed(2)} GiB for this block alone). Either the disk is `
-                + `full, or this is a private window, which keeps site storage in memory and caps `
-                + `it near 1 GB. Free some disk space, or open the link in a normal window.`),
-                { cause: err, name: 'QuotaExceededError' });
+        if (this.#expertDisk) {
+            key = expertKey(manifest, baseUrl);
+            const diskStore = this.#expertDisk.ingestStore(key);
+            try {
+                ({ key } = await ingestExperts({ baseUrl, manifest,
+                    layers: new Map([[b, desc]]), store: diskStore,
+                    onProgress: ({ done, total }) => step(done, total) }));
+            } finally {
+                await diskStore.done?.();
+            }
+        } else {
+            if (typeof globalThis.navigator?.storage?.getDirectory !== 'function') {
+                throw new Error('disk expert offload requires browser OPFS or a configured expertDisk backend');
+            }
+            await persistStorage();
+            // A private window keeps site storage in memory and caps it (Chrome:
+            // ~1 GB, measured 2026-11, while estimate() still reports 10 GiB — so
+            // no precheck can tell); a full disk refuses the same way. Either
+            // ends the ingest with QuotaExceededError, early and cheaply: say
+            // which two things it can be.
+            try {
+                ({ key } = await ingestExperts({ baseUrl, manifest,
+                    layers: new Map([[b, desc]]),
+                    onProgress: ({ done, total }) => step(done, total) }));
+            } catch (err) {
+                if (err?.name !== 'QuotaExceededError' && !/quota/i.test(err?.message ?? '')) throw err;
+                throw Object.assign(new Error(`the browser would not store this model's experts on disk `
+                    + `(${(desc.size / 2 ** 30).toFixed(2)} GiB for this block alone). Either the disk is `
+                    + `full, or this is a private window, which keeps site storage in memory and caps `
+                    + `it near 1 GB. Free some disk space, or open the link in a normal window.`),
+                    { cause: err, name: 'QuotaExceededError' });
+            }
         }
         if (this.#runner?.experts !== store) return;
         if (!this.#reader) {
@@ -1054,8 +1071,10 @@ export class Engine {
             // the 30B (the disk tier is not read-parallelism bound: per token
             // the 48 cut round-trips dominate, disk wait is ~40% of them), so
             // the default stays 4; the knob is kept for faster storage.
-            const reader = await OpfsExpertReader.open([], {
-                dir: [EXPERT_DISK_DIR, key], workers: this.#offload.readers ?? 4 });
+            const reader = this.#expertDisk
+                ? await this.#expertDisk.openReader(key, { workers: this.#offload.readers ?? 4 })
+                : await OpfsExpertReader.open([], {
+                    dir: [EXPERT_DISK_DIR, key], workers: this.#offload.readers ?? 4 });
             if (this.#runner?.experts !== store) {
                 reader.close();
                 return;

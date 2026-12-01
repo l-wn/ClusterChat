@@ -7,10 +7,13 @@
 import { webcrypto } from 'node:crypto';
 import { Engine } from '../web/engine.js';
 import { REFUSED } from '../web/net.js';
-import { readInvite, inviteModel, openRoom } from '../web/room.js';
+import { readInvite, inviteModel, inviteExperts, inviteExpertVram, openRoom } from '../web/room.js';
+import { resolveExperts } from '../web/moe-settings.js';
+import { chatFormat } from '../web/prompt.js';
 import { templates } from './plugins.js';
 import { cacheTokenizer, cacheWeights } from './cache.js';
 import { diskCache } from './hf-cache.js';
+import { fsExpertDisk } from './expert-disk.js';
 import { setCache as setHfCache } from '../web/hf/source.js';
 import { setToken as setHfToken } from '../web/hf/repo.js';
 import { fsPleReader } from './ple.js';
@@ -52,7 +55,29 @@ function origin(s) {
     try { return new URL(s).origin; } catch { throw new Error(`--server "${s}" is not a URL`); }
 }
 
-// Join `target` as a chat-only peer. Resolves { engine, template, info }
+// Resolve expert-offload settings from an invite hash (or null when resident/none).
+export function expertsFromHash(hash) {
+    return resolveExperts({
+        link: { mode: inviteExperts(hash), floorGb: inviteExpertVram(hash) },
+    });
+}
+
+// Pick the CLI prompt template for `manifest` when the HTTP bridge is enabled.
+// Returns null when the bridge is off (GPU-only lenders never render prompts).
+// Falls back to 'transcript' via chatFormat(manifest) for base / custom HF
+// models whose chat_format is null or unrecognized, matching web/prompt.js.
+export function resolveTemplate(manifest, { bridge = true, known = templates } = {}) {
+    if (!bridge) return null;
+    const format = chatFormat(manifest);
+    const template = known.find((t) => t.format === format);
+    if (!template) {
+        throw new Error(`${manifest.model} uses the "${manifest.chat_format}" chat format, and this `
+            + `client knows ${known.map((t) => t.format).join(', ')}`);
+    }
+    return template;
+}
+
+// Join `target` as a chat-only peer. Resolves { engine, template, info, experts }
 // once the mesh has welcomed it, after waiting up to LINK_WAIT_MS for a link
 // to the GPUs; requests are refused until there is one.
 //
@@ -66,7 +91,7 @@ function origin(s) {
 // fsPleReader instead of HTTP ranges from the weights URL (`--ple`, an
 // optimization for a box that has the converted weights on disk).
 export async function join(target, { on = () => {}, client = null, onEvent = () => {},
-                                     gpu = null, relayOnly = true, ple = null } = {}) {
+                                     gpu = null, relayOnly = true, ple = null, bridge = true } = {}) {
     let Polyfill, WebSocket;
     try {
         ({ RTCPeerConnection: Polyfill } = await import('node-datachannel/polyfill'));
@@ -85,7 +110,8 @@ export async function join(target, { on = () => {}, client = null, onEvent = () 
         }
     }
     const room = await openRoom(readInvite(target.hash), { model: inviteModel(target.hash) });
-    const engine = new Engine({ onEvent,
+    const experts = expertsFromHash(target.hash);
+    const engine = new Engine({ onEvent, expertDisk: fsExpertDisk(),
         ...(ple ? { pleReader: (cfg) => fsPleReader(ple, cfg) } : {}) });
     let manifest, timer;
     try {
@@ -108,11 +134,12 @@ export async function join(target, { on = () => {}, client = null, onEvent = () 
     } finally {
         clearTimeout(timer);
     }
-    const template = templates.find((t) => t.format === manifest.chat_format);
-    if (!template) {
+    let template;
+    try {
+        template = resolveTemplate(manifest, { bridge });
+    } catch (err) {
         engine.drop();
-        throw new Error(`${manifest.model} uses the "${manifest.chat_format}" chat format, and this `
-            + `client knows ${templates.map((t) => t.format).join(', ')}`);
+        throw err;
     }
 
     const net = engine.net;
@@ -128,11 +155,11 @@ export async function join(target, { on = () => {}, client = null, onEvent = () 
     on('joined', info);
     if (!info.gpus) {
         on('no-gpus', { demo: target.demo });
-        return { engine, template, info };
+        return { engine, template, info, experts };
     }
     on('linking');
     const t0 = Date.now();
     while (!net.connected && Date.now() - t0 < LINK_WAIT_MS) await new Promise((r) => setTimeout(r, 250));
     on(net.connected ? 'linked' : 'unlinked', { seconds: (Date.now() - t0) / 1000 });
-    return { engine, template, info };
+    return { engine, template, info, experts };
 }

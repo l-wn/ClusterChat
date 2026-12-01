@@ -1816,7 +1816,7 @@ function shareCard() {
     // otherwise reuses whichever version it cached first.
     const cmd = card.querySelector('.share-agent input');
     const copyCmd = card.querySelector('.share-agent button');
-    cmd.value = `npx clusterchat@latest connect '${inviteUrl(secret, location, '', room?.model)}'`;
+    cmd.value = `npx clusterchat@latest connect '${inviteUrl(secret, location, '', room?.model, linkExperts(), linkExpertVram())}'`;
     cmd.addEventListener('focus', () => cmd.select());
     copyCmd.addEventListener('click', () => copyText(cmd.value, copyCmd, 'Copy command',
         'Copy this command and run it in a terminal:'));

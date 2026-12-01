@@ -156,7 +156,22 @@ const OPEN = '<tool_call>';
 // the text that is safe to show: up to the first <tool_call>, holding back
 // what settled() holds back and anything that could be the start of the tag.
 // end() returns the rest of the text and the calls.
+// When `tools` is empty, tool parsing is bypassed so replies mentioning
+// `<tool_call>` are streamed verbatim without truncation.
 export function parser(tools = []) {
+    if (!tools.length) {
+        let shown = 0, reply = '';
+        return {
+            feed(text) {
+                reply = text;
+                const safe = settled(text);
+                const out = safe.slice(shown);
+                shown = Math.max(shown, safe.length);
+                return out;
+            },
+            end: () => ({ text: reply.trimEnd().slice(shown), calls: [] }),
+        };
+    }
     const schemas = new Map(tools.map((t) => [t.name, t.schema?.properties ?? {}]));
     let shown = 0, reply = '';
     const visible = () => {
@@ -177,25 +192,167 @@ export function parser(tools = []) {
             return out;
         },
         end() {
-            const text = visible().trimEnd().slice(shown);
-            const calls = [...reply.slice(visible().length).matchAll(
-                /<function=([^>\n]+)>([\s\S]*?)<\/function>/g)].map(([, name, body]) => {
-                const props = schemas.get(name.trim()) ?? {};
-                const args = {};
-                for (const [, k, v] of body.matchAll(/<parameter=([^>\n]+)>\n?([\s\S]*?)\n?<\/parameter>/g)) {
-                    args[k.trim()] = typed(v, props[k.trim()]?.type);
-                }
-                return { name: name.trim(), args };
-            });
+            const cut = reply.indexOf(OPEN);
+            if (cut < 0) return { text: reply.trimEnd().slice(shown), calls: [] };
+            const { calls, firstCallAt } = parseToolCalls(reply.slice(cut), schemas);
+            if (!calls.length) return { text: reply.trimEnd().slice(shown), calls: [] };
+            const text = reply.slice(0, cut + firstCallAt).trimEnd().slice(shown);
             return { text, calls };
         },
     };
 }
 
-// A parameter's text as the type its schema gives. Strings stay as written.
-function typed(v, type) {
-    if (type === 'string' || type == null && !/^[\[{]/.test(v.trim())) return v;
+// Parse one or more `<tool_call><function=NAME>...</function></tool_call>`
+// blocks structurally using balanced tag depth so:
+//   - undeclared tool names, undeclared parameters, and text after `</tool_call>`
+//     still parse cleanly instead of dropping calls or splicing XML into args;
+//   - literal `</parameter>`, `</function>`, or embedded `<tool_call>` blocks
+//     inside parameter values are preserved without truncation.
+function parseToolCalls(src, schemas) {
+    const calls = [];
+    let firstCallAt = null;
+
+    const nextOpener = (from) => {
+        const re = /<tool_call>\s*<function=([^>\n]+)>/g;
+        re.lastIndex = from;
+        const m = re.exec(src);
+        return m ? { start: m.index, bodyStart: m.index + m[0].length, name: m[1].trim() } : null;
+    };
+
+    // Match the balanced closing `</function>\s*</tool_call>` for the call
+    // starting at `bodyStart`, tracking nested `<tool_call>\s*<function=...>`
+    // blocks so an embedded example inside a parameter value does not close
+    // the outer call prematurely. Falls back to balanced `<function=...>` /
+    // `</function>` if the model omitted the closing `</tool_call>`.
+    const findCallEnd = (bodyStart) => {
+        const tcRe = /<tool_call>\s*<function=[^>\n]+>|<\/function>\s*<\/tool_call>/g;
+        tcRe.lastIndex = bodyStart;
+        let depth = 0, lastClose = null;
+        for (let m; (m = tcRe.exec(src)); ) {
+            if (m[0][1] === 't') {
+                depth++;
+            } else {
+                const hit = { bodyEnd: m.index, nextPos: m.index + m[0].length };
+                if (depth === 0) return hit;
+                depth--;
+                lastClose = hit;
+            }
+        }
+        if (lastClose) return lastClose;
+
+        // Fallback when `</tool_call>` was omitted.
+        const fnRe = /<function=[^>\n]+>|<\/function>/g;
+        fnRe.lastIndex = bodyStart;
+        depth = 0;
+        for (let m; (m = fnRe.exec(src)); ) {
+            if (m[0][1] === 'f') {
+                depth++;
+            } else {
+                const hit = { bodyEnd: m.index, nextPos: m.index + m[0].length };
+                if (depth === 0) return hit;
+                depth--;
+                lastClose = hit;
+            }
+        }
+        return lastClose;
+    };
+
+    let pos = 0;
+    while (pos < src.length) {
+        const open = nextOpener(pos);
+        if (!open) break;
+        const close = findCallEnd(open.bodyStart);
+        if (!close) break;
+        if (firstCallAt == null) firstCallAt = open.start;
+        const body = src.slice(open.bodyStart, close.bodyEnd);
+        const props = schemas.get(open.name) ?? {};
+        calls.push({ name: open.name, args: parseParameters(body, props) });
+        pos = close.nextPos;
+    }
+    return { calls, firstCallAt: firstCallAt ?? 0 };
+}
+
+function parseParameters(body, props) {
+    const args = {};
+    const propNames = new Set(Object.keys(props));
+
+    const nextParam = (from) => {
+        const re = /<parameter=([^>\n]+)>/g;
+        re.lastIndex = from;
+        const m = re.exec(body);
+        return m ? { key: m[1].trim(), valStart: m.index + m[0].length } : null;
+    };
+
+    // Any `<parameter=...>` opener at balanced nesting depth 0 is a boundary
+    // (declared or undeclared), so hallucinated parameters are never spliced
+    // into a preceding argument. Declared names only disambiguate if the value
+    // contained an unbalanced literal `<parameter=...>` string.
+    const findParamEnd = (valStart, curKey) => {
+        const tagRe = /<parameter=[^>\n]+>|<\/parameter>/g;
+        tagRe.lastIndex = valStart;
+        let nested = 0;
+        let fallbackDeclared = null, fallbackEof = null;
+        for (let m; (m = tagRe.exec(body)); ) {
+            if (m[0][1] === 'p') {
+                nested++;
+                continue;
+            }
+            const after = m.index + m[0].length;
+            const tail = body.slice(after);
+            const atEof = /^\s*$/.test(tail);
+            const nextM = !atEof ? /^\s*<parameter=([^>\n]+)>/.exec(tail) : null;
+            const hit = { valEnd: m.index, nextPos: after };
+
+            if (nested === 0) {
+                if (atEof || nextM) return hit;
+                // Stray literal `</parameter>` followed by non-delimiter text: keep scanning.
+                continue;
+            }
+            nested--;
+            if (atEof) fallbackEof = hit;
+            else if (nextM) {
+                const nextKey = nextM[1].trim();
+                if (!fallbackDeclared && propNames.has(nextKey) && nextKey !== curKey && !Object.hasOwn(args, nextKey)) {
+                    fallbackDeclared = hit;
+                }
+            }
+        }
+        return fallbackDeclared ?? fallbackEof;
+    };
+
+    let pos = 0;
+    while (pos < body.length) {
+        const p = nextParam(pos);
+        if (!p) break;
+        const valStart = body[p.valStart] === '\n' ? p.valStart + 1 : p.valStart;
+        const matched = findParamEnd(valStart, p.key);
+        if (!matched) break;
+        let valEnd = matched.valEnd;
+        if (valEnd > valStart && body[valEnd - 1] === '\n') valEnd--;
+        args[p.key] = typed(body.slice(valStart, valEnd), props[p.key]);
+        pos = matched.nextPos;
+    }
+    return args;
+}
+
+function schemaTypes(prop) {
+    if (!prop || typeof prop !== 'object') return [];
+    const types = [];
+    if (typeof prop.type === 'string') types.push(prop.type);
+    else if (Array.isArray(prop.type)) types.push(...prop.type);
+    for (const branch of [...(prop.anyOf ?? []), ...(prop.oneOf ?? [])]) {
+        types.push(...schemaTypes(branch));
+    }
+    return types;
+}
+
+// A parameter's text as the type its schema gives. Strings — including union
+// types like `['string', 'null']` or `anyOf` containing `string` — stay as written.
+function typed(v, prop) {
+    const types = schemaTypes(prop);
+    if (types.includes('string')) return v;
     const t = v.trim();
+    if (!types.length && !/^[\[{]/.test(t)) return v;
     if (t === 'True' || t === 'False') return t === 'True';
     if (t === 'None') return null;
     try { return JSON.parse(t); } catch { return v; }

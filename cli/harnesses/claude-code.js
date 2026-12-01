@@ -1,16 +1,16 @@
-// Claude Code, through the Anthropic protocol. The token is required by
-// Claude Code and ignored here.
+// Claude Code, through the Anthropic protocol, authenticating with the local
+// bridge's per-session bearer token.
 //
 // Every model Claude Code might pick is pointed at the cluster's: the main
 // one, the aliases (haiku runs its background work), and subagents. The
 // names are Claude Code's (code.claude.com/docs/en/model-config);
 // ANTHROPIC_SMALL_FAST_MODEL is kept for versions from before
 // ANTHROPIC_DEFAULT_HAIKU_MODEL replaced it.
-export function claudeEnv(url, info) {
+export function claudeEnv(url, info, token = null) {
     const m = info.id;
     return {
         ANTHROPIC_BASE_URL: url,
-        ANTHROPIC_AUTH_TOKEN: 'clusterchat',
+        ...(token ? { ANTHROPIC_AUTH_TOKEN: token } : {}),
         ANTHROPIC_MODEL: m,
         ANTHROPIC_DEFAULT_HAIKU_MODEL: m,
         ANTHROPIC_DEFAULT_SONNET_MODEL: m,
@@ -28,5 +28,5 @@ export default {
     // On connect's screen: the launcher, which sets all of the above.
     brief: ({ run }) => run('claude'),
     // `clusterchat setup claude-code`: the same, as one line to paste.
-    setup: (url, info) => `${Object.entries(claudeEnv(url, info)).map(([k, v]) => `${k}=${v}`).join(' ')} claude`,
+    setup: (url, info, token = null) => `${Object.entries(claudeEnv(url, info, token)).map(([k, v]) => `${k}=${v}`).join(' ')} claude`,
 };

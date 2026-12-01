@@ -57,7 +57,7 @@ console.log('\nreading a reply as it grows');
     eq('the text up to the call, without the space before it', shown, 'Let me look.');
     eq('typed arguments', p.end(), { text: '', calls: [{ name: 'read', args: { path: 'a.js', lines: 40 } }] });
 
-    const q = qwen.parser([]);
+    const q = qwen.parser([READ]);
     eq('a partial tag is held back', q.feed('Hi <tool'), 'Hi');
     eq('and shown once it is not one', q.feed('Hi <tools are fun'), ' <tools are fun');
     eq('a reply without calls', q.end(), { text: '', calls: [] });
@@ -67,7 +67,7 @@ console.log('\nreading a reply as it grows');
     eq('the end gives back held whitespace only if more followed', [r.feed('one  '), r.end().text], ['', '']);
     const split = qwen.parser([]);
     eq('a character split across tokens waits for its last byte', [split.feed('caf\uFFFD'), split.feed('café!')], ['caf', 'é!']);
-    const objects = qwen.parser([]);
+    const objects = qwen.parser([{ name: 'x' }]);
     objects.feed('<tool_call>\n<function=x>\n<parameter=o>\n{"a": [1]}\n</parameter>\n<parameter=s>\n'
         + 'two\nlines\n</parameter>\n</function>\n</tool_call>');
     eq('untyped JSON objects parse, strings stay', objects.end().calls[0].args, { o: { a: [1] }, s: 'two\nlines' });
@@ -305,7 +305,13 @@ console.log('\nprotocols over HTTP');
     };
     const server = await listen(cluster, { port: 0, host: '127.0.0.1' });
     const url = `http://127.0.0.1:${server.address().port}`;
-    const post = (path, body) => fetch(url + path, { method: 'POST', body: JSON.stringify(body) });
+    const auth = { authorization: `Bearer ${server.token}` };
+    const get = (path) => fetch(url + path, { headers: auth });
+    const post = (path, body) => fetch(url + path, {
+        method: 'POST',
+        headers: { ...auth, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+    });
     const sse = async (res) => (await res.text()).split('\n\n').filter((b) => b.includes('data: '))
         .map((b) => b.split('\n').find((l) => l.startsWith('data: ')).slice(6))
         .map((d) => d === '[DONE]' ? d : JSON.parse(d));
@@ -334,7 +340,7 @@ console.log('\nprotocols over HTTP');
         chunks.some((c) => c.choices?.[0]?.delta?.tool_calls?.[0]?.function?.name === 'read')
         && chunks.some((c) => c.choices?.[0]?.finish_reason === 'tool_calls')
         && chunks.at(-2).usage?.total_tokens === 15 && chunks.at(-1) === '[DONE]');
-    eq('openai: models', (await (await fetch(`${url}/v1/models`)).json()).data[0].id, 'qwen3.5-4b');
+    eq('openai: models', (await (await get('/v1/models')).json()).data[0].id, 'qwen3.5-4b');
 
     const an = {
         model: 'claude-sonnet-4', max_tokens: 200, system: [{ type: 'text', text: 'Be brief.', cache_control: { type: 'ephemeral' } }],
@@ -353,7 +359,7 @@ console.log('\nprotocols over HTTP');
     eq('anthropic: a reply', [j.content, j.stop_reason, j.usage.input_tokens, j.usage.cache_read_input_tokens],
         [[{ type: 'text', text: 'Hi there' }, { type: 'tool_use', id: 'call_1', name: 'read', input: { path: 'a.js' } }], 'tool_use', 6, 4]);
 
-    res = await fetch(`${url}/v1/messages`, { method: 'POST', body: JSON.stringify({ ...an, stream: true }) });
+    res = await post('/v1/messages', { ...an, stream: true });
     const evs = await sse(res);
     eq('anthropic stream: the events in order', evs.map((e) => e.type), ['message_start', 'content_block_start',
         'content_block_delta', 'content_block_delta', 'content_block_stop', 'content_block_start', 'content_block_delta',
@@ -371,11 +377,15 @@ console.log('\nprotocols over HTTP');
     j = await res.json();
     ok('a long prompt: 400 with the words Claude Code compacts on', res.status === 400
         && j.error.message.startsWith('prompt is too long: 20000 tokens > 16384 maximum'), j.error.message);
-    eq('unknown path 404, wrong method 405', [(await fetch(`${url}/nope`)).status,
-        (await fetch(`${url}/v1/messages`)).status], [404, 405]);
-    res = await fetch(url + '/v1/messages', { method: 'POST', body: '{' });
+    eq('unknown path 404, wrong method 405', [(await get('/nope')).status,
+        (await get('/v1/messages')).status], [404, 405]);
+    res = await fetch(url + '/v1/messages', {
+        method: 'POST',
+        headers: { ...auth, 'content-type': 'application/json' },
+        body: '{',
+    });
     eq('a body that is not JSON is a 400', res.status, 400);
-    eq('the info clusterchat setup reads', (await (await fetch(`${url}/clusterchat`)).json()).id, 'qwen3.5-4b');
+    eq('the info clusterchat setup reads', (await (await get('/clusterchat')).json()).id, 'qwen3.5-4b');
     server.close();
 
     for (const h of harnesses) ok(`${h.name}'s setup names the url and model`,
@@ -611,6 +621,547 @@ console.log('\nIssue #47 & #53: CLI, hf-cache, lend, ui, setup-gpu-peer.sh, crea
             createSrc.includes('const offered = ctxList.length ? ctxList : (man.n_pos > 0 ? [man.n_pos] : [CONTEXTS[0]]);'));
         ok('Issue #53: create.js handles ownerless HF IDs without rendering /undefined',
             createSrc.includes("const slash = r.id.indexOf('/');") && !createSrc.includes("const [owner, name] = r.id.split('/');"));
+    }
+}
+
+console.log('\nBucket 12 — Issue #14: MoE offload parity, fsExpertDisk, and /v1/messages/count_tokens');
+{
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { inviteUrl } = await import('../web/room.js');
+    const { expertsFromHash } = await import('../cli/join.js');
+    const { makeLender } = await import('../cli/lend.js');
+    const { fsExpertDisk } = await import('../cli/expert-disk.js');
+    const { ingestExperts } = await import('../web/model/expert-disk.js');
+    const { positionBytes } = await import('../web/split.js');
+
+    // 1. web/peer.js coding-agent command keeps linkExperts() and linkExpertVram().
+    const peerSrc = readFileSync('web/peer.js', 'utf8');
+    ok('Issue #14: web/peer.js share-agent command passes linkExperts() and linkExpertVram()',
+        peerSrc.includes("inviteUrl(secret, location, '', room?.model, linkExperts(), linkExpertVram())"));
+
+    // 2. cli/join.js expertsFromHash parses &experts= and &expertVram=.
+    const code = 'AAAAAAAAAAAAAAAAAAAAAA';
+    const moeUrl = inviteUrl(code, new URL('https://clusterchat.io/chat'), '', 'qwen3-30b', 'auto', 4);
+    const parsedExperts = expertsFromHash(new URL(moeUrl).hash);
+    eq('Issue #14: expertsFromHash parses mode and expertVram GiB',
+        parsedExperts, { mode: 'auto', ramBytes: undefined, vramBytes: 4 * 2 ** 30 });
+    eq('Issue #14: expertsFromHash returns null when no experts param',
+        expertsFromHash(`#mesh=${code}&model=qwen3.5-4b`), null);
+
+    // 3. cli/lend.js forwards experts option into engine.serve().
+    let servedOpts = null;
+    const lender = makeLender({
+        ran: 0, vramBytes: 2 ** 30, vramLimit: Infinity, runner: null, dims: null,
+        setVramLimit() {},
+        async serve(opts) { servedOpts = opts; return { role: 'worker' }; },
+    }, { experts: parsedExperts });
+    await lender.start(Infinity);
+    lender.stop();
+    eq('Issue #14: makeLender forwards experts into engine.serve()', servedOpts, { experts: parsedExperts });
+
+    // 4. positionBytes(..., { offload: true }) prices MoE blocks without full routed experts.
+    const moeManifest = {
+        model: 'test/moe', n_layer: 2, n_head: 4, n_kv_head: 2, head_dim: 64, hidden: 256,
+        ffn: 512, vocab: 1000, n_pos: 4096, dtype: 'q8',
+        moe_num_experts: 8, moe_top_k: 2, moe_intermediate_size: 128,
+        files: {
+            'client.bin': [{ name: 'wte', size: 100_000 }, { name: 'norm', size: 1_024 }],
+            'block_00.bin': [{ name: 'q_proj', size: 50_000 }],
+            'block_01.bin': [{ name: 'q_proj', size: 50_000 }],
+        },
+        experts: {
+            block_00: { file: 'block_00.experts.bin', experts: 8, record_bytes: 4096, size: 8 * 4096 },
+            block_01: { file: 'block_01.experts.bin', experts: 8, record_bytes: 4096, size: 8 * 4096 },
+        },
+    };
+    const resPos = positionBytes(moeManifest, { nMax: 4096, offload: false });
+    const offPos = positionBytes(moeManifest, { nMax: 4096, offload: true });
+    ok('Issue #14: positionBytes with offload:true is smaller than resident for MoE blocks',
+        offPos[1] < resPos[1] && offPos[2] < resPos[2]);
+
+    // 5. fsExpertDisk: resumable ingest + concurrent deduped positional reads.
+    const tmp = mkdtempSync(join(tmpdir(), 'cc-expert-disk-'));
+    try {
+        const disk = fsExpertDisk(tmp);
+        const recBytes = 4096, nExp = 4, total = recBytes * nExp;
+        const payload = new Uint8Array(total);
+        for (let e = 0; e < nExp; e++) payload.fill(e + 1, e * recBytes, (e + 1) * recBytes);
+        const desc = { file: 'block_00.experts.bin', experts: nExp, record_bytes: recBytes, size: total, slices: [] };
+        const man = { model: 'test/moe', dtype: 'q8', n_layer: 1, experts: { block_00: desc } };
+        const layers = new Map([[0, desc]]);
+
+        // Interrupt after first chunk to verify resumability.
+        let calls = 0;
+        const flakySource = async (file, from, size, sink) => {
+            calls++;
+            if (calls === 1) {
+                await sink(0, payload.subarray(0, recBytes));
+                throw new Error('simulated drop');
+            }
+            for (let at = from; at < size; at += recBytes) {
+                await sink(at, payload.subarray(at, Math.min(size, at + recBytes)));
+            }
+        };
+        const st1 = disk.ingestStore('k-test');
+        await rejects('Issue #14: fsExpertDisk propagates interrupted ingest error',
+            ingestExperts({ baseUrl: 'https://x', manifest: man, layers, store: st1, source: flakySource, checkpointBytes: recBytes }),
+            (e) => e.message === 'simulated drop');
+        await st1.done();
+
+        const st2 = disk.ingestStore('k-test');
+        const resIngest = await ingestExperts({
+            baseUrl: 'https://x', manifest: man, layers, store: st2, source: flakySource, checkpointBytes: recBytes,
+        });
+        await st2.done();
+        eq('Issue #14: fsExpertDisk resumes from checkpoint without re-writing',
+            [resIngest.skippedBytes, resIngest.wroteBytes], [recBytes, total - recBytes]);
+
+        const reader = await disk.openReader('k-test');
+        await reader.openLayer(0, desc, 'L000.bin');
+        eq('Issue #14: fsExpertDisk reader.expertBytes matches record_bytes', reader.expertBytes(0), recBytes);
+        const [e2a, e2b, e3] = await Promise.all([reader.read(0, 2), reader.read(0, 2), reader.read(0, 3)]);
+        ok('Issue #14: fsExpertDisk dedupes concurrent reads and returns exact record bytes',
+            e2a === e2b && e2a.length === recBytes && e2a[0] === 3 && e2a[recBytes - 1] === 3
+            && e3[0] === 4 && e3[recBytes - 1] === 4 && reader.stats.reads === 2);
+        reader.close();
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+
+    // 6. cli/bin.js front facade forwards count() and modelBytes() uses claimCostFor() when offloading.
+    const binSrc = readFileSync('cli/bin.js', 'utf8');
+    ok('Issue #14: cli/bin.js front forwards count()', binSrc.includes('count: (req) => session.cluster.count(req)'));
+    ok('Issue #14: cli/bin.js modelBytes() uses engine.claimCostFor() when offloading',
+        binSrc.includes('session.engine.claimCostFor?.(session.experts)'));
+    const { engine: engCount } = fakeEngine(['ok']);
+    const realCluster = makeCluster({ engine: engCount, template: qwen, info: { id: 'm', model: 'm', ctx: 16384, gpus: 1, ready: true }, count });
+    const frontFacade = {
+        get info() { return realCluster.info; },
+        get lending() { return null; },
+        chat: (req) => realCluster.chat(req),
+        count: (req) => realCluster.count(req),
+    };
+    const tapSrv = await listen(frontFacade, {
+        port: 0, host: '127.0.0.1',
+        onChat: () => ({ event() {}, fail() {}, close() {} }),
+    });
+    try {
+        const res = await fetch(`http://127.0.0.1:${tapSrv.address().port}/v1/messages/count_tokens`, {
+            method: 'POST',
+            headers: { authorization: `Bearer ${tapSrv.token}`, 'content-type': 'application/json' },
+            body: JSON.stringify({ model: 'm', messages: [{ role: 'user', text: 'hi', content: 'hi' }] }),
+        });
+        const body = await res.json();
+        ok('Issue #14: POST /v1/messages/count_tokens succeeds through front facade + onChat tap',
+            res.status === 200 && typeof body.input_tokens === 'number' && body.input_tokens > 0, JSON.stringify(body));
+    } finally {
+        tapSrv.close();
+    }
+}
+
+console.log('\nBucket 12 — Issue #31: Local HTTP Bridge CSRF, DNS Rebinding, and Bearer Auth');
+{
+    const http = await import('node:http');
+    const { mkdtempSync, rmSync, statSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { claudeEnv } = await import('../cli/harnesses/claude-code.js');
+    const { mergeConfig } = await import('../cli/harnesses/opencode.js');
+    const { saveBridgeToken, readBridgeToken, clearBridgeToken, ensureBridgeToken } = await import('../cli/config.js');
+
+    const stubCluster = {
+        info: { id: 'qwen3.5-4b', model: 'Qwen/Qwen3.5-4B', ctx: 16384, gpus: 1, ready: true },
+        async *chat() {
+            yield { type: 'start' };
+            yield { type: 'text', text: 'ok' };
+            yield { type: 'end', stop: 'end', usage: { input: 5, output: 1, cached: 0 } };
+        },
+        count: async () => 5,
+    };
+    const srv = await listen(stubCluster, { port: 0, host: '127.0.0.1' });
+    const port = srv.address().port;
+    const base = `http://127.0.0.1:${port}`;
+    const rawReq = (opts, body = null) => new Promise((resolve, reject) => {
+        const req = http.request({ host: '127.0.0.1', port, ...opts }, (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString() }));
+        });
+        req.on('error', reject);
+        if (body != null) req.write(body);
+        req.end();
+    });
+    try {
+        ok('Issue #31: listen() mints a random per-session token', typeof srv.token === 'string' && srv.token.length >= 24);
+        const unauth = await fetch(`${base}/v1/models`);
+        eq('Issue #31: unauthenticated /v1/models is 401', unauth.status, 401);
+        eq('Issue #31: unauthenticated /clusterchat is 401', (await fetch(`${base}/clusterchat`)).status, 401);
+        eq('Issue #31: wrong bearer token is 401', (await fetch(`${base}/v1/models`, {
+            headers: { authorization: 'Bearer wrong-token' },
+        })).status, 401);
+        eq('Issue #31: x-api-key auth succeeds', (await fetch(`${base}/v1/models`, {
+            headers: { 'x-api-key': srv.token },
+        })).status, 200);
+
+        const csrfTextPlain = await fetch(`${base}/v1/chat/completions`, {
+            method: 'POST',
+            headers: { authorization: `Bearer ${srv.token}`, 'content-type': 'text/plain' },
+            body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }),
+        });
+        eq('Issue #31: POST with text/plain Content-Type is rejected (415)', csrfTextPlain.status, 415);
+
+        const charsetJson = await fetch(`${base}/v1/chat/completions`, {
+            method: 'POST',
+            headers: { authorization: `Bearer ${srv.token}`, 'content-type': 'application/json; charset=utf-8' },
+            body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }),
+        });
+        eq('Issue #31: POST with application/json; charset=utf-8 succeeds', charsetJson.status, 200);
+
+        const withOrigin = await rawReq({
+            method: 'POST', path: '/v1/messages',
+            headers: {
+                host: `127.0.0.1:${port}`,
+                origin: 'https://evil.example',
+                authorization: `Bearer ${srv.token}`,
+                'content-type': 'application/json',
+            },
+        }, JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }));
+        eq('Issue #31: request with browser Origin header is rejected (403)', withOrigin.status, 403);
+
+        const rebind = await rawReq({
+            method: 'GET', path: '/clusterchat',
+            headers: { host: `evil.example:${port}`, authorization: `Bearer ${srv.token}` },
+        });
+        eq('Issue #31: DNS rebinding Host header is rejected (403)', rebind.status, 403);
+
+        const wrongPortHost = await rawReq({
+            method: 'GET', path: '/clusterchat',
+            headers: { host: '127.0.0.1:9999', authorization: `Bearer ${srv.token}` },
+        });
+        eq('Issue #31: mismatched Host port is rejected (403)', wrongPortHost.status, 403);
+
+        // Token propagation to claudeEnv and opencode.json, plus 0600 token storage.
+        eq('Issue #31: claudeEnv carries session bearer token',
+            claudeEnv(base, stubCluster.info, srv.token).ANTHROPIC_AUTH_TOKEN, srv.token);
+        eq('Issue #31: opencode mergeConfig writes apiKey token',
+            mergeConfig(null, base, stubCluster.info, srv.token).json.provider.clusterchat.options.apiKey, srv.token);
+
+        const cfgTmp = mkdtempSync(join(tmpdir(), 'cc-tok-'));
+        try {
+            const stable1 = ensureBridgeToken(cfgTmp);
+            const stable2 = ensureBridgeToken(cfgTmp);
+            ok('Issue #31: ensureBridgeToken creates and reuses a stable per-user token',
+                typeof stable1 === 'string' && stable1.length >= 24 && stable1 === stable2);
+            eq('Issue #31: bridge.token file mode is 0600',
+                statSync(join(cfgTmp, 'bridge.token')).mode & 0o777, 0o600);
+            eq('Issue #31: readBridgeToken falls back to stable per-user token across host aliases',
+                [readBridgeToken('localhost', port, cfgTmp), readBridgeToken('127.0.0.1', port, cfgTmp), readBridgeToken('::1', port, cfgTmp)],
+                [stable1, stable1, stable1]);
+
+            saveBridgeToken('localhost', port, srv.token, cfgTmp);
+            eq('Issue #31: readBridgeToken resolves localhost override from 127.0.0.1 and ::1',
+                [readBridgeToken('127.0.0.1', port, cfgTmp), readBridgeToken('::1', port, cfgTmp)],
+                [srv.token, srv.token]);
+            const tokFiles = (await import('node:fs')).readdirSync(cfgTmp).filter((f) => f.startsWith('bridge-') && f.endsWith('.token'));
+            eq('Issue #31: saved override token file mode is 0600', statSync(join(cfgTmp, tokFiles[0])).mode & 0o777, 0o600);
+            clearBridgeToken('localhost', port, cfgTmp);
+            eq('Issue #31: clearBridgeToken removes override while preserving stable user token',
+                readBridgeToken('127.0.0.1', port, cfgTmp), stable1);
+        } finally {
+            rmSync(cfgTmp, { recursive: true, force: true });
+        }
+    } finally {
+        srv.close();
+    }
+}
+
+console.log('\nBucket 12 — Issue #35: llama3/transcript templates, --no-bridge, and Qwen parser fixes');
+{
+    const { templates } = await import('../cli/plugins.js');
+    const { resolveTemplate } = await import('../cli/join.js');
+    const { wrapTurn } = await import('../web/prompt.js');
+    const llama3 = templates.find((t) => t.format === 'llama3');
+    const transcript = templates.find((t) => t.format === 'transcript');
+
+    ok('Issue #35: plugins.js registers llama3 and transcript templates', !!llama3 && !!transcript);
+    eq('Issue #35: llama3 first turn matches web/prompt.js',
+        llama3.render([{ role: 'user', text: 'hello' }], { system: 'Be brief.' }),
+        wrapTurn('llama3', 'hello', { first: true, system: 'Be brief.' }));
+    eq('Issue #35: llama3 continuation closes prior assistant turn',
+        llama3.render([{ role: 'user', text: 'next' }], { first: false }),
+        wrapTurn('llama3', 'next', { first: false }));
+    eq('Issue #35: transcript first turn matches web/prompt.js',
+        transcript.render([{ role: 'user', text: 'hello' }]),
+        wrapTurn('transcript', 'hello', { first: true }));
+    eq('Issue #35: transcript continuation matches web/prompt.js',
+        transcript.render([{ role: 'user', text: 'next' }], { first: false }),
+        wrapTurn('transcript', 'next', { first: false }));
+    eq('Issue #35: transcript omits special-token open', transcript.open, undefined);
+
+    eq('Issue #35: resolveTemplate resolves llama3', resolveTemplate({ model: 'm', chat_format: 'llama3' }).format, 'llama3');
+    eq('Issue #35: resolveTemplate maps null chat_format to transcript',
+        resolveTemplate({ model: 'base', chat_format: null }).format, 'transcript');
+    eq('Issue #35: resolveTemplate maps custom unknown HF format to transcript',
+        resolveTemplate({ model: 'custom', chat_format: 'custom_jinja' }).format, 'transcript');
+    eq('Issue #35: resolveTemplate skips template check when bridge is false (--no-bridge)',
+        resolveTemplate({ model: 'any', chat_format: 'unsupported' }, { bridge: false, known: [] }), null);
+
+    // Tool-free reply mentioning <tool_call> is never truncated or parsed into calls.
+    const noTools = qwen.parser([]);
+    const rawMention = 'Example: <tool_call>\n<function=read>\n<parameter=path>\na.js\n</parameter>\n</function>\n</tool_call> done.';
+    let streamed = '';
+    for (let i = 1; i <= rawMention.length; i++) streamed += noTools.feed(rawMention.slice(0, i));
+    const endNoTools = noTools.end();
+    eq('Issue #35: qwen.parser([]) preserves literal <tool_call> text without calls',
+        [streamed + endNoTools.text, endNoTools.calls], [rawMention, []]);
+
+    // Parameter values containing literal </parameter>, </function>, and nested <tool_call>.
+    const WRITE = {
+        name: 'write_file',
+        schema: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } } },
+    };
+    const trickyContent = "const re = /<parameter=([^>]+)>([\\s\\S]*?)<\\/parameter>/g;\n"
+        + "const ex = '<tool_call>\\n<function=example>\\n<parameter=a>\\n1\\n</parameter>\\n</function>\\n</tool_call>';\n"
+        + '</parameter>';
+    const wp = qwen.parser([WRITE]);
+    wp.feed(`Updating file.\n\n<tool_call>\n<function=write_file>\n<parameter=path>\nqwen.js\n</parameter>\n`
+        + `<parameter=content>\n${trickyContent}\n</parameter>\n</function>\n</tool_call>`);
+    eq('Issue #35: parameter containing </parameter>, </function>, and nested <tool_call> is not truncated',
+        wp.end().calls, [{ name: 'write_file', args: { path: 'qwen.js', content: trickyContent } }]);
+
+    // Prose mentioning <tool_call> before a real tool call preserves prose and parses the call.
+    const proseThenCall = qwen.parser([READ]);
+    const ptcFed = proseThenCall.feed('Note: avoid <tool_call> in prose.\n\n<tool_call>\n<function=read>\n<parameter=path>\nb.js\n</parameter>\n</function>\n</tool_call>');
+    const ptcEnd = proseThenCall.end();
+    eq('Issue #35: prose mentioning <tool_call> before real call is preserved',
+        [ptcFed + ptcEnd.text, ptcEnd.calls], ['Note: avoid <tool_call> in prose.', [{ name: 'read', args: { path: 'b.js' } }]]);
+
+    // Prose mentioning <tool_call> with no actual call (even with tools enabled) is not truncated.
+    const proseOnly = qwen.parser([READ]);
+    const poFed = proseOnly.feed('Use <tool_call> syntax when calling tools.');
+    const poEnd = proseOnly.end();
+    eq('Issue #35: prose mentioning <tool_call> with no call flushes full text',
+        [poFed + poEnd.text, poEnd.calls], ['Use <tool_call> syntax when calling tools.', []]);
+
+    // Multiple tool calls in a single reply.
+    const multi = qwen.parser([READ]);
+    multi.feed('<tool_call>\n<function=read>\n<parameter=path>\na.js\n</parameter>\n</function>\n</tool_call>\n'
+        + '<tool_call>\n<function=read>\n<parameter=path>\nb.js\n</parameter>\n</function>\n</tool_call>');
+    eq('Issue #35: multiple tool calls parse cleanly',
+        multi.end().calls, [{ name: 'read', args: { path: 'a.js' } }, { name: 'read', args: { path: 'b.js' } }]);
+
+    // Schema-straying model outputs must still emit calls/args cleanly (never drop or splice XML).
+    {
+        const BASH = { name: 'bash', schema: { type: 'object', properties: { command: { type: 'string' } } } };
+
+        const unknownTool = qwen.parser([READ]);
+        unknownTool.feed('<tool_call>\n<function=mystery>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>');
+        eq('Issue #35: undeclared tool name is still emitted as a call',
+            unknownTool.end().calls, [{ name: 'mystery', args: { x: '1' } }]);
+
+        const extraMid = qwen.parser([WRITE]);
+        extraMid.feed('<tool_call>\n<function=write_file>\n<parameter=path>\na.txt\n</parameter>\n'
+            + '<parameter=file_text>\nhello\n</parameter>\n<parameter=content>\nworld\n</parameter>\n</function>\n</tool_call>');
+        eq('Issue #35: undeclared parameter between declared params is kept separate, not spliced',
+            extraMid.end().calls, [{ name: 'write_file', args: { path: 'a.txt', file_text: 'hello', content: 'world' } }]);
+
+        const extraLast = qwen.parser([BASH]);
+        extraLast.feed('<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n'
+            + '<parameter=description>\nlist\n</parameter>\n</function>\n</tool_call>');
+        eq('Issue #35: undeclared trailing parameter is kept separate, not spliced into command',
+            extraLast.end().calls, [{ name: 'bash', args: { command: 'ls', description: 'list' } }]);
+
+        const knownThenUnknown = qwen.parser([READ]);
+        knownThenUnknown.feed('<tool_call>\n<function=read>\n<parameter=path>\na.js\n</parameter>\n</function>\n</tool_call>\n'
+            + '<tool_call>\n<function=mystery>\n<parameter=k>\nv\n</parameter>\n</function>\n</tool_call>');
+        eq('Issue #35: known call followed by unknown-tool call emits both calls',
+            knownThenUnknown.end().calls,
+            [{ name: 'read', args: { path: 'a.js' } }, { name: 'mystery', args: { k: 'v' } }]);
+
+        const trailingText = qwen.parser([READ]);
+        const ttFed = trailingText.feed('Checking.\n\n<tool_call>\n<function=read>\n<parameter=path>\na.js\n</parameter>\n</function>\n</tool_call>\nDone.');
+        const ttEnd = trailingText.end();
+        eq('Issue #35: text after </tool_call> does not prevent call parsing',
+            [ttFed + ttEnd.text, ttEnd.calls], ['Checking.', [{ name: 'read', args: { path: 'a.js' } }]]);
+
+        const unbalancedOpen = qwen.parser([WRITE]);
+        unbalancedOpen.feed('<tool_call>\n<function=write_file>\n<parameter=content>\nconst s = "<parameter=foo>";\n</parameter>\n'
+            + '<parameter=path>\nx.js\n</parameter>\n</function>\n</tool_call>');
+        eq('Issue #35: unbalanced literal <parameter=...> in value disambiguates via next declared param',
+            unbalancedOpen.end().calls, [{ name: 'write_file', args: { content: 'const s = "<parameter=foo>";', path: 'x.js' } }]);
+    }
+
+    // Union types and anyOf string preservation in typed().
+    const UNION = {
+        name: 'cfg',
+        schema: {
+            type: 'object',
+            properties: {
+                s_union: { type: ['string', 'null'] },
+                s_bool: { type: ['string', 'null'] },
+                s_anyof: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+                n_anyof: { anyOf: [{ type: 'integer' }, { type: 'null' }] },
+                n_null: { anyOf: [{ type: 'integer' }, { type: 'null' }] },
+            },
+        },
+    };
+    const up = qwen.parser([UNION]);
+    up.feed('<tool_call>\n<function=cfg>\n'
+        + '<parameter=s_union>\n123\n</parameter>\n'
+        + '<parameter=s_bool>\ntrue\n</parameter>\n'
+        + '<parameter=s_anyof>\n{"k": 1}\n</parameter>\n'
+        + '<parameter=n_anyof>\n42\n</parameter>\n'
+        + '<parameter=n_null>\nNone\n</parameter>\n'
+        + '</function>\n</tool_call>');
+    eq('Issue #35: union and anyOf string parameters are not coerced via JSON.parse',
+        up.end().calls[0].args,
+        { s_union: '123', s_bool: 'true', s_anyof: '{"k": 1}', n_anyof: 42, n_null: null });
+}
+
+console.log('\nBucket 12 — Issue #48: Queue deadlock, pre-aborted signals, malformed URL, and heartbeat safety');
+{
+    const net = await import('node:net');
+    const { EventEmitter } = await import('node:events');
+    const openai = (await import('../cli/protocols/openai.js')).default;
+    const anthropic = (await import('../cli/protocols/anthropic.js')).default;
+    const { heartbeat } = await import('../cli/http.js');
+
+    // 1. Post-events.next() throw in startSse() must call events.return(), releasing queue & seat.
+    for (const [label, handler, body] of [
+        ['openai', openai.routes['POST /v1/chat/completions'], { stream: true, messages: [{ role: 'user', content: 'hi' }] }],
+        ['anthropic', anthropic.routes['POST /v1/messages'], { stream: true, messages: [{ role: 'user', content: 'hi' }] }],
+    ]) {
+        const { engine } = fakeEngine(['second reply']);
+        const cluster = makeCluster({ engine, template: qwen, info: { id: 'm', model: 'm' }, count });
+        const brokenRes = Object.assign(new EventEmitter(), {
+            destroyed: false, writableEnded: false, writableFinished: false,
+            writeHead() { throw new Error('socket reset before SSE'); },
+            write() {}, end() {},
+        });
+        await rejects(`Issue #48: ${label} propagates startSse throw`,
+            handler({}, brokenRes, cluster, body), (e) => e.message === 'socket reset before SSE');
+        eq(`Issue #48: ${label} releases seat after startSse throw`, engine.net.seats, 0);
+        const followUp = await run(cluster, { messages: [{ role: 'user', text: 'after crash' }] });
+        eq(`Issue #48: ${label} serial queue is not deadlocked`, textOf(followUp), 'second reply');
+
+        // Empty chat() generator (first.done) must throw instead of hanging without response.
+        const emptyCluster = { info: { id: 'm', model: 'm' }, async *chat() {} };
+        const okRes = Object.assign(new EventEmitter(), {
+            destroyed: false, writableEnded: false, writableFinished: false,
+            writeHead() {}, write() {}, end() {},
+        });
+        await rejects(`Issue #48: ${label} throws when chat() ends before start`,
+            handler({}, okRes, emptyCluster, body), (e) => /before yielding start/.test(e.message));
+    }
+
+    // OpenAI streaming still sends [DONE] after a mid-stream error chunk.
+    {
+        const chunks = [];
+        const errCluster = {
+            info: { id: 'm', model: 'm' },
+            async *chat() {
+                yield { type: 'start' };
+                throw new Error('mid-stream boom');
+            },
+        };
+        const res = Object.assign(new EventEmitter(), {
+            destroyed: false, writableEnded: false, writableFinished: false,
+            writeHead() {},
+            write(s) { chunks.push(s); },
+            end() { this.writableEnded = true; },
+        });
+        await openai.routes['POST /v1/chat/completions']({}, res, errCluster, {
+            stream: true, messages: [{ role: 'user', content: 'hi' }],
+        });
+        ok('Issue #48: openai stream writes error chunk and [DONE]',
+            chunks.some((c) => c.includes('mid-stream boom')) && chunks.at(-1) === 'data: [DONE]\n\n',
+            JSON.stringify(chunks));
+    }
+
+    // 2. Pre-aborted signal and abort while waiting in seat() abort immediately without running prefill.
+    {
+        let genCalls = 0;
+        const { engine } = fakeEngine(['should never run']);
+        const origGen = engine.generate.bind(engine);
+        engine.generate = async function* (...a) { genCalls++; yield* origGen(...a); };
+        const cluster = makeCluster({ engine, template: qwen, info: { id: 'm', model: 'm' }, count });
+
+        const pre = new AbortController();
+        pre.abort();
+        await rejects('Issue #48: pre-aborted signal rejects before turn',
+            run(cluster, { messages: [{ role: 'user', text: 'hi' }], signal: pre.signal }),
+            (e) => e.kind === 'invalid');
+        eq('Issue #48: pre-aborted signal never invokes generate() and leaves 0 seats', [genCalls, engine.net.seats], [0, 0]);
+
+        // Abort while waiting for a busy seat — must reject immediately, not wait 2000ms.
+        engine.net.seat = async () => ({ ok: false, max: 1 });
+        const waitAc = new AbortController();
+        setTimeout(() => waitAc.abort(), 30);
+        const t0 = Date.now();
+        await rejects('Issue #48: aborting during seat() wait rejects promptly',
+            run(cluster, { messages: [{ role: 'user', text: 'hi' }], signal: waitAc.signal }),
+            (e) => e.kind === 'invalid');
+        const elapsed = Date.now() - t0;
+        ok('Issue #48: seat() abort wakes timer immediately (< 500ms)', elapsed < 500, `${elapsed}ms`);
+
+        // Abort that fires while net.seat() is resolving unseats and skips turn().
+        const midAc = new AbortController();
+        engine.net.seat = async () => { engine.net.seats++; midAc.abort(); return { ok: true }; };
+        await rejects('Issue #48: abort during net.seat() rejects before turn()',
+            run(cluster, { messages: [{ role: 'user', text: 'hi' }], signal: midAc.signal }),
+            (e) => e.kind === 'invalid');
+        eq('Issue #48: abort during net.seat() unseats and skips generate()', [genCalls, engine.net.seats], [0, 0]);
+    }
+
+    // 3. Malformed req.url returns HTTP 400 without crashing the bridge server.
+    {
+        const stub = { info: { id: 'm', model: 'm', ctx: 4096, gpus: 1, ready: true }, async *chat() {}, count: async () => 1 };
+        const srv = await listen(stub, { port: 0, host: '127.0.0.1' });
+        const port = srv.address().port;
+        try {
+            const rawResp = await new Promise((resolve, reject) => {
+                const sock = net.connect(port, '127.0.0.1', () => {
+                    sock.write(`GET http://[::1 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`);
+                });
+                let data = '';
+                sock.on('data', (d) => { data += d.toString(); });
+                sock.on('end', () => resolve(data));
+                sock.on('error', reject);
+            });
+            ok('Issue #48: malformed req.url returns HTTP 400 without crashing',
+                rawResp.startsWith('HTTP/1.1 400 '), rawResp.split('\r\n')[0]);
+            const after = await fetch(`http://127.0.0.1:${port}/clusterchat`, {
+                headers: { authorization: `Bearer ${srv.token}` },
+            });
+            eq('Issue #48: server remains healthy after malformed req.url', after.status, 200);
+        } finally {
+            srv.close();
+        }
+    }
+
+    // 4. heartbeat() handles destroyed/ended/throwing responses without uncaught exceptions.
+    {
+        let writes = 0;
+        const fakeRes = Object.assign(new EventEmitter(), {
+            writableEnded: false, destroyed: false,
+            write() { writes++; throw new Error('ERR_STREAM_WRITE_AFTER_END'); },
+        });
+        const stop = heartbeat(fakeRes, ': ping\n\n', 10);
+        await new Promise((r) => setTimeout(r, 45));
+        stop();
+        eq('Issue #48: heartbeat catches synchronous write throw and stops itself after 1 tick', writes, 1);
+
+        let endedWrites = 0;
+        const endedRes = Object.assign(new EventEmitter(), {
+            writableEnded: true, destroyed: false,
+            write() { endedWrites++; },
+        });
+        const stop2 = heartbeat(endedRes, ': ping\n\n', 10);
+        await new Promise((r) => setTimeout(r, 35));
+        stop2();
+        eq('Issue #48: heartbeat skips writes when response is already ended', endedWrites, 0);
     }
 }
 

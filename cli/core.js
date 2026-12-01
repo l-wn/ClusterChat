@@ -109,6 +109,7 @@ export function makeCluster({ engine, template, info, sampling = {}, count: toke
             const plan = await prepare(req);
             await seat(req.signal);
             try {
+                if (req.signal?.aborted) throw new ApiError('invalid', 'the client went away');
                 yield { type: 'start', tokens: plan.fresh, cached: plan.cached };
                 yield* turn(req, plan);
             } finally { net.unseat(); }
@@ -119,12 +120,22 @@ export function makeCluster({ engine, template, info, sampling = {}, count: toke
 
     async function seat(signal) {
         for (const t0 = Date.now(); ;) {
+            if (signal?.aborted) throw new ApiError('invalid', 'the client went away');
             const s = await net.seat();
             if (s.ok) return;
-            if (signal?.aborted || Date.now() - t0 > SEAT_WAIT_MS) {
+            if (signal?.aborted) throw new ApiError('invalid', 'the client went away');
+            if (Date.now() - t0 > SEAT_WAIT_MS) {
                 throw new ApiError('busy', `the cluster is busy: ${s.max} replies already running`);
             }
-            await new Promise((r) => setTimeout(r, SEAT_RETRY_MS));
+            await new Promise((resolve) => {
+                if (signal?.aborted) return resolve();
+                const onAbort = () => { clearTimeout(t); resolve(); };
+                const t = setTimeout(() => {
+                    signal?.removeEventListener('abort', onAbort);
+                    resolve();
+                }, SEAT_RETRY_MS);
+                signal?.addEventListener('abort', onAbort, { once: true });
+            });
         }
     }
 
@@ -206,6 +217,7 @@ export function makeCluster({ engine, template, info, sampling = {}, count: toke
     }
 
     async function* turn(req, { tools, key, msgs, hit, prompt, parts }) {
+        if (req.signal?.aborted) throw new ApiError('invalid', 'the client went away');
         let entry;
         if (hit) {
             entry = hit.entry;

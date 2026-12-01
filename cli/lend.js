@@ -14,7 +14,8 @@ const GB = 2 ** 30;
 // `log(text, { error })` writes a line. `onChange()` asks for a redraw.
 // `downloads` is cache.js's { hit, fetched } counts, to say where the weights came from.
 // `onLit()` is called the moment lending begins, for the box's light-up.
-export function makeLender(engine, { log = () => {}, onChange = () => {}, downloads = null, onLit = () => {} } = {}) {
+export function makeLender(engine, { log = () => {}, onChange = () => {}, downloads = null,
+                                     onLit = () => {}, experts = null } = {}) {
     // off -> starting -> lending | failed. `progress` is the last progress
     // text while starting (shown pinned, not logged: there are many).
     // `rates` is the last minute of tok/s samples, for the sparkline.
@@ -81,7 +82,7 @@ export function makeLender(engine, { log = () => {}, onChange = () => {}, downlo
             state.progress = 'checking this GPU…';
             onChange();
             const before = downloads && { ...downloads };
-            const r = await engine.serve({});
+            const r = await engine.serve(experts ? { experts } : {});
             if (r.role !== 'worker') {
                 state.phase = 'failed';
                 state.note = r.cause?.message ?? r.note;

@@ -214,7 +214,13 @@ export async function cacheSize() {
             bytes += (await stat(join(DIR, 'hf', key, n)).catch(() => null))?.size ?? 0;
         }
     }
-    return { bytes, files: names.filter((n) => n !== 'hf' && !/\.(json|etag)$/.test(n)).length, models };
+    // Offloaded MoE expert copies (cli/expert-disk.js).
+    for (const key of await readdir(join(DIR, 'experts')).catch(() => [])) {
+        for (const n of await readdir(join(DIR, 'experts', key)).catch(() => [])) {
+            bytes += (await stat(join(DIR, 'experts', key, n)).catch(() => null))?.size ?? 0;
+        }
+    }
+    return { bytes, files: names.filter((n) => n !== 'hf' && n !== 'experts' && !/\.(json|etag)$/.test(n)).length, models };
 }
 
 export const clearCache = () => rm(DIR, { recursive: true, force: true });

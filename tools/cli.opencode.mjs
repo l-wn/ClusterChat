@@ -22,6 +22,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startFleet, parseArgs } from './cli.fleet.mjs';
 import { readLog, rows, table } from './cli.report.mjs';
+import { readBridgeToken } from '../cli/config.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
@@ -141,7 +142,12 @@ async function main() {
     // tunnel). Their request logs stay with them.
     const fleet = args.ports ? await (async () => {
         const ports = String(args.ports).split(',').map(Number);
-        const infos = await Promise.all(ports.map((p) => fetch(`http://127.0.0.1:${p}/clusterchat`).then((r) => r.json())));
+        const infos = await Promise.all(ports.map((p) => {
+            const token = process.env.CLUSTERCHAT_TOKEN || readBridgeToken('127.0.0.1', p);
+            return fetch(`http://127.0.0.1:${p}/clusterchat`, {
+                headers: token ? { authorization: `Bearer ${token}` } : {},
+            }).then((r) => r.json());
+        }));
         return { infos, ports, stop: async () => {} };
     })() : await startFleet({ target: args._[0], server: args.server ?? null, n: shared ? 1 : Math.max(...levels),
         base: Number(args.port ?? 4750), log: reqLog, tag: () => ({ run, ctx }) });
