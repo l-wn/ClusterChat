@@ -8,13 +8,16 @@
 // Both work by wrapping fetch, so web/ code needs no changes.
 
 import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
 import { mkdir, open, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 export const DIR = join(process.env.XDG_CACHE_HOME ?? join(homedir(), '.cache'), 'clusterchat');
 const TOKENIZER = /\/tokenizer\/tokenizer\.json$/;
-const WEIGHTS = /\/[^/?#]+\.bin$/;
+// Weight files (.bin), excluding ple.bin which is served via random row ranges
+// and cached in memory by web/ple.js's LRU (or read locally via --ple).
+const WEIGHTS = /\/(?!ple\.bin$)[^/?#]+\.bin$/;
 
 const key = (href) => join(DIR, createHash('sha256').update(href).digest('hex').slice(0, 32));
 const hrefOf = (url) => typeof url === 'string' ? url : url.href ?? url.url;
@@ -82,27 +85,65 @@ async function readAt(file, at, length) {
     } catch { return null; } finally { await fh?.close().catch(() => {}); }
 }
 
-export function cacheWeights() {
+export function cacheWeights({ openFile = open } = {}) {
     const counts = { hit: 0, fetched: 0 };
     const fetch = globalThis.fetch;
     // Per URL, once per run: the meta if the cached copy is still the
-    // server's file, else null (and the copy is dropped).
+    // server's file, else null (and the copy is dropped only on confirmed mismatch).
     const checked = new Map();
     // Per URL, meta writes in order, so two ranges finishing together cannot
     // lose one another.
     const saving = new Map();
+    // Per URL, file creation/invalidation serialized so concurrent misses never
+    // race and never truncate one another.
+    const creating = new Map();
+    // Per URL, count of active write streams so invalidation never unlinks an
+    // actively written cache file.
+    const active = new Map();
+
+    const openForWrite = (href, file) => {
+        const prev = creating.get(href) ?? Promise.resolve();
+        const task = prev.then(async () => {
+            await mkdir(DIR, { recursive: true });
+            return openFile(file, constants.O_CREAT | constants.O_RDWR);
+        });
+        creating.set(href, task.then(() => {}, () => {}));
+        return task;
+    };
 
     const readMeta = (file) => readFile(`${file}.json`, 'utf8').then(JSON.parse, () => null);
     const check = (href, file) => {
-        if (!checked.has(href)) checked.set(href, (async () => {
-            const meta = await readMeta(file);
-            if (!meta) return null;
-            const head = await fetch(href, { method: 'HEAD' }).catch(() => null);
-            if (head?.ok && head.headers.get('etag') === meta.etag) return meta;
-            await rm(file, { force: true });
-            await rm(`${file}.json`, { force: true });
-            return null;
-        })());
+        if (!checked.has(href)) {
+            const p = (async () => {
+                const meta = await readMeta(file);
+                if (!meta) return null;
+                const head = await fetch(href, { method: 'HEAD' }).catch(() => null);
+                if (!head || head.status >= 500 || head.status === 429) {
+                    if (checked.get(href) === p) checked.delete(href);
+                    return null;
+                }
+                if (!head.ok) return null;
+                const etag = head.headers.get('etag');
+                if (!etag) return null;
+                if (etag === meta.etag) return meta;
+                if ((active.get(href) ?? 0) > 0) {
+                    if (checked.get(href) === p) checked.delete(href);
+                    return null;
+                }
+                const prev = creating.get(href) ?? Promise.resolve();
+                const wipe = prev.then(async () => {
+                    if ((active.get(href) ?? 0) > 0) return;
+                    await (saving.get(href) ?? Promise.resolve());
+                    if ((active.get(href) ?? 0) > 0) return;
+                    await rm(file, { force: true });
+                    await rm(`${file}.json`, { force: true });
+                });
+                creating.set(href, wipe.then(() => {}, () => {}));
+                await wipe;
+                return null;
+            })();
+            checked.set(href, p);
+        }
         return checked.get(href);
     };
     const record = (href, file, etag, total, range) => {
@@ -154,11 +195,30 @@ export function cacheWeights() {
 
         // Pass every chunk on at once and write it behind, in order. A
         // failed write ends the caching of this response, never the response.
-        let fh = null, failed = false, written = 0, writes = Promise.resolve();
+        let fh = null, failed = false, written = 0, writes = Promise.resolve(), released = false;
+        active.set(href, (active.get(href) ?? 0) + 1);
+        const closeHandle = async () => {
+            await writes;
+            const h = fh;
+            fh = null;
+            await h?.close().catch((err) => console.warn('cache close:', err));
+        };
+        const release = async () => {
+            if (released) return;
+            released = true;
+            try {
+                await closeHandle();
+            } finally {
+                const n = (active.get(href) ?? 1) - 1;
+                if (n <= 0) active.delete(href); else active.set(href, n);
+            }
+        };
         try {
-            await mkdir(DIR, { recursive: true });
-            fh = await open(file, 'r+').catch(() => open(file, 'w+'));
-        } catch { failed = true; }
+            fh = await openForWrite(href, file);
+        } catch {
+            failed = true;
+            await release();
+        }
         const reader = res.body.getReader();
         const body = new ReadableStream({
             async pull(ctl) {
@@ -168,16 +228,18 @@ export function cacheWeights() {
                 } catch (err) {
                     // The loader gave up on this request (its watchdog, or an abort).
                     failed = true;
-                    await writes;
-                    await fh?.close().catch(() => {});
+                    await release();
                     throw err;
                 }
                 if (done) {
-                    // Recorded before the end is passed on, so a request made
-                    // as soon as this one finishes already finds it.
-                    await writes;
-                    await fh?.close().catch(() => {});
-                    if (!failed && written > 0) await record(href, file, etag, total, [start, start + written - 1]);
+                    // Close handle and record metadata while this URL is still marked
+                    // active, so an ETag wipe cannot unlink the file between them.
+                    try {
+                        await closeHandle();
+                        if (!failed && written > 0) await record(href, file, etag, total, [start, start + written - 1]);
+                    } finally {
+                        await release();
+                    }
                     ctl.close();
                     return;
                 }
@@ -192,8 +254,7 @@ export function cacheWeights() {
             async cancel(reason) {
                 failed = true;
                 await reader.cancel(reason).catch(() => {});
-                await writes;
-                await fh?.close().catch(() => {});
+                await release();
             },
         });
         return new Response(body, { status: res.status, headers: res.headers });

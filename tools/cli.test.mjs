@@ -1165,5 +1165,188 @@ console.log('\nBucket 12 — Issue #48: Queue deadlock, pre-aborted signals, mal
     }
 }
 
+console.log('\nIssue #30 & #34: shell quoting, Windows claude launcher, and ANSI clipping safety');
+{
+    const { spawnSync } = await import('node:child_process');
+    const claudeMod = await import('../cli/harnesses/claude-code.js');
+    const { shellQuote, resolveClaudeSpawn } = claudeMod;
+    const claudeHarness = claudeMod.default;
+    const { fit } = await import('../cli/ui.js');
+    const { clip, visible, stripUnsafe, stripControl, statusLine, clusterSection, machineSection, promptBox } = await import('../cli/screen.js');
+
+    // 1. Issue #30: POSIX shellQuote and claude-code setup() prevent command injection.
+    {
+        const evilModel = "evil'; echo PWNED; $(touch /tmp/pwn) `id` | $HOME";
+        const evilToken = "tok'$(id)";
+        const cmd = claudeHarness.setup('http://127.0.0.1:4747', { id: evilModel }, evilToken);
+        ok('Issue #30: claude-code setup() wraps all env values in POSIX single quotes',
+            cmd.includes(`ANTHROPIC_MODEL=${shellQuote(evilModel)}`)
+            && cmd.includes(`ANTHROPIC_AUTH_TOKEN=${shellQuote(evilToken)}`)
+            && cmd.includes("ANTHROPIC_BASE_URL='http://127.0.0.1:4747'"));
+
+        // Execute the generated env prefix in /bin/sh (replacing `claude` with a print helper)
+        // to prove metacharacters and embedded single quotes never execute.
+        const testCmd = cmd.replace(/ claude$/, ' sh -c \'printf "%s\\n%s" "$ANTHROPIC_MODEL" "$ANTHROPIC_AUTH_TOKEN"\'');
+        const res = spawnSync('/bin/sh', ['-c', testCmd], { encoding: 'utf8' });
+        eq('Issue #30: /bin/sh evaluates claude-code setup() without shell execution',
+            [res.status, res.stdout], [0, `${evilModel}\n${evilToken}`]);
+
+        // Verify web/peer.js shell-quotes the copy-command invite URL.
+        const peerSrc = readFileSync('web/peer.js', 'utf8');
+        ok('Issue #30: web/peer.js POSIX-quotes inviteUrl in shareCard copy command',
+            peerSrc.includes("shellQuote(inviteUrl(") && !peerSrc.includes("connect '${inviteUrl("));
+    }
+
+    // 2. Issue #30: resolveClaudeSpawn avoids shell: true on Windows.
+    {
+        const posixSpec = resolveClaudeSpawn(['--print', 'hello & world'], { platform: 'linux' });
+        eq('Issue #30: non-Windows spawns claude directly with shell: false',
+            posixSpec, { command: 'claude', args: ['--print', 'hello & world'], options: { shell: false } });
+
+        // Windows native claude.exe on PATH -> direct spawn, shell: false.
+        const exeFiles = new Set(['C:\\Tools\\claude.exe']);
+        const exeSpec = resolveClaudeSpawn(['--prompt', 'a & calc | %PATH%'], {
+            platform: 'win32',
+            env: { PATH: 'C:\\Tools;C:\\Windows', PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+            exists: (p) => exeFiles.has(p),
+        });
+        eq('Issue #30: Windows native claude.exe spawns directly with shell: false',
+            exeSpec, { command: 'C:\\Tools\\claude.exe', args: ['--prompt', 'a & calc | %PATH%'], options: { shell: false } });
+
+        // Windows npm claude.cmd shim -> resolves JS entry point and runs Node directly (no cmd.exe).
+        const npmCmd = 'C:\\Users\\u\\AppData\\Roaming\\npm\\claude.cmd';
+        const npmJs = 'C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js';
+        const npmFiles = new Set([npmCmd, npmJs]);
+        const npmShim = '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js" %*\r\n';
+        const npmSpec = resolveClaudeSpawn(['a & calc', '%COMSPEC%', 'x" & echo pwn'], {
+            platform: 'win32',
+            env: { PATH: 'C:\\Users\\u\\AppData\\Roaming\\npm', PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+            execPath: 'C:\\Program Files\\nodejs\\node.exe',
+            exists: (p) => npmFiles.has(p),
+            readFile: (p) => { if (p === npmCmd) return npmShim; throw new Error('ENOENT'); },
+        });
+        eq('Issue #30: Windows npm claude.cmd unwraps to direct Node spawn with shell: false',
+            npmSpec, {
+                command: 'C:\\Program Files\\nodejs\\node.exe',
+                args: [npmJs, 'a & calc', '%COMSPEC%', 'x" & echo pwn'],
+                options: { shell: false },
+            });
+
+        // Windows npm claude.cmd shim pointing at a native .exe -> unwraps directly to .exe (no cmd.exe).
+        const exeShimCmd = 'C:\\Users\\u\\AppData\\Roaming\\npm\\claude.cmd';
+        const exeShimBin = 'C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe';
+        const exeShimFiles = new Set([exeShimCmd, exeShimBin]);
+        const exeShimText = '@ECHO off\r\n"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe" %*\r\n';
+        const exeShimSpec = resolveClaudeSpawn(['a & calc %PATH%'], {
+            platform: 'win32',
+            env: { PATH: 'C:\\Users\\u\\AppData\\Roaming\\npm', PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+            exists: (p) => exeShimFiles.has(p),
+            readFile: (p) => { if (p === exeShimCmd) return exeShimText; throw new Error('ENOENT'); },
+        });
+        eq('Issue #30: Windows .cmd shim pointing to native claude.exe unwraps directly with shell: false',
+            exeShimSpec, { command: exeShimBin, args: ['a & calc %PATH%'], options: { shell: false } });
+
+        // Windows custom .cmd (non-npm) -> ComSpec /v:off /d /s /c with shell: false, windowsVerbatimArguments,
+        // double-caret batch escaping, and rejection of CR/LF/NUL.
+        const customCmd = 'C:\\Custom\\claude.cmd';
+        const customSpec = resolveClaudeSpawn(['hello & calc | %PATH%'], {
+            platform: 'win32',
+            env: { PATH: 'C:\\Custom', PATHEXT: '.CMD', ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+            exists: (p) => p === customCmd,
+            readFile: () => '@echo off\r\nsome-tool.exe %*\r\n',
+        });
+        ok('Issue #30: Windows custom .cmd uses ComSpec /v:off /d /s /c with shell: false & verbatim escaped args',
+            customSpec.command === 'C:\\Windows\\System32\\cmd.exe'
+            && customSpec.options.shell === false
+            && customSpec.options.windowsVerbatimArguments === true
+            && customSpec.args.slice(0, 4).join(' ') === '/v:off /d /s /c'
+            && customSpec.args[4].includes('^^^&')
+            && customSpec.args[4].includes('^^^|')
+            && customSpec.args[4].includes('^^^%PATH^^^%'),
+            JSON.stringify(customSpec));
+
+        let newlineRejected = false;
+        try {
+            resolveClaudeSpawn(['ok\ncalc'], {
+                platform: 'win32',
+                env: { PATH: 'C:\\Custom', PATHEXT: '.CMD' },
+                exists: (p) => p === customCmd,
+                readFile: () => '@echo off\r\nsome-tool.exe %*\r\n',
+            });
+        } catch { newlineRejected = true; }
+        ok('Issue #30: Windows custom .cmd rejects newline in argument', newlineRejected);
+
+        let notFoundCode = null;
+        try {
+            resolveClaudeSpawn([], { platform: 'win32', env: { PATH: 'C:\\Empty' }, exists: () => false });
+        } catch (err) { notFoundCode = err.code; }
+        eq('Issue #30: Windows missing claude throws ENOENT', notFoundCode, 'ENOENT');
+
+        // Verify cli/bin.js no longer passes shell: process.platform === 'win32'.
+        const binSrc = readFileSync('cli/bin.js', 'utf8');
+        ok('Issue #30: cli/bin.js does not spawn with shell: process.platform === \'win32\'',
+            !binSrc.includes("shell: process.platform === 'win32'") && binSrc.includes('resolveClaudeSpawn('));
+    }
+
+    // 3. Issue #34: fit() and clip() never infinite-loop on non-SGR \x1b and strip unsafe escapes.
+    {
+        const hostile = [
+            ['bare ESC without m', 'hello\x1bworld', 'helloworld'],
+            ['bare ESC with later m', 'hello\x1bworld more', 'helloworld more'],
+            ['OSC 52 BEL', 'hi\x1b]52;c;YWJj\x07there', 'hithere'],
+            ['OSC 0 ST', 'hi\x1b]0;pwned\x1b\\there', 'hithere'],
+            ['unterminated OSC', 'hi\x1b]0;no-end', 'hi'],
+            ['non-SGR CSI clear screen', 'hi\x1b[2J\x1b[Hthere', 'hithere'],
+            ['truncated CSI', 'hi\x1b[31;1', 'hi[31;1'],
+            ['C0 and C1 control chars', 'a\r\x07\x9b2Jb', 'a2Jb'],
+        ];
+        for (const [label, input, wantPlain] of hostile) {
+            const clipped = clip(input, 40);
+            const fitted = fit(input, 41);
+            eq(`Issue #34: clip() handles ${label} without hanging`, clipped, wantPlain);
+            eq(`Issue #34: fit() handles ${label} without hanging`, fitted, wantPlain);
+            ok(`Issue #34: clip() truncates ${label} cleanly`, visible(clip(input, 4)) <= 4);
+            ok(`Issue #34: fit() truncates ${label} cleanly`, visible(fit(input, 5)) <= 4);
+        }
+
+        // Intentional SGR styling is preserved while truncating to exact visible width.
+        const styled = '\x1b[32mhello world\x1b[0m';
+        const c5 = clip(styled, 5);
+        const f6 = fit(styled, 6);
+        ok('Issue #34: clip() preserves SGR and clips to width 5',
+            c5.startsWith('\x1b[32mhell') && visible(c5) === 5, JSON.stringify(c5));
+        ok('Issue #34: fit() preserves SGR and fits to width 5 (cols=6)',
+            f6.startsWith('\x1b[32mhell') && visible(f6) === 5, JSON.stringify(f6));
+        eq('Issue #34: stripUnsafe keeps SGR and strips OSC',
+            stripUnsafe('\x1b[31mok\x1b]0;bad\x07\x1b[0m'), '\x1b[31mok\x1b[0m');
+        eq('Issue #34: stripControl strips all escapes and collapses newlines',
+            stripControl('\x1b[31merr\nline2\x1b]0;x\x07'), 'err line2');
+
+        // Screen renderers strip non-SGR escapes from untrusted model/peer/gpu/note strings.
+        const evilStr = 'bad\x1b]52;c;YQ==\x07\x1b[2J\x1bname';
+        const st = statusLine({ status: { kind: 'ready' }, model: evilStr, url: 'http://127.0.0.1:4747' });
+        ok('Issue #34: statusLine strips untrusted escapes from model',
+            !st.includes('\x1b]') && !st.includes('\x1b[2J') && st.includes('badname'), JSON.stringify(st));
+        const cl = clusterSection({
+            joined: true, room: 'public demo', connected: 1, gpus: 1, width: 80,
+            cover: { depths: [1, 1], covered: 2, total: 2, r: 1 },
+            peers: [{ id: 1, name: evilStr, lo: 0, hi: 2 }],
+        }).join('\n');
+        ok('Issue #34: clusterSection strips untrusted escapes from peer name',
+            !cl.includes('\x1b]') && !cl.includes('\x1b[2J'), JSON.stringify(cl));
+        const mc = machineSection({
+            phase: 'failed', note: evilStr, gpu: { name: evilStr }, width: 80,
+        }).join('\n');
+        ok('Issue #34: machineSection strips untrusted escapes from note',
+            !mc.includes('\x1b]') && !mc.includes('\x1b[2J'), JSON.stringify(mc));
+        const pb = promptBox({
+            width: 60, gpu: { name: evilStr },
+            asking: { gb: 8, share: 50, terms: evilStr, last: evilStr },
+        }).join('\n');
+        ok('Issue #34: promptBox renders hostile GPU/terms strings without hanging',
+            pb.length > 0 && !pb.includes('\x1b]') && !pb.includes('\x1b[2J'), JSON.stringify(pb));
+    }
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

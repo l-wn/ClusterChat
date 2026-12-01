@@ -200,7 +200,7 @@ export class Engine {
                      vramLimit = Infinity, grow = false, onEvent = () => {},
                      load = null, growRetryMs = GROW_RETRY_MS,
                      openDevice = null, serveArgs = null,
-                     manifest = null, offload = null, reader = null } = {}) {
+                     manifest = null, offload = null, reader = null, ple = null } = {}) {
         const engine = new Engine({ onEvent });
         engine.#loadOverride = load;
         engine.#openOverride = openDevice;
@@ -214,6 +214,7 @@ export class Engine {
         engine.#dims = dims;
         engine.#offload = offload ? offloadOpts(offload) : null;
         engine.#reader = reader;
+        engine.#ple = ple;
         engine.#canPrompt = true;
         engine.#role = runner ? 'worker' : 'spectator';
         engine.#vramLimit = vramLimit;
@@ -1485,6 +1486,9 @@ export class Engine {
         this.#growWake = null;
         wake?.();
         this.#closeReader();
+        const ple = this.#ple;
+        this.#ple = null;
+        Promise.resolve(ple?.reader?.close?.()).catch((err) => console.warn('ple reader close:', err));
         this.#net?.stop();
         dev?.destroy?.();
     }

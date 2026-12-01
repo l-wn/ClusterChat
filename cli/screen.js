@@ -35,7 +35,17 @@ export const LABEL = 11;            // "cluster    ", "requests   "
 const SUB = 8;                      // "memory  "
 export const LIGHT_MS = 900;
 
-export const visible = (s) => s.replace(/\x1b\[[0-9;]*m/g, '').length;
+const SGR_Y = /\x1b\[[0-9;]*m/y;
+const SGR_EXACT = /^\x1b\[[0-9;]*m$/;
+// Matches valid SGR, OSC (terminated by BEL/ST or unterminated), non-SGR CSI,
+// 2-byte ESC sequences, bare ESC, and C0/C1 control characters.
+const TERM_ESCAPE = /\x1b\[[0-9;]*m|\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)?|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])|\x1b|[\x00-\x1f\x7f-\x9f]/g;
+
+// Keep intentional SGR styling; strip non-SGR escapes, bare ESC, and C0/C1 controls.
+export const stripUnsafe = (s) => String(s).replace(TERM_ESCAPE, (m) => SGR_EXACT.test(m) ? m : '');
+// Strip all ANSI escapes and control characters from untrusted text.
+export const stripControl = (s) => String(s).replace(/[\r\n\t]+/g, ' ').replace(TERM_ESCAPE, '');
+export const visible = (s) => String(s).replace(TERM_ESCAPE, '').length;
 const cut = (s, w) => s.length <= w ? s : `${s.slice(0, Math.max(0, w - 1))}…`;
 const hm = (t) => new Date(t).toTimeString().slice(0, 5);
 const plural = (n, one, many = `${one}s`) => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
@@ -119,7 +129,7 @@ function lanes(s, w) {
     const list = [...s.peers].sort((a, b) => (a.me ? -1 : b.me ? 1 : 0) || a.lo - b.lo || a.id - b.id);
     const lines = list.slice(0, LANES_MAX).map((p) => {
         const have = Math.min(p.have ?? p.hi, p.hi);
-        const name = p.me ? 'you' : cut(p.name ?? `GPU ${p.id}`, SUB - 1);
+        const name = p.me ? 'you' : cut(stripControl(p.name ?? `GPU ${p.id}`), SUB - 1);
         const right = have < p.hi ? P.dim(`↓ ${Math.round(((have - p.lo) / (p.hi - p.lo)) * 100)}%`)
             : P.dim(`${Math.round(((have - p.lo) / N) * 100)}%`);
         const paint = p.me ? P.glow : P.ink;
@@ -205,7 +215,7 @@ export function statusLine(s) {
         waiting: claimed ? P.yellow(`◐ loading · ${Math.round(pct * 100)}%`)
             : P.yellow('○ waiting for GPUs'),        // how much: the cluster row says
     }[st.kind];
-    return [head, s.model && P.ink(s.model), s.url && P.bold(s.url)].filter(Boolean).join(P.dim(' · '));
+    return [head, s.model && P.ink(stripControl(s.model)), s.url && P.bold(s.url)].filter(Boolean).join(P.dim(' · '));
 }
 
 // --- The question, when there is one ---
@@ -219,10 +229,10 @@ function askLines(s) {
         : a.share != null ? `It would hold about ${a.share}% of the model.` : '';
     const free = s.gpu?.mem ? `of ${amount(s.gpu.mem.total - s.gpu.mem.used)} free` : '';
     return [
-        `${P.bold(`Lend your ${s.gpu.name}?`)} ${why}`,
+        `${P.bold(`Lend your ${stripControl(s.gpu.name)}?`)} ${why}`,
         `${P.glow('◂')}  ${P.bold(`${a.gb} GB`)}  ${P.glow('▸')}   ${P.dim(free)}${needAll ? P.dim(`   the whole model is ~${amount(needAll)}`) : ''}`,
         `${P.bold('enter')} ${P.dim('lend & accept terms')}   ${P.bold('←/→')} ${P.dim('amount')}   ${P.bold('n')} ${P.dim('not now')}`,
-        P.dim(`18+ only · ${a.terms ?? 'see the terms'}${a.last ? ` · last time: ${a.last}` : ''}`),
+        P.dim(`18+ only · ${stripControl(a.terms ?? 'see the terms')}${a.last ? ` · last time: ${stripControl(a.last)}` : ''}`),
     ];
 }
 
@@ -242,14 +252,21 @@ export function promptBox(s) {
     ];
 }
 
-// `s` cut to `w` visible columns, escapes kept.
-function clip(str, w) {
-    if (visible(str) <= w) return str;
+// `s` cut to `w` visible columns, SGR escapes kept, non-SGR escapes stripped.
+export function clip(str, w, suffix = '\x1b[0m…') {
+    const clean = stripUnsafe(str);
+    if (visible(clean) <= w) return clean;
+    if (w <= 0) return '';
     let out = '', shown = 0;
-    for (let i = 0; i < str.length; i++) {
-        if (str[i] === '\x1b') { const j = str.indexOf('m', i); out += str.slice(i, j + 1); i = j; continue; }
-        if (shown === w - 1) return `${out}\x1b[0m…`;
-        out += str[i];
+    for (let i = 0; i < clean.length; i++) {
+        if (clean[i] === '\x1b') {
+            SGR_Y.lastIndex = i;
+            const m = SGR_Y.exec(clean);
+            if (m) { out += m[0]; i = SGR_Y.lastIndex - 1; }
+            continue;
+        }
+        if (shown === w - 1) return `${out}${suffix}`;
+        out += clean[i];
         shown++;
     }
     return out;
@@ -301,32 +318,33 @@ export function machineSection(s) {
     const free = s.gpu?.mem ? s.gpu.mem.total - s.gpu.mem.used : null;
 
     if (s.phase === 'none') {
-        lines.push(P.dim(`chat only${s.gpuError ? ` · ${s.gpuError}` : ''}`));
+        lines.push(P.dim(`chat only${s.gpuError ? ` · ${stripControl(s.gpuError)}` : ''}`));
     } else if (s.phase === 'off') {
         const offer = free != null ? ` · ${amount(free)} free` : '';
-        lines.push(`not lending ${P.dim(`· ${s.gpu.name}${offer} ·`)} press ${P.bold('l')} to lend`);
+        lines.push(`not lending ${P.dim(`· ${stripControl(s.gpu.name)}${offer} ·`)} press ${P.bold('l')} to lend`);
     } else if (s.phase === 'failed') {
-        lines.push(`${P.red('✗ stopped lending')} ${P.dim('·')} ${P.red(cut(s.note ?? 'see the log', width - LABEL - 24))}`);
+        lines.push(`${P.red('✗ stopped lending')} ${P.dim('·')} ${P.red(cut(stripControl(s.note ?? 'see the log'), width - LABEL - 24))}`);
         lines.push(P.dim(`press ${P.bold('l')} to try again`));
     } else {
         const f = s.progress?.fraction;
         const downloading = s.phase === 'starting' || (s.progress?.text && !(f >= 1) && !/^done$/.test(s.progress.text));
+        const gpuName = stripControl(s.gpu.name);
         lines.push(s.phase === 'starting'
-            ? `${light('◐ starting')} ${P.dim('·')} ${s.gpu.name}${downloading && f != null ? P.dim(` · downloading ${Math.round(f * 100)}%`) : ''}`
-            : `${light('● lending')} ${P.dim('·')} ${s.gpu.name}${st.since ? P.dim(` · since ${hm(st.since)}`) : ''}`);
+            ? `${light('◐ starting')} ${P.dim('·')} ${gpuName}${downloading && f != null ? P.dim(` · downloading ${Math.round(f * 100)}%`) : ''}`
+            : `${light('● lending')} ${P.dim('·')} ${gpuName}${st.since ? P.dim(` · since ${hm(st.since)}`) : ''}`);
         // Memory this GPU has in use, against the limit you set (or the GPU).
         const of = st.limit != null && st.limit !== Infinity ? st.limit : s.gpu?.mem?.total ?? null;
         const used = `${st.bytes >= GB / 10 ? `${(st.bytes / GB).toFixed(1)} GB` : amount(st.bytes ?? 0)} used`;
         const cap = st.limit === Infinity ? P.dim(' · no limit') : of != null ? P.dim(` · ${Math.round(of / GB)} GB limit`) : '';
         lines.push(sub('memory', `${P.dim('▕')}${meter(barWidth(width), of ? st.bytes / of : 0, light)}${P.dim('▏')} ${used}${cap}`));
-        if (downloading && s.progress?.text) lines.push(sub('loading', P.dim(cut(s.progress.text, width - LABEL - SUB - 4))));
+        if (downloading && s.progress?.text) lines.push(sub('loading', P.dim(cut(stripControl(s.progress.text), width - LABEL - SUB - 4))));
         if (s.phase === 'lending') {
             lines.push(sub('served', `${plural(st.ran ?? 0, 'token')} to the cluster${st.rate >= 0.5 ? P.dim(` · ${st.rate.toFixed(0)} tok/s`) : ''}`));
         }
     }
     // The last thing that happened to the GPU: errors stay, the rest for ten minutes.
     if (s.event && s.phase !== 'off' && s.phase !== 'none' && (s.event.error || now - s.event.at < 10 * 60000)) {
-        const text = cut(s.event.text, width - LABEL - SUB - 10);
+        const text = cut(stripControl(s.event.text), width - LABEL - SUB - 10);
         lines.push(sub('note', `${P.dim(hm(s.event.at))}  ${s.event.error ? P.red(text) : text}`));
     }
     return section('your GPU', lines, focus(s).gpu);

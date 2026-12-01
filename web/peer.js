@@ -24,7 +24,7 @@ import { setToken as setHubToken } from './hf/repo.js';
 import { runTurn } from './turn.js';
 import { makeMessage } from './message.js';
 import { summarize, formatLine, formatText } from './profile.js';
-import { readInvite, inviteModel, inviteExperts, inviteExpertVram, openRoom, inviteUrl, cleanName, NAME_MAX, nameKey, creatorKey, chatsKey, sessionsKey, snapsKey, ctxKey } from './room.js';
+import { readInvite, inviteModel, inviteExperts, inviteExpertVram, openRoom, inviteUrl, shellQuote, cleanName, NAME_MAX, nameKey, creatorKey, chatsKey, sessionsKey, snapsKey, ctxKey } from './room.js';
 import { saveChoice } from './welcome.js';
 import { lendSlider, limitGb, MAX_GB, DEFAULT_GB } from './lend.js';
 import { PROBLEMS, classify, report, ContextFullError } from './errors.js';
@@ -1816,7 +1816,7 @@ function shareCard() {
     // otherwise reuses whichever version it cached first.
     const cmd = card.querySelector('.share-agent input');
     const copyCmd = card.querySelector('.share-agent button');
-    cmd.value = `npx clusterchat@latest connect '${inviteUrl(secret, location, '', room?.model, linkExperts(), linkExpertVram())}'`;
+    cmd.value = `npx clusterchat@latest connect ${shellQuote(inviteUrl(secret, location, '', room?.model, linkExperts(), linkExpertVram()))}`;
     cmd.addEventListener('focus', () => cmd.select());
     copyCmd.addEventListener('click', () => copyText(cmd.value, copyCmd, 'Copy command',
         'Copy this command and run it in a terminal:'));

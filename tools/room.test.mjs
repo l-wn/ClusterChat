@@ -8,7 +8,7 @@ import { webcrypto } from 'node:crypto';
 globalThis.crypto ??= webcrypto;
 
 import { newSecret, inviteUrl, readInvite, inviteFrom, inviteModel, inviteExperts, cleanName, NAME_MAX, openRoom,
-         roomKey, GLOBAL, SECRET_BYTES, unb64url, LEGACY_MODEL } from '../web/room.js';
+         roomKey, GLOBAL, SECRET_BYTES, unb64url, LEGACY_MODEL, isModelRef } from '../web/room.js';
 
 let pass = 0, fail = 0;
 const ok = (name, cond, detail = '') => {
@@ -222,6 +222,47 @@ console.log('\nthe expert mode in a link');
         `https://chat.example/chat#mesh=${s}`);
     throws('an unknown mode in a link throws', () => readInvite(`#mesh=${s}&experts=gpu`));
     throws('so does one out of order', () => readInvite(`#mesh=${s}&experts=auto&model=qwen3.5-4b`));
+}
+
+console.log('\nIssue #30: shell-safe model refs and inviteUrl encoding');
+{
+    const s = newSecret();
+    const base = { href: 'https://chat.example/chat' };
+    const payloads = [
+        "hf:org/model';id;'",
+        'hf:org/model$(id)',
+        'hf:org/model`id`',
+        'hf:org/model;rm',
+        'hf:org/model|cat',
+        'hf:org/model"quote',
+        'hf:org/model\\bs',
+        'hf:org/model>out',
+        'hf:org/model<in',
+        'hf:org/model*glob',
+        'hf:org/model?q=1',
+        'raw:https://h.example/m!bang',
+        'raw:https://h.example/{a,b}',
+    ];
+    for (const bad of payloads) {
+        ok(`isModelRef rejects shell payload ${bad}`, !isModelRef(bad));
+        throws(`readInvite rejects shell payload ${bad}`,
+            () => readInvite(`#mesh=${s}&model=${encodeURIComponent(bad)}`));
+        let refused = false;
+        try { await openRoom(s, { model: bad }); } catch { refused = true; }
+        ok(`openRoom rejects shell payload ${bad}`, refused);
+    }
+    ok('isModelRef accepts IPv6 raw: URL',
+        isModelRef('raw:http://[::1]:8000/weights/m@0123456789abcdef:q8'));
+    ok('isModelRef accepts valid hf: ref',
+        isModelRef(`hf:Qwen/Qwen3-0.6B@${'c1899de2'.repeat(5)}:q8`));
+
+    const withQuoteName = inviteUrl(s, base, "O'Brien", 'qwen3.5-4b');
+    ok('inviteUrl percent-encodes single quotes as %27',
+        !withQuoteName.includes("'") && withQuoteName.includes('O%27Brien'), withQuoteName);
+    eq('and inviteFrom decodes the apostrophe back', inviteFrom(new URL(withQuoteName).hash), "O'Brien");
+
+    throws('inviteUrl throws on invalid model refs instead of dropping to default model',
+        () => inviteUrl(s, base, '', "hf:a/b';id;'"));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

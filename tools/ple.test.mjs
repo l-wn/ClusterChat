@@ -4,12 +4,13 @@
 // segmentation rule, the chunking invariance, the row dequantization and the
 // two readers.
 
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync, rmSync, readdirSync, readlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { makePle, pleRowIds, dequantPleRow, fetchPleRows, rowLru, httpPleReader, PLE_CONCURRENCY } from '../web/ple.js';
 import { fsPleReader } from '../cli/ple.js';
+import { Engine } from '../web/engine.js';
 import { toF16 } from '../web/f16.js';
 
 let pass = 0, fail = 0;
@@ -342,6 +343,81 @@ console.log('\n--- row records and readers');
                 } catch (e) { shortErr = e; }
                 ok('fetchPleRows() rejects truncated record from custom reader',
                     /expected/.test(shortErr?.message ?? ''), shortErr?.message);
+            }
+
+            console.log('\n--- Issue #33: fsPleReader single-FD memoization & Engine.drop() cleanup');
+            {
+                const countFdsFor = (target) => {
+                    try {
+                        let n = 0;
+                        for (const fd of readdirSync('/proc/self/fd')) {
+                            try { if (readlinkSync(`/proc/self/fd/${fd}`) === target) n++; } catch { /* closed */ }
+                        }
+                        return n;
+                    } catch { return null; }
+                };
+
+                // Concurrent cold-start reads must share one FileHandle (never leak FDs).
+                const concReader = fsPleReader(path, q8cfg, { cacheRows: 8 });
+                const rows = await Promise.all([0, 1, 2, 3, 4].map((r) => concReader.read(r)));
+                const fdsOpen = countFdsFor(path);
+                ok('Issue #33: concurrent cold-start fsPleReader.read() opens at most 1 FD',
+                    rows.length === 5 && rows.every((r) => r.byteLength === q8cfg.rowBytes)
+                    && (fdsOpen === null || fdsOpen === 1),
+                    `fdsOpen=${fdsOpen}`);
+                await concReader.close();
+                const fdsAfterClose = countFdsFor(path);
+                ok('Issue #33: fsPleReader.close() releases the FD',
+                    fdsAfterClose === null || fdsAfterClose === 0, `fdsAfterClose=${fdsAfterClose}`);
+
+                let afterCloseErr = null;
+                try { await concReader.read(0); } catch (e) { afterCloseErr = e; }
+                ok('Issue #33: fsPleReader.read() rejects after close()',
+                    /closed/.test(afterCloseErr?.message ?? ''), afterCloseErr?.message);
+
+                // Calling close() while cold-start open() is in flight leaves 0 FDs leaked.
+                const raceReader = fsPleReader(path, q8cfg, { cacheRows: 8 });
+                const pRead = raceReader.read(0).catch(() => null);
+                await raceReader.close();
+                await pRead;
+                const fdsAfterRace = countFdsFor(path);
+                ok('Issue #33: close() during in-flight open() leaks 0 FDs',
+                    fdsAfterRace === null || fdsAfterRace === 0, `fdsAfterRace=${fdsAfterRace}`);
+
+                // Engine.drop() closes ple.reader cleanly and is idempotent.
+                let closedCount = 0;
+                const trackedReader = fsPleReader(path, q8cfg, { cacheRows: 8 });
+                await trackedReader.read(0);
+                const origClose = trackedReader.close.bind(trackedReader);
+                const wrappedReader = {
+                    read: (r) => trackedReader.read(r),
+                    close: () => { closedCount++; return origClose(); },
+                };
+                const eng = Engine.forTest({ ple: { cfg: q8cfg, reader: wrappedReader } });
+                eng.drop();
+                eng.drop();
+                await new Promise((r) => setTimeout(r, 20));
+                const fdsAfterDrop = countFdsFor(path);
+                ok('Issue #33: Engine.drop() closes ple.reader once and releases FD',
+                    closedCount === 1 && (fdsAfterDrop === null || fdsAfterDrop === 0),
+                    `closedCount=${closedCount}, fdsAfterDrop=${fdsAfterDrop}`);
+
+                // Engine.drop() logs ple.reader.close() errors rather than silencing them.
+                const warned = [];
+                const origWarn = console.warn;
+                console.warn = (...a) => warned.push(a);
+                try {
+                    const failingEng = Engine.forTest({
+                        ple: { cfg: q8cfg, reader: { async close() { throw new Error('close boom'); } } },
+                    });
+                    failingEng.drop();
+                    await new Promise((r) => setTimeout(r, 20));
+                } finally {
+                    console.warn = origWarn;
+                }
+                ok('Issue #33: Engine.drop() warns on ple.reader.close() rejection instead of silencing it',
+                    warned.some((a) => String(a[0]).includes('ple reader close') && /close boom/.test(String(a[1]))),
+                    JSON.stringify(warned));
             }
         } finally {
             globalThis.fetch = realFetch;

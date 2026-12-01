@@ -12,7 +12,7 @@ import { cacheSize, clearCache, DIR as CACHE_DIR } from './cache.js';
 import { makeCluster } from './core.js';
 import { listen } from './http.js';
 import { protocols, harnesses } from './plugins.js';
-import { claudeEnv } from './harnesses/claude-code.js';
+import { claudeEnv, resolveClaudeSpawn } from './harnesses/claude-code.js';
 import { mergeConfig, providerSnippet } from './harnesses/opencode.js';
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync as readText, writeFileSync as writeText } from 'node:fs';
@@ -557,13 +557,21 @@ async function setup(args) {
 // `clusterchat claude [args]`: Claude Code with every model it may pick set
 // to the cluster's, through the connect running on --port. Its own
 // arguments pass through as they are.
+const NO_CLAUDE = 'Claude Code is not installed. Install it with: npm install -g @anthropic-ai/claude-code';
+
 async function claude(args, rest) {
     const { url, info, token } = await running(args);
-    const child = spawn('claude', rest, { stdio: 'inherit', shell: process.platform === 'win32',
-        env: { ...process.env, ...claudeEnv(url, info, token) } });
+    const env = { ...process.env, ...claudeEnv(url, info, token) };
+    let spec;
+    try {
+        spec = resolveClaudeSpawn(rest, { env });
+    } catch (err) {
+        if (err.code === 'ENOENT') throw new Error(NO_CLAUDE);
+        throw err;
+    }
+    const child = spawn(spec.command, spec.args, { stdio: 'inherit', ...spec.options, env });
     await new Promise((resolve, reject) => {
-        child.once('error', (err) => reject(err.code === 'ENOENT'
-            ? new Error('Claude Code is not installed. Install it with: npm install -g @anthropic-ai/claude-code') : err));
+        child.once('error', (err) => reject(err.code === 'ENOENT' ? new Error(NO_CLAUDE) : err));
         child.once('exit', (code, signal) => { process.exitCode = code ?? (signal ? 1 : 0); resolve(); });
     });
 }

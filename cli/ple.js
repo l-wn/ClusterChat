@@ -9,12 +9,24 @@ import { rowLru } from '../web/ple.js';
 
 export function fsPleReader(path, cfg, { cacheRows = 8192 } = {}) {
     const lru = rowLru(cacheRows);
-    let handle = null;
+    let opening = null;
+    let closed = false;
+    const getHandle = () => {
+        if (closed) return Promise.reject(new Error(`${path}: PLE reader is closed`));
+        if (!opening) {
+            const p = open(path, 'r');
+            opening = p;
+            p.catch(() => { if (opening === p) opening = null; });
+        }
+        return opening;
+    };
     return {
         async read(row) {
+            if (closed) throw new Error(`${path}: PLE reader is closed`);
             const hit = lru.get(row);
             if (hit) return hit;
-            handle ??= await open(path, 'r');
+            const handle = await getHandle();
+            if (closed) throw new Error(`${path}: PLE reader is closed`);
             const rec = new Uint8Array(cfg.rowBytes);
             const { bytesRead } = await handle.read(rec, 0, cfg.rowBytes, row * cfg.rowBytes);
             if (bytesRead !== cfg.rowBytes) {
@@ -24,6 +36,13 @@ export function fsPleReader(path, cfg, { cacheRows = 8192 } = {}) {
             lru.set(row, rec);
             return rec;
         },
-        async close() { await handle?.close(); handle = null; },
+        async close() {
+            closed = true;
+            const p = opening;
+            opening = null;
+            if (!p) return;
+            const handle = await p.catch(() => null);
+            await handle?.close();
+        },
     };
 }
