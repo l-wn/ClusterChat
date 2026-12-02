@@ -35,11 +35,10 @@ const MODEL_RE = /^[a-z0-9][a-z0-9.-]{0,39}$/;
 // (MODEL_RE), or by a source reference (web/model/sources.js) such as
 // `hf:Qwen/Qwen3-0.6B@<commit>:q8`, which carries the exact model itself, so
 // a server needs no memory of it and a restart changes nothing. A reference
-// is a scheme, a colon, and printable ASCII with none of the characters a
-// link's hash gives meaning to; which schemes a server accepts is its
-// business (signal-server.js).
-const MODEL_REF_RE = /^[a-z][a-z0-9+.-]{0,15}:[\x21-\x7e]{1,400}$/;
-export const isModelRef = (s) => typeof s === 'string' && MODEL_REF_RE.test(s) && !/[&#\s]/.test(s);
+// is a scheme, a colon, and safe URL/repo characters; which schemes a server
+// accepts is its business (signal-server.js).
+const MODEL_REF_RE = /^[a-z][a-z0-9+.-]{0,15}:[A-Za-z0-9._~:@/%+\-[\]]{1,400}$/;
+export const isModelRef = (s) => typeof s === 'string' && MODEL_REF_RE.test(s);
 const isModel = (s) => MODEL_RE.test(s) || isModelRef(s);
 // In the hash a reference is percent-encoded (it holds `/`, `:` and `@`); a
 // catalog id is the same either way.
@@ -78,15 +77,23 @@ export function newSecret() {
 // cluster's model id, left out for LEGACY_MODEL's links. `experts` is the
 // link's expert mode, and `expertVram` its expert cache in GiB (the create
 // page's MoE settings), both kept from the link the cluster was made with.
+// Percent-encode a URI component including single quotes so invite URLs cannot
+// break out of single-quoted shell commands.
+const encUri = (s) => encodeURIComponent(s).replace(/'/g, '%27');
+
+// POSIX single-quote a string so untrusted values cannot break out or expand.
+export const shellQuote = (v) => `'${String(v).replace(/'/g, "'\\''")}'`;
+
 export function inviteUrl(secret, base = globalThis.location, from = '', model = null, experts = null,
                           expertVram = null) {
+    if (model != null && model !== '' && !isModel(model)) throw new Error('not a model id');
     const u = new URL(base.href);
     u.search = '';
     const name = cleanName(from);
-    u.hash = `mesh=${secret}${model ? `&model=${isModelRef(model) ? encodeURIComponent(model) : model}` : ''}`
+    u.hash = `mesh=${secret}${model ? `&model=${isModelRef(model) ? encUri(model) : model}` : ''}`
         + `${experts && EXPERTS_RE.test(experts) ? `&experts=${experts}` : ''}`
         + `${experts && EXPERT_VRAM_RE.test(String(expertVram ?? '')) ? `&expertVram=${expertVram}` : ''}`
-        + `${name ? `&from=${encodeURIComponent(name)}` : ''}`;
+        + `${name ? `&from=${encUri(name)}` : ''}`;
     return u.href;
 }
 

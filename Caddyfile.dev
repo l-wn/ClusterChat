@@ -20,7 +20,7 @@
 	bind 127.0.0.1 [::1]
 	root * .
 
-	@remote not host localhost 127.0.0.1
+	@remote not host localhost 127.0.0.1 ::1
 	basic_auth @remote {
 		chatbot {env.CHAT_PASS_HASH}
 	}

@@ -174,8 +174,10 @@ export class Room {
     }
 
     // Free the spots of people who have not sent a message for `idleMs`, and
-    // tell them. signal-server.js calls this on a timer.
+    // tell them. signal-server.js calls this on a timer. Rooms without a
+    // people cap (private meshes) do not evict idle peers.
     sweep(now = Date.now()) {
+        if (!Number.isFinite(this.maxPeople)) return;
         let changed = false;
         for (const [id, at] of this.people) {
             const p = this.peers.get(id);
@@ -226,7 +228,10 @@ export class Room {
         // range.
         if (m.type === 'capacity') {
             if (me.ready) return;
-            me.cap = Number(m.cap) || 0;
+            const rawCap = Number(m.cap);
+            me.cap = Number.isFinite(rawCap)
+                ? Math.max(0, Math.min(this.positions, Math.floor(rawCap)))
+                : 0;
             // A requested range (a reconnecting peer keeping the weights in
             // its VRAM, or `?at=`) is granted if valid. Otherwise the peer is
             // placed normally.
@@ -253,7 +258,8 @@ export class Room {
         // only understate a peer.
         if (m.type === 'have') {
             if (me.lo == null) return;
-            const h = Math.max(me.have ?? me.lo, Math.min(Number(m.have) || 0, me.hi));
+            if (!Number.isInteger(m.have)) return;
+            const h = Math.max(me.have ?? me.lo, Math.min(m.have, me.hi));
             if (h === me.have) return;
             me.have = h;
             this.log(`  peer ${id} holds ${this.where({ lo: me.lo, hi: me.have })}`
@@ -280,7 +286,7 @@ export class Room {
         // either edge. Only for a ready peer and only outward. The new
         // position is servable, so a raised `hi` raises `have` too.
         if (m.type === 'grow') {
-            if (me.lo == null || !me.ready) return;
+            if (me.lo == null || !me.ready || me.have !== me.hi) return;
             const lo = Number(m.lo), hi = Number(m.hi);
             if (!Number.isInteger(lo) || !Number.isInteger(hi)) return;
             if (lo < 0 || hi > this.positions) return;

@@ -5,6 +5,7 @@
 //
 //   node tools/tinymodel.mjs && node tools/cli.lend.gpu.mjs
 
+import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -59,9 +60,10 @@ try {
 
     // The CLI takes its place, with its bridge on.
     const port = 19000 + Math.floor(Math.random() * 1000);
+    const token = randomBytes(16).toString('base64url');
     const start = () => new Promise((res, rej) => {
         const t0 = Date.now();
-        cli = spawn('node', ['cli/bin.js', 'connect', 'demo', '--server', server, '--port', String(port), '--lend', 'max'],
+        cli = spawn('node', ['cli/bin.js', 'connect', 'demo', '--server', server, '--port', String(port), '--token', token, '--lend', 'max'],
             { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], env });
         let out = '';
         cli.stderr.on('data', (d) => { out += d; });
@@ -92,12 +94,18 @@ try {
     await s2.close();
 
     const api = `http://127.0.0.1:${port}`;
-    const r = await fetch(`${api}/v1/chat/completions`, { method: 'POST', body: JSON.stringify({
-        messages: [{ role: 'user', content: PROMPTS[0] }], temperature: 0, max_tokens: MAX }) }).then((x) => x.json());
+    const auth = { authorization: `Bearer ${token}` };
+    const r = await fetch(`${api}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { ...auth, 'content-type': 'application/json' },
+        body: JSON.stringify({
+            messages: [{ role: 'user', content: PROMPTS[0] }], temperature: 0, max_tokens: MAX,
+        }),
+    }).then((x) => x.json());
     ok('its own bridge, answered by its own GPU', r.choices?.[0]?.message?.content === want[0],
         JSON.stringify(r.choices?.[0]?.message?.content ?? r));
 
-    const st = await fetch(`${api}/clusterchat`).then((x) => x.json());
+    const st = await fetch(`${api}/clusterchat`, { headers: auth }).then((x) => x.json());
     ok('/clusterchat says it is lending', st.lending?.phase === 'lending' && st.lending.ran > 0, JSON.stringify(st.lending));
 } finally {
     cli?.kill('SIGINT');

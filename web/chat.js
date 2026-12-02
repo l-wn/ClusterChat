@@ -1,19 +1,19 @@
 // Single-tab chat: the whole model on this tab's GPU, no mesh.
 //
 // The KV cache is the session. A turn feeds only the new tokens, at T_past =
-// the number of tokens fed so far. "New chat" resets T_past to 0. Rows past
-// T_past are never read, so nothing needs clearing.
+// the number of tokens fed so far. "New chat" resets T_past to 0 and zeroes
+// recurrent buffers for hybrid (linear_attention) checkpoints.
 //
 // The turn wrapper comes from the manifest's chat_format, via web/prompt.js.
 // Raw mode skips the wrapper and continues the typed text.
 
-import { checkDims, makeCache, makeScratch } from './model/model.js';
+import { checkDims, makeCache, clearRecurrent, makeScratch } from './model/model.js';
 import { DEFAULT_CTX } from './split.js';
 import { loadManifest, loadWeights, dimsFromManifest, activeWeights } from './model/loader.js';
 import { forwardIds } from './model/generate.js';
 import { penaltyState, sampleFromLogitsRow } from './model/sampling.js';
-import { encode, decode } from './model/tokenizer.js';
-import { chatFormat, wrapTurn, stopRe, hasThinking } from './prompt.js';
+import { encode, createStreamDecoder } from './model/tokenizer.js';
+import { chatFormat, wrapTurnParts, stopRe, hasThinking } from './prompt.js';
 import { splitReasoning } from './turn.js';
 import { makeMessage } from './message.js';
 
@@ -208,8 +208,10 @@ function wireEvents() {
 
 function newChat() {
     if (state.busy) return;
-        // Clearing ctxIds resets the session: nothing past T_past is read.
+    // Reset both T_past (via ctxIds) and any linear_attention recurrent GPU
+    // buffers, which accumulate state independently of T_past.
     state.ctxIds = [];
+    clearRecurrent(state.device, state.cache);
     ui.messages.replaceChildren();
     note('New chat. The KV cache is empty.');
     updateContextPill();
@@ -256,7 +258,7 @@ async function submit() {
     ui.input.value = '';
     ui.input.style.height = 'auto';
 
-    addMessage('you', text, 'user');
+    const userMsg = addMessage('you', text, 'user');
     setBusy(true);
     state.stopRequested = false;
     ui.stop.disabled = false;
@@ -265,32 +267,36 @@ async function submit() {
     const out = addMessage('model', '', 'model streaming');
 
     try {
-        await respond(text, opts, out);
+        await respond(text, opts, out, userMsg);
     } catch (err) {
         console.error(err);
         out.el.classList.remove('streaming');
         note(`generation failed: ${err.message}`, true);
         setStatus('error', 'err');
     } finally {
+        out.finalize();
         out.el.classList.remove('streaming');
         setBusy(false);
     }
 }
 
-async function respond(text, opts, out) {
-    // Chat mode continues a transcript; raw mode continues the text. Only the
-    // new text is encoded. The rest is in the cache.
-    const prompt = opts.chat
-        ? wrapTurn(CHAT, text, { first: !state.ctxIds.length, thinking: opts.thinking })
-        : text;
-
-    const promptIds = await encode(prompt);
+async function respond(text, opts, out, userMsg) {
+    // Chat mode continues a transcript with template delimiters encoded as
+    // special tokens and user text encoded literally; raw mode continues the
+    // typed text literally (unless opts.allowSpecial is opted in).
+    const promptIds = opts.chat
+        ? await encode(wrapTurnParts(CHAT, text, { first: !state.ctxIds.length, thinking: opts.thinking }))
+        : await encode(text, { allowSpecial: Boolean(opts.allowSpecial) });
 
     // Check the room before running anything, so a prompt that cannot fit does
     // not partly fill the cache.
     const room = N_MAX - state.ctxIds.length - promptIds.length;
     if (room <= 0) {
         out.el.remove();
+        userMsg?.el.remove();
+        ui.input.value = text;
+        ui.input.style.height = 'auto';
+        ui.input.style.height = `${ui.input.scrollHeight}px`;
         note(`That prompt needs ${promptIds.length} tokens and only ${
             N_MAX - state.ctxIds.length} are left in the ${N_MAX}-token context. ` +
             `Press "New chat" to start over.`, true);
@@ -314,55 +320,106 @@ async function respond(text, opts, out) {
     let cutAt = -1;           // character index in `shown` where the turn ended
     let stopped = ceiling;
     const tDecode = performance.now();
+    const decoder = await createStreamDecoder();
 
-    for (let n = 0; n < budget; n++) {
-        if (state.stopRequested) { stopped = 'stopped'; break; }
+    // Coalesce streaming DOM writes and scroll measurements into one rAF per
+    // frame, reading atBottom() before mutating DOM to avoid forced reflows.
+    let pending = null;
+    let rafId = 0;
+    const paint = () => {
+        rafId = 0;
+        if (!pending) return;
+        const p = pending;
+        pending = null;
+        const stick = atBottom();
+        if (p.think !== null) out.reasoning = p.think;
+        out.body = p.body;
+        setStatus(p.status, 'busy');
+        if (stick) ui.transcript.scrollTop = ui.transcript.scrollHeight;
+    };
+    const flushPaint = () => {
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+        paint();
+    };
 
-        // The same repetition summary the mesh sends with a job (web/route.js),
-        // so both pages sample the same way.
-        const id = sampleFromLogitsRow(row, {
-            ...opts,
-            ...penaltyState(state.ctxIds, { ngram: opts.ngram, skip: [EOS] }),
-        });
-        if (id === EOS) { stopped = 'end of text'; break; }
+    try {
+        for (let n = 0; n < budget; n++) {
+            if (state.stopRequested) { stopped = 'stopped'; break; }
 
-        genIds.push(id);
-        // Decode the whole run each time: a UTF-8 sequence is often split
-        // across two tokens.
-        shown = await decode(genIds);
+            // The same repetition summary the mesh sends with a job (web/route.js),
+            // so both pages sample the same way.
+            const id = sampleFromLogitsRow(row, {
+                ...opts,
+                ...penaltyState(state.ctxIds, { ngram: opts.ngram, skip: [EOS] }),
+            });
+            if (id === EOS) { stopped = 'end of text'; break; }
 
-        const hit = opts.chat ? TURN_RE.exec(shown) : null;
-        if (hit) { cutAt = hit.index; shown = shown.slice(0, cutAt); stopped = 'turn ended'; }
-        const [think, answer] = splitReasoning(shown, opts.chat && opts.thinking);
-        if (think !== null) out.reasoning = think;
-        out.body = (think === null ? shown : answer).replace(/^\s+/, '');
-        setStatus(`generating… ${genIds.length} tok · ${
-            Math.max(0, N_MAX - state.ctxIds.length)} left`, 'busy');
-        scrollDown();
-        if (hit) break;
+            genIds.push(id);
+            decoder.push(id);
+            shown = decoder.text;
 
-        state.ctxIds.push(id);
-        inCache++;
-        row = await forwardIds(state.device, state.d, state.w, state.cache, state.scratch,
-            [id], state.ctxIds.length - 1);
-        updateContextPill();
+            const hit = opts.chat ? TURN_RE.exec(shown) : null;
+            if (hit) { cutAt = hit.index; shown = shown.slice(0, cutAt); stopped = 'turn ended'; }
+            const [think, answer] = splitReasoning(shown, opts.chat && opts.thinking);
+            pending = {
+                think,
+                body: (think === null ? shown : answer).replace(/^\s+/, ''),
+                status: `generating… ${genIds.length} tok · ${
+                    Math.max(0, N_MAX - state.ctxIds.length)} left`,
+            };
+            if (!rafId) rafId = requestAnimationFrame(paint);
+            if (hit) break;
+
+            state.ctxIds.push(id);
+            inCache++;
+            row = await forwardIds(state.device, state.d, state.w, state.cache, state.scratch,
+                [id], state.ctxIds.length - 1);
+            updateContextPill();
+        }
+    } finally {
+        flushPaint();
     }
 
     // Text cut from the display must leave the context too, or the next turn
-    // is conditioned on text the user cannot see. A rewind shortens ctxIds:
-    // T_past comes from its length, nothing past T_past is read, and later
-    // tokens overwrite the stale KV rows.
-    //
-    // The cut can fall inside a token run: "\nUser:" is three tokens and only
-    // the last completes the match. So the number of tokens to keep is found
-    // by decoding prefixes until one extends past the cut. On ChatML the
-    // marker is one token, but text decoded before it must still be kept.
+    // is conditioned on text the user cannot see. On attention-only models,
+    // shortening ctxIds suffices because rows past T_past are never read; on
+    // hybrid (linear_attention) models, recurrent state cannot be trimmed
+    // backwards, so we clear it and rebuild from the kept ctxIds.
     if (cutAt >= 0) {
+        const prefixDec = await createStreamDecoder();
         let keep = 0;
-        while (keep < inCache && (await decode(genIds.slice(0, keep + 1))).length <= cutAt) keep++;
-        state.ctxIds.length -= inCache - keep;
-        inCache = keep;
-        updateContextPill();
+        let len = 0;
+        for (let i = 0; i < inCache; i++) {
+            const d = prefixDec.push(genIds[i]);
+            len += d.length;
+            if (len > cutAt) break;
+            // Only advance `keep` once a complete UTF-8 character lands at or
+            // before `cutAt`, so leading bytes of a split multi-byte character
+            // starting past `cutAt` are not retained.
+            if (d.length > 0) keep = i + 1;
+        }
+        const dropped = inCache - keep;
+        if (dropped > 0) {
+            state.ctxIds.length -= dropped;
+            inCache = keep;
+            if (state.d?.hybrid) {
+                const kept = state.ctxIds.slice();
+                state.ctxIds = [];
+                clearRecurrent(state.device, state.cache);
+                updateContextPill();
+                try {
+                    if (kept.length) await feed(kept);
+                } catch (err) {
+                    state.ctxIds = [];
+                    try { clearRecurrent(state.device, state.cache); } catch (clearErr) {
+                        console.warn('clearRecurrent after failed rebuild:', clearErr);
+                    }
+                    updateContextPill();
+                    throw err;
+                }
+            }
+            updateContextPill();
+        }
     }
 
     const decodeMs = performance.now() - tDecode;

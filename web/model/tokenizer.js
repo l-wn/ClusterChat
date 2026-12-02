@@ -20,11 +20,31 @@
 // An unsupported pre_tokenizer shape throws, so the model fails to boot
 // instead of producing wrong ids.
 //
-// API: encode(text) -> Promise<number[]>,  decode(ids) -> Promise<string>.
+// API: encode(text, { allowSpecial = false }) -> Promise<number[]>,
+//      decode(ids, { skipSpecial = false }) -> Promise<string>.
 // Both load the tokenizer on first call. Every tab tokenizes locally.
 
 import { activeWeights, fetchRetry } from './loader.js';
 import { isSource, openSource } from './sources.js';
+import { PRETOK_RE, translateHfRegex, readPreTokenizer } from './pretokenizer.js';
+export { PRETOK_RE, translateHfRegex, readPreTokenizer };
+
+const UTF8_ENC = new TextEncoder();
+const UTF8_DEC = new TextDecoder('utf-8', { fatal: false });
+
+// Bounded LRU for BPE pre-tokens: caps RAM on adversarial/long inputs while
+// skipping very long un-split tokens (URLs, base64, hex blobs).
+const BPE_CACHE_MAX = 8192;
+const BPE_CACHE_MAX_LEN = 256;
+
+// Validate tokenizer.json's normalizer field and return the String.normalize()
+// form to apply ('NFC' or null). Throws on any unmodelled normalizer so the
+// client fails fast instead of silently producing wrong token ids.
+export function readNormalizer(norm) {
+    if (norm == null) return null;
+    if (typeof norm === 'object' && !Array.isArray(norm) && norm.type === 'NFC') return 'NFC';
+    throw new Error(`unsupported normalizer ${JSON.stringify(norm)}: only null and NFC are supported`);
+}
 
 // A converted checkpoint keeps its tokenizer in tokenizer/. A source
 // (sources.js) stays a reference: its tokenizer is read through the opened
@@ -38,6 +58,7 @@ const pathFor = (baseUrl) => (isSource(baseUrl) ? baseUrl : `${baseUrl}/tokenize
 let tokenizerPath = null;
 
 let cache = null;
+let loadPromise = null;
 
 // Point the tokenizer at a different checkpoint. Must be called before the
 // first encode/decode: load() memoizes, and changing the vocab mid-session
@@ -45,7 +66,9 @@ let cache = null;
 // client that leaves and rejoins the same cluster sets it twice.
 export function source(baseUrl) {
     const path = pathFor(baseUrl);
-    if (cache && path !== tokenizerPath) throw new Error('tokenizer already loaded; set the source before first use');
+    if ((cache || loadPromise) && path !== tokenizerPath) {
+        throw new Error('tokenizer already loaded; set the source before first use');
+    }
     tokenizerPath = path;
 }
 
@@ -55,124 +78,70 @@ async function resolveTokenizerPath() {
     return tokenizerPath ?? pathFor(await activeWeights());
 }
 
-export async function load(path) {
+export function load(path) {
     // Checked before resolving the path, so a loaded tokenizer does not fetch
-    // the config.
-    if (cache) return cache;
-    path ??= await resolveTokenizerPath();
+    // the config, and concurrent cold-start callers share a single load.
+    if (cache) return Promise.resolve(cache);
+    if (loadPromise) return loadPromise;
 
-    let tk;
-    if (isSource(path)) {
-        tk = await (await openSource(path)).tokenizer();
-    } else {
-        // Fetched with retries: it is several MB and every tab needs it.
-        const res = await fetchRetry(path);
-        if (!res.ok) {
-            throw new Error(`tokenizer.json not found at ${path} (status ${res.status}). ` +
-                `tools/convert_hf.py writes it next to the weights.`);
+    const p = (async () => {
+        const target = path ?? await resolveTokenizerPath();
+
+        let tk;
+        if (isSource(target)) {
+            tk = await (await openSource(target)).tokenizer();
+        } else {
+            // Fetched with retries: it is several MB and every tab needs it.
+            const res = await fetchRetry(target);
+            if (!res.ok) {
+                throw new Error(`tokenizer.json not found at ${target} (status ${res.status}). ` +
+                    `tools/convert_hf.py writes it next to the weights.`);
+            }
+            tk = await res.json();
         }
-        tk = await res.json();
-    }
-    if (!tk?.model?.vocab || !tk?.model?.merges) {
-        throw new Error('tokenizer.json missing model.vocab or model.merges');
-    }
-    const { splitDigits, splitRe } = readPreTokenizer(tk.pre_tokenizer);
+        if (!tk?.model?.vocab || !tk?.model?.merges) {
+            throw new Error('tokenizer.json missing model.vocab or model.merges');
+        }
+        const normalize = readNormalizer(tk.normalizer);
+        const { splitDigits, splitRe } = readPreTokenizer(tk.pre_tokenizer);
 
-    const vocab = tk.model.vocab;
-    const idToToken = [];
-    for (const [tokStr, id] of Object.entries(vocab)) idToToken[id] = tokStr;
+        const vocab = tk.model.vocab;
+        const idToToken = [];
+        for (const [tokStr, id] of Object.entries(vocab)) idToToken[id] = tokStr;
 
-    // Merge rank is the index in the list. Lower ranks merge first.
-    const mergeRanks = new Map();
-    tk.model.merges.forEach((m, i) => {
-        mergeRanks.set(Array.isArray(m) ? m.join(' ') : m, i);
+        // Merge rank is the index in the list. Lower ranks merge first.
+        const mergeRanks = new Map();
+        tk.model.merges.forEach((m, i) => {
+            mergeRanks.set(Array.isArray(m) ? m.join(' ') : m, i);
+        });
+
+        // Added/special tokens are exact-match literals, matched longest first, so
+        // a token that is a prefix of another does not match in its place.
+        const added = (tk.added_tokens ?? []).slice().sort((a, b) => b.content.length - a.content.length);
+        for (const a of added) idToToken[a.id] = a.content;
+        const addedById = new Map(added.map((a) => [a.id, a]));
+        const addedByContent = new Map(added.map((a) => [a.content, a.id]));
+        const nonEmptyAdded = added.filter((a) => a.content.length > 0);
+        const specialRe = nonEmptyAdded.length
+            ? new RegExp(nonEmptyAdded.map((a) => escapeRe(a.content)).join('|'), 'g')
+            : null;
+
+        const byteEncoder = makeByteEncoder();
+        const byteDecoder = new Map();
+        for (let b = 0; b < 256; b++) byteDecoder.set(byteEncoder[b], b);
+
+        cache = { vocab, idToToken, mergeRanks, addedById, addedByContent, specialRe,
+                  byteEncoder, byteDecoder, normalize, splitDigits, splitRe, bpeCache: new Map() };
+        return cache;
+    })().catch((err) => {
+        if (loadPromise === p) loadPromise = null;
+        throw err;
     });
-
-    // Added/special tokens are exact-match literals, matched longest first, so
-    // a token that is a prefix of another does not match in its place.
-    const added = (tk.added_tokens ?? []).slice().sort((a, b) => b.content.length - a.content.length);
-    for (const a of added) idToToken[a.id] = a.content;
-    const addedById = new Map(added.map((a) => [a.id, a]));
-    const addedByContent = new Map(added.map((a) => [a.content, a.id]));
-    const specialRe = added.length
-        ? new RegExp(added.map((a) => escapeRe(a.content)).join('|'), 'g')
-        : null;
-
-    const byteEncoder = makeByteEncoder();
-    const byteDecoder = new Map();
-    for (let b = 0; b < 256; b++) byteDecoder.set(byteEncoder[b], b);
-
-    cache = { vocab, idToToken, mergeRanks, addedById, addedByContent, specialRe,
-              byteEncoder, byteDecoder, splitDigits, splitRe, bpeCache: new Map() };
-    return cache;
+    loadPromise = p;
+    return p;
 }
 
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-// tokenizers' Rust regex crate supports an inline case-insensitive group,
-// "(?i:...)", which ECMAScript regex syntax lacks. The patterns in use (GPT-4's
-// o200k/cl100k split, which Llama 3 reuses) have it in one place, the literal
-// ASCII contractions ('s, 't, …). Nothing else in them is case-sensitive:
-// \p{L}, \p{N} and \s match either case. So removing the inline group and
-// compiling the whole pattern case-insensitive gives the same matches.
-export function translateHfRegex(pattern) {
-    return new RegExp(pattern.replace(/\(\?i:/g, '(?:'), 'giu');
-}
-
-// Validate the pre_tokenizer and return { splitDigits, splitRe }: whether a
-// digit split comes before the ByteLevel step, and the regex that chunks text
-// before BPE. Accepts a bare ByteLevel, Sequence[Digits?, ByteLevel] (every
-// SmolLM2 export), or Sequence[Split{Isolated regex},
-// ByteLevel{use_regex:false}] (Llama 3's tokenizer, and others using
-// tiktoken's split-then-BPE scheme). Anything else throws, because an
-// unsupported pre-tokenizer would produce wrong ids with no error.
-export function readPreTokenizer(pre) {
-    const steps = pre?.type === 'Sequence' ? (pre.pretokenizers ?? []) : [pre];
-    const kinds = steps.map((s) => s?.type);
-    const bad = (why) => {
-        throw new Error(`unsupported pre_tokenizer ${JSON.stringify(pre)}: ${why}`);
-    };
-
-    if (kinds.filter((k) => k === 'ByteLevel').length !== 1)
-        bad('this encoder needs exactly one ByteLevel step');
-    if (kinds.some((k) => k !== 'ByteLevel' && k !== 'Digits' && k !== 'Split'))
-        bad(`only Digits, Split and ByteLevel are modelled, got ${kinds.join('+')}`);
-
-    const byteLevel = steps.find((s) => s?.type === 'ByteLevel');
-    const split = steps.find((s) => s?.type === 'Split');
-    const digits = steps.find((s) => s?.type === 'Digits');
-    if (split && digits) bad('Split and Digits together is not a shape any export uses');
-
-    if (split) {
-        if (kinds.indexOf('Split') > kinds.indexOf('ByteLevel'))
-            bad('Split must run before ByteLevel');
-        if (split.behavior !== 'Isolated')
-            bad(`Split{behavior:${JSON.stringify(split.behavior)}} is not supported. Only ` +
-                `Isolated (each match becomes its own pre-token) is`);
-        if (split.invert) bad('Split{invert:true} is not modelled');
-        const regex = split.pattern?.Regex;
-        if (typeof regex !== 'string') bad('Split needs a string pattern.Regex');
-        // The Split step has done the splitting. A ByteLevel after it with
-        // use_regex:true would apply the GPT-2 pattern again to text already
-        // cut on different boundaries.
-        if (byteLevel.use_regex !== false)
-            bad('ByteLevel after a Split step must have use_regex:false. The Split step ' +
-                'already split the text');
-        if (byteLevel.add_prefix_space) bad('add_prefix_space is not implemented');
-        return { splitDigits: false, splitRe: translateHfRegex(regex) };
-    }
-
-    if (kinds.indexOf('Digits') > kinds.indexOf('ByteLevel'))
-        bad('Digits must run before ByteLevel');
-    // individual_digits:false groups runs of digits, which is a different
-    // split and is not used by any SmolLM2 export.
-    if (digits && digits.individual_digits === false)
-        bad('Digits{individual_digits:false} is a different split');
-    if (byteLevel.use_regex === false) bad('ByteLevel{use_regex:false} is not the GPT-2 split');
-    if (byteLevel.add_prefix_space) bad('add_prefix_space is not implemented');
-
-    return { splitDigits: Boolean(digits), splitRe: PRETOK_RE };
-}
 
 // tokenizers' Digits{individual_digits:true}: every digit is its own pre-token
 // and the runs between them stay whole. Uses \p{N}, not [0-9], to match Rust's
@@ -211,48 +180,137 @@ function makeByteEncoder() {
     return enc;
 }
 
-// The GPT-2 pretokenizer regex, which tokenizers' ByteLevel{use_regex:true}
-// applies. The default splitRe for a checkpoint with no explicit Split step.
-export const PRETOK_RE = /'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+/gu;
+function bpeCacheSet(map, key, val) {
+    map.delete(key);
+    map.set(key, val);
+    if (map.size > BPE_CACHE_MAX) map.delete(map.keys().next().value);
+}
 
+// O(L log L) byte-pair encoding via doubly-linked list + binary min-heap
+// ordered by (merge rank ASC, left node index ASC), matching HuggingFace
+// tokenizers' Word::merge_all tie-breaking.
 function bpe(word, c) {
-    const hit = c.bpeCache.get(word);
-    if (hit) return hit;
-
-    let chars = Array.from(word);
-    if (chars.length < 2) return chars;
-
-    while (true) {
-        let bestRank = Infinity, bestIdx = -1;
-        for (let i = 0; i < chars.length - 1; i++) {
-            const r = c.mergeRanks.get(chars[i] + ' ' + chars[i + 1]);
-            if (r !== undefined && r < bestRank) { bestRank = r; bestIdx = i; }
+    const cacheable = word.length <= BPE_CACHE_MAX_LEN;
+    if (cacheable) {
+        const hit = c.bpeCache.get(word);
+        if (hit) {
+            c.bpeCache.delete(word);
+            c.bpeCache.set(word, hit);
+            return hit;
         }
-        if (bestIdx === -1) break;
-
-        const a = chars[bestIdx], b = chars[bestIdx + 1];
-        const next = [];
-        let i = 0;
-        while (i < chars.length) {
-            if (i < chars.length - 1 && chars[i] === a && chars[i + 1] === b) { next.push(a + b); i += 2; }
-            else { next.push(chars[i]); i++; }
-        }
-        chars = next;
-        if (chars.length === 1) break;
     }
-    c.bpeCache.set(word, chars);
-    return chars;
+
+    const vals = Array.from(word);
+    const n = vals.length;
+    if (n < 2) {
+        if (cacheable) bpeCacheSet(c.bpeCache, word, vals);
+        return vals;
+    }
+
+    const prev = new Int32Array(n);
+    const next = new Int32Array(n);
+    const ver = new Int32Array(n); // >= 0 while live, -1 once merged away
+    for (let i = 0; i < n; i++) {
+        prev[i] = i - 1;
+        next[i] = i + 1 < n ? i + 1 : -1;
+    }
+
+    const hRank = [];
+    const hLeft = [];
+    const hLeftVer = [];
+    const hRight = [];
+    const hRightVer = [];
+
+    const less = (a, b) => hRank[a] < hRank[b]
+        || (hRank[a] === hRank[b] && hLeft[a] < hLeft[b]);
+
+    const swap = (a, b) => {
+        let t = hRank[a]; hRank[a] = hRank[b]; hRank[b] = t;
+        t = hLeft[a]; hLeft[a] = hLeft[b]; hLeft[b] = t;
+        t = hLeftVer[a]; hLeftVer[a] = hLeftVer[b]; hLeftVer[b] = t;
+        t = hRight[a]; hRight[a] = hRight[b]; hRight[b] = t;
+        t = hRightVer[a]; hRightVer[a] = hRightVer[b]; hRightVer[b] = t;
+    };
+
+    const pushPair = (l, r) => {
+        const rank = c.mergeRanks.get(vals[l] + ' ' + vals[r]);
+        if (rank === undefined) return;
+        let idx = hRank.length;
+        hRank.push(rank);
+        hLeft.push(l);
+        hLeftVer.push(ver[l]);
+        hRight.push(r);
+        hRightVer.push(ver[r]);
+        while (idx > 0) {
+            const parent = (idx - 1) >> 1;
+            if (!less(idx, parent)) break;
+            swap(idx, parent);
+            idx = parent;
+        }
+    };
+
+    for (let i = 0; i < n - 1; i++) pushPair(i, i + 1);
+
+    while (hRank.length > 0) {
+        const l = hLeft[0];
+        const lv = hLeftVer[0];
+        const r = hRight[0];
+        const rv = hRightVer[0];
+        const last = hRank.length - 1;
+        if (last > 0) {
+            hRank[0] = hRank[last];
+            hLeft[0] = hLeft[last];
+            hLeftVer[0] = hLeftVer[last];
+            hRight[0] = hRight[last];
+            hRightVer[0] = hRightVer[last];
+        }
+        hRank.pop();
+        hLeft.pop();
+        hLeftVer.pop();
+        hRight.pop();
+        hRightVer.pop();
+        if (hRank.length > 1) {
+            let idx = 0;
+            const len = hRank.length;
+            for (;;) {
+                const c1 = (idx << 1) + 1;
+                const c2 = c1 + 1;
+                let best = idx;
+                if (c1 < len && less(c1, best)) best = c1;
+                if (c2 < len && less(c2, best)) best = c2;
+                if (best === idx) break;
+                swap(idx, best);
+                idx = best;
+            }
+        }
+
+        if (ver[l] !== lv || ver[r] !== rv || next[l] !== r) continue;
+
+        vals[l] = vals[l] + vals[r];
+        ver[l]++;
+        ver[r] = -1;
+        const rr = next[r];
+        next[l] = rr;
+        if (rr !== -1) prev[rr] = l;
+
+        if (prev[l] !== -1) pushPair(prev[l], l);
+        if (rr !== -1) pushPair(l, rr);
+    }
+
+    const out = [];
+    for (let i = 0; i !== -1; i = next[i]) out.push(vals[i]);
+    if (cacheable) bpeCacheSet(c.bpeCache, word, out);
+    return out;
 }
 
 function encodeChunk(text, c, out) {
-    const utf8 = new TextEncoder();
     // The pre-tokenizers apply in order: the digit split (when the export has
     // one) cuts the text first, and the GPT-2 regex then runs inside each
     // piece.
     const segments = c.splitDigits ? digitSplit(text) : [text];
     for (const chunk of segments.flatMap((seg) => seg.match(c.splitRe) ?? [])) {
         let mapped = '';
-        for (const b of utf8.encode(chunk)) mapped += c.byteEncoder[b];
+        for (const b of UTF8_ENC.encode(chunk)) mapped += c.byteEncoder[b];
         for (const t of bpe(mapped, c)) {
             const id = c.vocab[t];
             if (id === undefined) throw new Error(`unknown BPE token ${JSON.stringify(t)}`);
@@ -261,9 +319,9 @@ function encodeChunk(text, c, out) {
     }
 }
 
-function encodeSync(text, c) {
-    const out = [];
-    if (!c.specialRe) { encodeChunk(text, c, out); return out; }
+function encodeSpecialString(raw, c, out) {
+    const text = c.normalize ? raw.normalize(c.normalize) : raw;
+    if (!c.specialRe) { encodeChunk(text, c, out); return; }
 
     // Walk the added-token matches and BPE the gaps between them.
     c.specialRe.lastIndex = 0;
@@ -274,6 +332,39 @@ function encodeSync(text, c) {
         last = m.index + m[0].length;
     }
     if (last < text.length) encodeChunk(text.slice(last), c, out);
+}
+
+// Encode either a plain string (with optional { allowSpecial = false }) or an
+// array of `{ text, special }` segments. Consecutive literal (`special: false`)
+// segments are coalesced before normalization and pre-tokenization so boundary
+// merges match HuggingFace bit-for-bit while making special-token injection
+// from untrusted text impossible.
+function encodeSync(input, c, { allowSpecial = false } = {}) {
+    const out = [];
+    if (Array.isArray(input)) {
+        let literal = '';
+        const flushLiteral = () => {
+            if (!literal) return;
+            encodeChunk(c.normalize ? literal.normalize(c.normalize) : literal, c, out);
+            literal = '';
+        };
+        for (const part of input) {
+            if (!part?.text) continue;
+            if (part.special) {
+                flushLiteral();
+                encodeSpecialString(part.text, c, out);
+            } else {
+                literal += part.text;
+            }
+        }
+        flushLiteral();
+        return out;
+    }
+    if (!allowSpecial || !c.specialRe) {
+        encodeChunk(c.normalize ? input.normalize(c.normalize) : input, c, out);
+        return out;
+    }
+    encodeSpecialString(input, c, out);
     return out;
 }
 
@@ -283,17 +374,18 @@ function decodeSync(ids, c, { skipSpecial = false } = {}) {
     const flush = () => {
         if (!mapped) return;
         const bytes = new Uint8Array(Array.from(mapped, (ch) => c.byteDecoder.get(ch) ?? 0));
-        out += new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+        out += UTF8_DEC.decode(bytes);
         mapped = '';
     };
 
     for (const id of ids) {
-        const special = c.addedById.get(id);
-        if (special) {
+        const added = c.addedById.get(id);
+        if (added) {
             // Added tokens are literal text, not byte-encoded. Emit or drop
-            // them without byteDecoder.
+            // them without byteDecoder; non-special added tokens (e.g. <think>,
+            // <tool_call>) are preserved even when skipSpecial is true.
             flush();
-            if (!skipSpecial) out += special.content;
+            if (!skipSpecial || !added.special) out += added.content;
             continue;
         }
         const t = c.idToToken[id];
@@ -304,12 +396,55 @@ function decodeSync(ids, c, { skipSpecial = false } = {}) {
     return out;
 }
 
-export async function encode(text) {
-    return encodeSync(text, await load());
+export async function encode(text, opts) {
+    return encodeSync(text, await load(), opts);
 }
 
 export async function decode(ids, opts) {
     return decodeSync(ids, await load(), opts);
+}
+
+// Incremental O(1)-per-token UTF-8 stream decoder. Buffers incomplete trailing
+// multi-byte UTF-8 sequences inside a per-stream TextDecoder so callers never
+// re-decode the entire token prefix on every generated token.
+export async function createStreamDecoder({ skipSpecial = false } = {}) {
+    const c = await load();
+    const dec = new TextDecoder('utf-8', { fatal: false });
+    let text = '';
+    let pending = false;
+
+    return {
+        push(id) {
+            const added = c.addedById.get(id);
+            if (added) {
+                let delta = '';
+                if (pending) {
+                    delta += dec.decode();
+                    pending = false;
+                }
+                if (!skipSpecial || !added.special) delta += added.content;
+                text += delta;
+                return delta;
+            }
+            const t = c.idToToken[id];
+            if (t === undefined) throw new Error(`unknown id ${id}`);
+            const chars = Array.from(t);
+            const bytes = new Uint8Array(chars.length);
+            for (let i = 0; i < chars.length; i++) bytes[i] = c.byteDecoder.get(chars[i]) ?? 0;
+            pending = true;
+            const delta = dec.decode(bytes, { stream: true });
+            text += delta;
+            return delta;
+        },
+        flush() {
+            if (!pending) return '';
+            pending = false;
+            const delta = dec.decode();
+            text += delta;
+            return delta;
+        },
+        get text() { return text; },
+    };
 }
 
 // Round-trips the fixtures in oracle/<slug>/tokenizer_cases.json (ids from the
@@ -331,7 +466,7 @@ export async function selfTest(casesUrl) {
 
     const rows = [];
     for (const { text, ids } of await res.json()) {
-        const got = encodeSync(text, c);
+        const got = encodeSync(text, c, { allowSpecial: true });
         const same = got.length === ids.length && got.every((v, i) => v === ids[i]);
         const round = decodeSync(got, c) === text;
         rows.push({

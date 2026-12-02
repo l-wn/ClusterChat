@@ -304,5 +304,39 @@ console.log('\nthe closed loop against the round trip, through the engine');
     }
 }
 
+console.log('\nIssue #51: #roundTrip first-token trace and concurrent generate() guard');
+{
+    const engine = soloEngine();
+    const chunks = [];
+    for await (const c of engine.generate('hi', { temp: 0, topK: 0, maxTokens: 3, loop: false })) {
+        chunks.push(c);
+    }
+    ok('Issue #51: #roundTrip first yielded token carries non-null trace',
+        Array.isArray(chunks[0]?.trace) && chunks[0].trace.length > 0,
+        `got ${JSON.stringify(chunks[0]?.trace)}`);
+
+    // Overlapping generate() calls must throw via #idle() without clobbering the active stream.
+    const e2 = soloEngine();
+    const it1 = e2.generate('hi', { temp: 0, topK: 0, maxTokens: 4 })[Symbol.asyncIterator]();
+    const first = await it1.next();
+    ok('Issue #51: first generate() yielded token 1', !first.done);
+
+    let overlapErr = null;
+    try {
+        await e2.generate('other', { temp: 0, topK: 0, maxTokens: 2 })[Symbol.asyncIterator]().next();
+    } catch (err) { overlapErr = err; }
+    ok('Issue #51: concurrent generate() throws still-being-generated error',
+        /still being generated/.test(overlapErr?.message ?? ''), overlapErr?.message);
+
+    let count = 1;
+    for (;;) {
+        const { done } = await it1.next();
+        if (done) break;
+        count++;
+    }
+    ok('Issue #51: first generate() finishes intact with full token count and lastFed',
+        count === 4 && e2.lastFed === 4, `count=${count}, lastFed=${e2.lastFed}`);
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

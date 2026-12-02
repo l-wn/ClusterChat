@@ -299,10 +299,15 @@ Claude Code's system prompt and tools are about 20K tokens, so it needs a
 cluster created with a 32K context. opencode needs less.
 
 **Anything else** that speaks the Anthropic Messages API or the OpenAI Chat
-Completions API can use `http://127.0.0.1:4747` (OpenAI: `/v1`). It works the
-same with a self-hosted server: the client takes the server from the link.
-`npx clusterchat@latest status` shows what a running `connect` is doing. See
-[cli/README.md](cli/README.md) for the options.
+Completions API can use `http://127.0.0.1:4747` (OpenAI: `/v1`) with
+`Content-Type: application/json` and the bridge's bearer token
+(`Authorization: Bearer <token>` or `x-api-key: <token>`), stored in
+`~/.config/clusterchat/bridge.token` (or pinned with `--token` /
+`CLUSTERCHAT_TOKEN`). `clusterchat claude` and `clusterchat setup` configure
+the token automatically. It works the same with a self-hosted server: the
+client takes the server from the link. `npx clusterchat@latest status` shows
+what a running `connect` is doing. See [cli/README.md](cli/README.md) for the
+options.
 
 ### Built for a whole team
 

@@ -255,18 +255,31 @@ class ExpertStore {
         const maxBuf = this.device.limits?.maxBufferSize ?? Infinity;
         const perBuf = Math.max(g.recBytes, Math.floor(maxBuf / g.recBytes) * g.recBytes);
         const segs = [];
-        for (let e0 = 0; e0 < this.nExp; e0 += perBuf / g.recBytes) {
-            const n = Math.min(perBuf / g.recBytes, this.nExp - e0);
-            const buf = makeUpload(this.device, n * g.recBytes);
-            segs.push({ buf, e0, n, view: new Uint8Array(buf.getMappedRange()) });
+        try {
+            for (let e0 = 0; e0 < this.nExp; e0 += perBuf / g.recBytes) {
+                const n = Math.min(perBuf / g.recBytes, this.nExp - e0);
+                const buf = makeUpload(this.device, n * g.recBytes);
+                segs.push({ buf, e0, n, view: new Uint8Array(buf.getMappedRange()) });
+            }
+        } catch (err) {
+            for (const s of segs) {
+                s.view = null;
+                try { s.buf.destroy(); } catch { /* mapped or lost */ }
+            }
+            throw err;
         }
         this.parkedBytes += total;
+        let closed = false;
         const seg = (at) => segs.find((s) => at >= s.e0 * g.recBytes
                                           && at < (s.e0 + s.n) * g.recBytes);
         return {
             // `at` is the byte offset into the experts file; a chunk may span
             // segment boundaries.
             write: (at, bytes) => {
+                if (closed) throw new Error(`parkWriter for layer ${layer} is already closed`);
+                if (at < 0 || at + bytes.byteLength > total) {
+                    throw new Error(`parkWriter for layer ${layer}: write [${at}, ${at + bytes.byteLength}) out of bounds (total ${total})`);
+                }
                 let off = 0;
                 while (off < bytes.byteLength) {
                     const s = seg(at + off);
@@ -277,8 +290,19 @@ class ExpertStore {
                 }
             },
             finish: () => {
+                if (closed) throw new Error(`parkWriter for layer ${layer} is already closed`);
+                closed = true;
                 for (const s of segs) { s.buf.unmap(); s.view = null; }
                 this.parked.set(layer, segs.map(({ buf, e0, n }) => ({ buf, e0, n })));
+            },
+            abort: () => {
+                if (closed) return;
+                closed = true;
+                for (const s of segs) {
+                    s.view = null;
+                    try { s.buf.destroy(); } catch { /* mapped or lost */ }
+                }
+                this.parkedBytes -= total;
             },
         };
     }
@@ -291,8 +315,13 @@ class ExpertStore {
             return;
         }
         const w = this.parkWriter(layer);
-        w.write(0, bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
-        w.finish();
+        try {
+            w.write(0, bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+            w.finish();
+        } catch (err) {
+            w.abort();
+            throw err;
+        }
     }
 
     // mode 'disk': the layer's record file is ingested and readable.
@@ -322,7 +351,6 @@ class ExpertStore {
             this._loaded = null;
             return this;
         }
-        this.device.pushErrorScope?.('out-of-memory');
         const g = this.g, nLayers = this.layers.size;
         const regionBytes = region && region !== 'shared' ? g.perExpert * this.nExp : 0;
         const selBytes = this.rows * (this.d.moe?.K ?? K) * 4;
@@ -342,38 +370,49 @@ class ExpertStore {
                 + `layer; the budget leaves ${sharedP} (${nLayers} layers, `
                 + `${this.nExp} experts, K=${K})`);
         }
-        if (region === 'shared' || (region && plainP < K && sharedFits)) {
-            this._buildShared(sharedP);
-        } else if (plainP < K) {
+        const useShared = region === 'shared' || (region && plainP < K && sharedFits);
+        if (!useShared && plainP < K) {
             throw new Error(`expert VRAM budget leaves ${plainP} slots per layer `
                 + `(${nLayers} layers, region ${(regionBytes / 2 ** 20) | 0} MiB)`
                 + (region ? ` and the shared layout ${sharedP} of the `
                     + `${Math.max(K, Math.ceil(this.nExp / nLayers))} it needs` : '')
                 + `; a decode row routes K=${K}`);
-        } else {
-            this.P = plainP;
-            for (const layer of this.layers) {
-                this.pool.set(layer, new LayerPool(this.device, g, this.P));
-            }
-            if (region) {
-                this.region = { layer: -1, ids: null };
-                for (const part of PARTS) {
-                    this.region[part] = sliceTable(this.device, g.slices[part], this.nExp);
+        }
+        this.device.pushErrorScope?.('out-of-memory');
+        let threw = false;
+        try {
+            if (useShared) {
+                this._buildShared(sharedP);
+            } else {
+                this.P = plainP;
+                for (const layer of this.layers) {
+                    this.pool.set(layer, new LayerPool(this.device, g, this.P));
+                }
+                if (region) {
+                    this.region = { layer: -1, ids: null };
+                    for (const part of PARTS) {
+                        this.region[part] = sliceTable(this.device, g.slices[part], this.nExp);
+                    }
                 }
             }
+            // STORAGE|COPY_DST|COPY_SRC; the Runner writeBuffers the remap here.
+            this.selSlots = makeStorage(this.device, selBytes);
+            if (this.mode === 'disk') {
+                this.t1 = new ExpertT1(this.device, {
+                    bytes: this.disk?.t1Bytes ?? 0, slotBytes: g.recBytes,
+                    reserve: Math.max(16, 2 * K),
+                });
+                this.ring = new StageRing(this.device, {
+                    slotBytes: g.recBytes, slots: this.disk?.ringSlots ?? 32,
+                });
+            }
+        } catch (err) {
+            threw = true;
+            throw err;
+        } finally {
+            this._oom = this.device.popErrorScope?.() ?? null;
+            if (threw) this._oom?.catch?.(() => {});
         }
-        // STORAGE|COPY_DST|COPY_SRC; the Runner writeBuffers the remap here.
-        this.selSlots = makeStorage(this.device, selBytes);
-        if (this.mode === 'disk') {
-            this.t1 = new ExpertT1(this.device, {
-                bytes: this.disk?.t1Bytes ?? 0, slotBytes: g.recBytes,
-                reserve: Math.max(16, 2 * K),
-            });
-            this.ring = new StageRing(this.device, {
-                slotBytes: g.recBytes, slots: this.disk?.ringSlots ?? 32,
-            });
-        }
-        this._oom = this.device.popErrorScope?.() ?? null;
         return this;
     }
 
@@ -470,7 +509,11 @@ class ExpertStore {
         this._staged = null;
         const p = this.pool.get(layer);
         const uniq = this._distinct(sel);
-        const wide = uniq.length > this.P;
+        if (!this.region && uniq.length > this.P) {
+            throw new Error(`expert pool for layer ${layer} too small `
+                + `for ${uniq.length} distinct experts (P=${this.P}, no region)`);
+        }
+        const wide = !!this.region && uniq.length > this.P;
         // Pool path: misses not already in a slot; either path: skip what T1
         // holds (plan() copies those from their slots). find(…, false): the
         // SLRU touch happens once, in plan()'s order.
@@ -554,19 +597,69 @@ class ExpertStore {
             this._staged = null;
             return { region: true };
         }
-        const t0 = this.counts.steps++;
-        // Hits first, so a victim is never one of this step's own experts.
-        for (const e of distinct) {
-            const slot = p.slotOf[e];
-            if (slot >= 0) { p.used[slot] = this.counts.steps; this.counts.poolHits++; }
+        if (distinct.length > p.P) {
+            throw new Error(`expert pool for layer ${layer} too small `
+                + `for ${distinct.length} distinct experts (P=${p.P}, no region)`);
         }
         for (const e of distinct) {
-            if (p.slotOf[e] >= 0) continue;
-            const slot = this._victim(p, t0);
-            if (slot < 0) throw new Error(`expert pool for layer ${layer} too small `
-                + `for ${distinct.length} distinct experts (P=${p.P}, no region)`);
-            this._fill(enc, layer, p, slot, e, admit);
-            this.counts.poolMisses++;
+            if (p.slotOf[e] < 0) this._checkSource(layer, e);
+        }
+        const prevSteps = this.counts.steps;
+        const prevHits = this.counts.poolHits;
+        const prevMisses = this.counts.poolMisses;
+        const prevRegionLayer = this.region?.layer;
+        const prevRegionIds = this.region?.ids;
+        const hitPrev = [];
+        const filled = [];
+        const t0 = this.counts.steps++;
+        try {
+            // Hits first, so a victim is never one of this step's own experts.
+            for (const e of distinct) {
+                const slot = p.slotOf[e];
+                if (slot >= 0) {
+                    hitPrev.push([slot, p.used[slot]]);
+                    p.used[slot] = this.counts.steps;
+                    this.counts.poolHits++;
+                }
+            }
+            for (const e of distinct) {
+                if (p.slotOf[e] >= 0) continue;
+                const slot = this._victim(p, t0);
+                if (slot < 0) throw new Error(`expert pool for layer ${layer} too small `
+                    + `for ${distinct.length} distinct experts (P=${p.P}, no region)`);
+                filled.push(this._fill(enc, layer, p, slot, e, admit));
+                this.counts.poolMisses++;
+            }
+        } catch (err) {
+            for (let i = filled.length - 1; i >= 0; i--) {
+                const f = filled[i];
+                if (f.wroteGpu) {
+                    // queue.writeBuffer already modified this slot on the GPU;
+                    // mark it empty rather than advertising stale or half-written bytes.
+                    p.slotOf[f.e] = -1;
+                    if (f.old >= 0) p.slotOf[f.old] = -1;
+                    p.expOf[f.slot] = -1;
+                    p.used[f.slot] = 0;
+                } else {
+                    // Only recorded on the discarded encoder; restore previous map.
+                    p.slotOf[f.e] = -1;
+                    p.expOf[f.slot] = f.old;
+                    if (f.old >= 0) p.slotOf[f.old] = f.slot;
+                    p.used[f.slot] = f.prevUsed;
+                }
+            }
+            for (const [slot, prevUsed] of hitPrev) {
+                if (p.expOf[slot] >= 0) p.used[slot] = prevUsed;
+            }
+            if (this.region && !filled.some((f) => f.wroteGpu)) {
+                this.region.layer = prevRegionLayer;
+                this.region.ids = prevRegionIds;
+            }
+            this.counts.steps = prevSteps;
+            this.counts.poolHits = prevHits;
+            this.counts.poolMisses = prevMisses;
+            this._staged = null;
+            throw err;
         }
         this._staged = null;
         // The remap: a fresh Uint32Array of slot ids for every (row, slot) —
@@ -574,6 +667,20 @@ class ExpertStore {
         const remap = new Uint32Array(T * K);
         for (let i = 0; i < T * K; i++) remap[i] = p.base + p.slotOf[sel[i]];
         return { remap };
+    }
+
+    // Read-only source check, used before mutating pool/region state in plan().
+    _checkSource(layer, e) {
+        if (this.mode === 'ram') {
+            if (!this.parked.get(layer)?.some((s) => e >= s.e0 && e < s.e0 + s.n)) {
+                throw new Error(`layer ${layer} expert ${e}: not parked`);
+            }
+            return;
+        }
+        const b = this._staged?.layer === layer ? this._staged.bytes?.get(e) : null;
+        if (!b && this.t1.find(this._key(layer, e), false) < 0) {
+            throw new Error(`layer ${layer} expert ${e}: not prepared`);
+        }
     }
 
     // The least-recently-used slot whose expert this step has not touched, or
@@ -599,6 +706,7 @@ class ExpertStore {
                 (p.base + slot) * sl.size, (p.base + slot) * sl.scalesSize);
         }
         const old = p.expOf[slot];
+        const prevUsed = p.used[slot];
         if (old >= 0) p.slotOf[old] = -1;
         p.expOf[slot] = e;
         p.slotOf[e] = slot;
@@ -609,6 +717,7 @@ class ExpertStore {
             this.region.layer = -1;
             this.region.ids = null;
         }
+        return { slot, old, e, prevUsed, wroteGpu: !src.buf };
     }
 
     // Where expert `e`'s record bytes are right now. `admit` is true only on
@@ -658,8 +767,11 @@ class ExpertStore {
     // Disk-staged bytes already landed by writeBuffer in prepare(); what is
     // left here is parked copies (mode 'ram') and T1 hits (mode 'disk').
     _toRegion(enc, layer, distinct) {
-        this._regionWrites(distinct);
         const done = this._staged?.layer === layer ? this._staged.region : null;
+        for (const e of distinct) {
+            if (!done?.has(e)) this._checkSource(layer, e);
+        }
+        this._regionWrites(distinct);
         for (const e of distinct) {
             if (done?.has(e)) continue;
             const src = this._source(layer, e, false);
@@ -697,6 +809,7 @@ class ExpertStore {
     // cut's plan() — the overwritten slots must be dropped here already, or a
     // plan() on another layer in the same cut cycle could remap to one.
     _writeRegionExpert(e, bytes) {
+        if (!this.region) throw new Error('expert store: no region allocated');
         this._regionWrites([e]);
         for (const part of PARTS) {
             const sl = this.g.slices[part], dst = this.region[part];
@@ -783,7 +896,9 @@ export class ExpertT1 {
         this.device = device;
         this.slotBytes = Math.ceil(slotBytes / 256) * 256;
         this.cap = Math.max(0, Math.floor((bytes > 0 ? bytes : 0) / this.slotBytes));
-        this.reserve = Math.max(0, Math.min(reserve, Math.floor(this.cap / 4)));
+        this.reserve = this.cap > 0 && reserve > 0
+            ? Math.max(1, Math.min(reserve, Math.floor(this.cap / 4)))
+            : 0;
         this.protCap = Math.max(1, Math.floor(this.cap * protectedShare));
         this.slots = [];                   // { buf, state, key, view }
         this.of = new Map();               // key -> slot index (full slots)

@@ -12,7 +12,7 @@ import { cacheSize, clearCache, DIR as CACHE_DIR } from './cache.js';
 import { makeCluster } from './core.js';
 import { listen } from './http.js';
 import { protocols, harnesses } from './plugins.js';
-import { claudeEnv } from './harnesses/claude-code.js';
+import { claudeEnv, resolveClaudeSpawn } from './harnesses/claude-code.js';
 import { mergeConfig, providerSnippet } from './harnesses/opencode.js';
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync as readText, writeFileSync as writeText } from 'node:fs';
@@ -20,7 +20,7 @@ import { probeGpu } from './gpu.js';
 import { readGpus, pickGpu, suggestBytes, gb, size } from './vram.js';
 import { makeLender } from './lend.js';
 import { statusLine, panel, connectSection, requestsHeader, footer, LIGHT_MS } from './screen.js';
-import { savedChoice, saveChoice } from './config.js';
+import { savedChoice, saveChoice, ensureBridgeToken, saveBridgeToken, readBridgeToken, clearBridgeToken } from './config.js';
 import { positionBytes, coverage, holding } from '../web/split.js';
 
 /* global __VERSION__ */
@@ -28,6 +28,7 @@ const VERSION = typeof __VERSION__ !== 'undefined' ? __VERSION__
     : JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
 const PORT = 4747, HOST = '127.0.0.1';
 const GB = 2 ** 30;
+const hostUrl = (host, port) => `http://${host.includes(':') ? `[${host}]` : host}:${port}`;
 
 // The page's defaults (web/chat.html), without the repetition penalties,
 // which fight code that repeats on purpose. A request's temperature wins.
@@ -52,6 +53,7 @@ connect options
   --direct         GPU-to-GPU links skip the relay (other GPUs then see your address)
   --port <n>       the bridge's local port (${PORT})
   --host <addr>    the bridge's local address (${HOST})
+  --token <str>    bearer token for the bridge (default $CLUSTERCHAT_TOKEN, else per-user token)
   --server <url>   for demo: whose demo (default $CLUSTERCHAT_SERVER, else https://clusterchat.io)
   --ple <path>     read a PLE model's ple.bin from this local file instead of
                    HTTP ranges from the weights URL (an optimization: the
@@ -89,7 +91,7 @@ function parseArgs(argv) {
         const a = argv[i];
         if (a === '-h' || a === '--help') args.help = true;
         else if (a === '-v' || a === '--version') args.version = true;
-        else if (/^--(port|host|server|ple)$/.test(a)) {
+        else if (/^--(port|host|server|ple|token)$/.test(a)) {
             if (argv[i + 1] == null) throw new Error(`${a} needs a value`);
             args[a.slice(2)] = argv[++i];
         } else if (a === '--lend') {
@@ -107,6 +109,7 @@ function parseArgs(argv) {
     if (args.port != null && !(Number(args.port) > 0 && Number(args.port) < 65536)) {
         throw new Error(`--port "${args.port}" is not a port`);
     }
+    if (args.token != null && !args.token.trim()) throw new Error('--token must not be empty');
     if (args.noLend && args.lend) throw new Error('--lend and --no-lend say opposite things. Pick one.');
     if (args.noLend && args.bridge === false) throw new Error('with --no-lend and --no-bridge there is nothing left to do');
     if (args.lend && args.lend !== 'max' && args.lend !== 'suggested' && !(Number(args.lend) >= 1)) {
@@ -213,7 +216,7 @@ async function connect(args) {
         let s = step(`joining ${where}`), joined = null;
         const gpuText = () => `${joined.gpus} GPU${joined.gpus === 1 ? '' : 's'} serving`;
         const j = await join(target, { client: `clusterchat/${VERSION}`, gpu: canLend ? g.gpu : null,
-            relayOnly: !args.direct, onEvent, ple: args.ple ?? null, on: (what, d) => {
+            relayOnly: !args.direct, onEvent, ple: args.ple ?? null, bridge, on: (what, d) => {
                 if (what === 'joined') {
                     joined = d;
                     s.done('joined', `${where} ${c.dim('·')} ${d.room}`);
@@ -226,39 +229,65 @@ async function connect(args) {
                 else if (what === 'linked') s.done('linked', `${gpuText()} ${c.dim(`· ${d.seconds.toFixed(1)} s`)}`);
                 else if (what === 'unlinked') s.warn('linked', 'no link to the GPUs yet. Requests are refused until there is one.');
             } }).catch((err) => { s.fail('joined', err.message); throw Object.assign(err, { shown: true }); });
-        session = { ...j, cluster: makeCluster({ engine: j.engine, template: j.template, info: j.info,
-                                                  sampling: SAMPLING, onPrepare: promptDump() }) };
-        lender = makeLender(j.engine, { log: gpuLog, downloads, onLit: () => ui.wake(LIGHT_MS + 200) });
+        session = { ...j, cluster: bridge ? makeCluster({ engine: j.engine, template: j.template, info: j.info,
+                                                          sampling: SAMPLING, onPrepare: promptDump() }) : null };
+        lender = makeLender(j.engine, { log: gpuLog, downloads, onLit: () => ui.wake(LIGHT_MS + 200),
+                                        experts: j.experts });
         const net = j.engine.net;
-        posBytes = positionBytes(j.engine.manifest, { nMax: j.engine.ctxMax, sessions: net.sessions, snaps: net.snaps });
+        const offload = !!j.experts && j.experts.mode !== 'resident';
+        posBytes = positionBytes(j.engine.manifest, { nMax: j.engine.ctxMax, sessions: net.sessions,
+                                                      snaps: net.snaps, offload });
     }
     await open(true);
-    const modelBytes = () => posBytes?.reduce((a, b) => a + b, 0) ?? null;
+    const modelBytes = () => {
+        if (!posBytes) return null;
+        const offload = !!session?.experts && session.experts.mode !== 'resident';
+        const cost = offload ? session.engine.claimCostFor?.(session.experts) : null;
+        const nPos = session?.engine?.net?.positions;
+        if (cost && nPos) return cost.whole ?? (cost.fixed + nPos * cost.per);
+        return posBytes.reduce((a, b) => a + b, 0);
+    };
     const shareText = (bytes) => {
         const m = modelBytes();
         return m && bytes !== Infinity ? c.dim(` · ${Math.min(100, Math.round(bytes / m * 100))}% of the model`) : '';
     };
 
     // The bridge: what the HTTP server calls. Reads the session every time.
-    let server = null, url = null;
+    let server = null, url = null, token = null;
+    let savedOverrideToken = false;
     const front = {
         get info() { return session.info; },
         get lending() { return lender.state.phase === 'off' ? null : lender.stats; },
         chat: (req) => session.cluster.chat(req),
+        count: (req) => session.cluster.count(req),
     };
     const cmd = typeof __VERSION__ === 'undefined'
         ? `node ${relative(process.cwd(), fileURLToPath(import.meta.url)) || 'bin.js'}`
         : process.env.npm_command === 'exec' ? 'npx clusterchat@latest' : 'clusterchat';
     // `clusterchat <sub>` as this person would type it, with --port if not the default.
     const run = (sub) => `${cmd} ${sub}${port !== PORT ? ` --port ${port}` : ''}`;
-    const toolCmd = (h) => h.brief?.({ url, info: session.info, run }) ?? h.setup(url, session.info);
+    const toolCmd = (h) => h.brief?.({ url, info: session.info, run, token }) ?? h.setup(url, session.info, token);
     const showSetup = () => { for (const h of harnesses) ui.section(h.label, toolCmd(h)); };
     if (bridge) {
-        server = await listen(front, { port, host, onChat: (r) => ui.request(r, totals) }).catch((err) => {
+        const customToken = args.token ?? (process.env.CLUSTERCHAT_TOKEN || null);
+        token = customToken ?? ensureBridgeToken();
+        server = await listen(front, { port, host, token, onChat: (r) => ui.request(r, totals) }).catch((err) => {
             session.engine.drop();
             throw err.code === 'EADDRINUSE' ? new Error(`port ${port} is in use. Pick another with --port.`) : err;
         });
-        url = `http://${host.includes(':') ? `[${host}]` : host}:${port}`;
+        try {
+            if (customToken) {
+                saveBridgeToken(host, port, token);
+                savedOverrideToken = true;
+            } else {
+                clearBridgeToken(host, port);
+            }
+        } catch (err) {
+            server.close();
+            session.engine.drop();
+            throw err;
+        }
+        url = hostUrl(host, port);
     }
 
     // --- Lending ---
@@ -397,6 +426,7 @@ async function connect(args) {
         ui.leave(`left the cluster${[lent, used].filter(Boolean).length ? ': ' : ''}${[lent, used].filter(Boolean).join(' · ')}`);
         lender.stop();
         session.engine.drop();
+        if (savedOverrideToken) clearBridgeToken(host, port);
         server?.close();
         setTimeout(() => process.exit(0), 300);
     };
@@ -483,28 +513,39 @@ async function connect(args) {
 // The setup for one tool, with the model and context of the cluster that
 // `connect` is serving on this port.
 async function running(args) {
-    const url = `http://${args.host ?? HOST}:${Number(args.port ?? PORT)}`;
-    const info = await fetch(`${url}/clusterchat`).then((r) => r.json()).catch(() => {
+    const host = args.host ?? HOST, port = Number(args.port ?? PORT);
+    const url = hostUrl(host, port);
+    const token = args.token ?? (process.env.CLUSTERCHAT_TOKEN || readBridgeToken(host, port));
+    const headers = token ? { authorization: `Bearer ${token}` } : {};
+    let res;
+    try {
+        res = await fetch(`${url}/clusterchat`, { headers });
+    } catch {
         throw new Error(`no clusterchat connect is serving ${url}. Start one first, in another terminal: `
             + `npx clusterchat@latest connect '<invite link>'${args.port ? ` --port ${args.port}` : ''}`);
-    });
-    return { url, info };
+    }
+    if (res.status === 401) {
+        throw new Error(`could not authenticate to ${url} (set CLUSTERCHAT_TOKEN or run as the same user as clusterchat connect)`);
+    }
+    if (!res.ok) throw new Error(`${url}/clusterchat returned HTTP ${res.status}`);
+    const info = await res.json();
+    return { url, info, token };
 }
 
 async function setup(args) {
     const h = harnesses.find((x) => x.name === args._[1]);
     if (!h) throw new Error(`say which tool: ${harnesses.map((x) => x.name).join(', ')}`);
-    const { url, info } = await running(args);
-    if (!args.write) return console.log(h.setup(url, info));
+    const { url, info, token } = await running(args);
+    if (!args.write) return console.log(h.setup(url, info, token));
     if (h.name !== 'opencode') throw new Error(`--write is for opencode. For ${h.label}, run: clusterchat claude`);
     // Merged into the file here, never over it: other providers and the
     // user's own default model stay.
     const file = 'opencode.json';
     const had = existsSync(file) ? readText(file, 'utf8') : null;
-    const merged = mergeConfig(had, url, info);
+    const merged = mergeConfig(had, url, info, token);
     if (!merged) {
         console.log(`  ${file} has comments or is not plain JSON, so it was left alone. Add this under its "provider":\n`);
-        return console.log(providerSnippet(url, info));
+        return console.log(providerSnippet(url, info, token));
     }
     writeText(file, JSON.stringify(merged.json, null, 2) + '\n');
     const model = `clusterchat/${info.id}`;
@@ -516,23 +557,42 @@ async function setup(args) {
 // `clusterchat claude [args]`: Claude Code with every model it may pick set
 // to the cluster's, through the connect running on --port. Its own
 // arguments pass through as they are.
+const NO_CLAUDE = 'Claude Code is not installed. Install it with: npm install -g @anthropic-ai/claude-code';
+
 async function claude(args, rest) {
-    const { url, info } = await running(args);
-    const child = spawn('claude', rest, { stdio: 'inherit', shell: process.platform === 'win32',
-        env: { ...process.env, ...claudeEnv(url, info) } });
+    const { url, info, token } = await running(args);
+    const env = { ...process.env, ...claudeEnv(url, info, token) };
+    let spec;
+    try {
+        spec = resolveClaudeSpawn(rest, { env });
+    } catch (err) {
+        if (err.code === 'ENOENT') throw new Error(NO_CLAUDE);
+        throw err;
+    }
+    const child = spawn(spec.command, spec.args, { stdio: 'inherit', ...spec.options, env });
     await new Promise((resolve, reject) => {
-        child.once('error', (err) => reject(err.code === 'ENOENT'
-            ? new Error('Claude Code is not installed. Install it with: npm install -g @anthropic-ai/claude-code') : err));
+        child.once('error', (err) => reject(err.code === 'ENOENT' ? new Error(NO_CLAUDE) : err));
         child.once('exit', (code, signal) => { process.exitCode = code ?? (signal ? 1 : 0); resolve(); });
     });
 }
 
 // What the `connect` on this port is doing, from its /clusterchat.
 async function status(args) {
-    const url = `http://${args.host ?? HOST}:${Number(args.port ?? PORT)}`;
-    const s = await fetch(`${url}/clusterchat`).then((r) => r.json()).catch(() => {
+    const host = args.host ?? HOST, port = Number(args.port ?? PORT);
+    const url = hostUrl(host, port);
+    const token = args.token ?? (process.env.CLUSTERCHAT_TOKEN || readBridgeToken(host, port));
+    const headers = token ? { authorization: `Bearer ${token}` } : {};
+    let res;
+    try {
+        res = await fetch(`${url}/clusterchat`, { headers });
+    } catch {
         throw new Error(`no clusterchat connect is running with a bridge on ${url}`);
-    });
+    }
+    if (res.status === 401) {
+        throw new Error(`could not authenticate to ${url} (set CLUSTERCHAT_TOKEN or run as the same user as clusterchat connect)`);
+    }
+    if (!res.ok) throw new Error(`${url}/clusterchat returned HTTP ${res.status}`);
+    const s = await res.json();
     console.log(`  cluster  ${s.room} · ${s.model} · ${s.gpus} GPU${s.gpus === 1 ? '' : 's'} · ${s.ready ? 'ready' : 'no link'}`);
     const l = s.lending;
     if (!l) console.log('  lending  no');
@@ -548,8 +608,12 @@ async function cache(args) {
         console.log(`  cleared ${CACHE_DIR}`);
     } else if (args._[1]) throw new Error(`unknown "cache ${args._[1]}". Run clusterchat cache, or clusterchat cache clear.`);
     else {
-        const { bytes, files } = await cacheSize();
-        console.log(`  ${size(bytes)} in ${files} file${files === 1 ? '' : 's'} at ${CACHE_DIR}`
+        const { bytes, files, models } = await cacheSize();
+        const parts = [];
+        if (files) parts.push(`${files} file${files === 1 ? '' : 's'}`);
+        if (models) parts.push(`${models} model${models === 1 ? '' : 's'}`);
+        if (!parts.length) parts.push('0 files');
+        console.log(`  ${size(bytes)} in ${parts.join(' and ')} at ${CACHE_DIR}`
             + (bytes ? '\n  clusterchat cache clear  deletes them; lending downloads them again' : ''));
     }
 }
@@ -563,7 +627,7 @@ try {
     if (argv[0] === 'claude') {
         const ours = ['claude'];
         for (let i = 1; i < argv.length; i++) {
-            if (/^--(port|host)$/.test(argv[i])) ours.push(argv[i], argv[++i]);
+            if (/^--(port|host|token)$/.test(argv[i])) ours.push(argv[i], argv[++i]);
             else rest.push(argv[i]);
         }
         argv.splice(0, argv.length, ...ours);

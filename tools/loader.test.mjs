@@ -376,5 +376,264 @@ console.log('\nloadEmbed / loadHead: each end uploads only the table it reads');
     }
 }
 
+console.log('\nbucket 07: loader bounds, HC weights, partial-failure cleanup, range edge cases & linear gating');
+{
+    const {
+        loadClient, loadHead, loadWeights, loadFileInto,
+        uploadExpertRecords, dimsFromManifest, checkManifest,
+    } = await import('../web/model/loader.js');
+
+    const gpu = () => {
+        let live = 0;
+        const device = {
+            features: new Set(),
+            pushErrorScope() {}, popErrorScope: async () => null,
+            createBuffer: ({ size }) => {
+                live += size;
+                let dead = false;
+                return { size, destroy() { if (!dead) { dead = true; live -= size; } } };
+            },
+            queue: { writeBuffer(buf, _, data) { buf.data = Array.from(data); } },
+        };
+        return { device, live: () => live };
+    };
+
+    // 1. dimsFromManifest / checkManifest linear gating.
+    {
+        const indexedHybrid = {
+            hidden: 8, n_layer: 2, n_head: 2, n_kv_head: 2, head_dim: 4, ffn: 16, vocab: 16,
+            weight_layout: 'out_in', layer_types: ['full_attention', 'indexed_attention'],
+            indexer: { n_heads: 1, head_dim: 4, budget: 4, ratio: 2 },
+        };
+        const dIdx = dimsFromManifest(indexedHybrid);
+        ok('full_attention + indexed_attention hybrid does not populate d.linear', dIdx.linear === undefined);
+        ok('checkManifest passes for full_attention + indexed_attention hybrid',
+            checkManifest(indexedHybrid, dIdx).length === 0, JSON.stringify(checkManifest(indexedHybrid, dIdx)));
+
+        const allLinear = {
+            hidden: 8, n_layer: 2, n_head: 2, n_kv_head: 2, head_dim: 4, ffn: 16, vocab: 16,
+            weight_layout: 'out_in', layer_types: ['linear_attention', 'linear_attention'],
+            linear_num_key_heads: 2, linear_num_value_heads: 4,
+            linear_key_head_dim: 4, linear_value_head_dim: 4, linear_conv_kernel_dim: 4,
+        };
+        const dLin = dimsFromManifest(allLinear);
+        ok('uniform all-linear_attention model populates d.linear', dLin.linear?.nV === 4 && dLin.linear?.group === 2);
+        ok('checkManifest validates linear heads even when uniform linear_attention',
+            checkManifest({ ...allLinear, linear_num_value_heads: 3 }).some((p) => p.includes('not divisible')));
+    }
+
+    // 2. loadFile() & loadFileInto() HTTP 200 / oversized 206 edge cases.
+    {
+        // Server returns 206 on range 0, then 200 (whole body) on range 1.
+        const small = Buffer.alloc(10 * 1024 * 1024, 0xab);
+        let reqs = 0;
+        const s200 = createServer((req, res) => {
+            reqs++;
+            if (!req.headers.range) { res.writeHead(503); res.end(); return; }
+            if (reqs === 2) {
+                const slice = small.subarray(0, 8 * 1024 * 1024);
+                res.writeHead(206, { 'content-range': `bytes 0-${slice.length - 1}/${small.length}`,
+                                     'content-length': String(slice.length) });
+                res.end(slice);
+                return;
+            }
+            res.writeHead(200, { 'content-length': String(small.length) });
+            res.end(small);
+        });
+        await new Promise((r) => s200.listen(0, '127.0.0.1', r));
+        const u200 = `http://127.0.0.1:${s200.address().port}`;
+        const got = await loadFile(u200, 'f.bin', undefined, { bytes: small.length, retries: 0 });
+        ok('loadFile handles HTTP 200 on chunk 2+ cleanly when body matches total',
+            Buffer.from(got).equals(small));
+        s200.close();
+
+        // Server returns oversized 206 chunk.
+        const sOver = createServer((req, res) => {
+            if (!req.headers.range) { res.writeHead(503); res.end(); return; }
+            const chunk = Buffer.alloc(500, 1);
+            res.writeHead(206, { 'content-range': 'bytes 0-99/100', 'content-length': '500' });
+            res.end(chunk);
+        });
+        await new Promise((r) => sOver.listen(0, '127.0.0.1', r));
+        const uOver = `http://127.0.0.1:${sOver.address().port}`;
+        let overErr = null;
+        try { await loadFile(uOver, 'f.bin', undefined, { bytes: 100, retries: 0 }); } catch (e) { overErr = e; }
+        ok('loadFile rejects oversized 206 with descriptive Error (not RangeError)',
+            overErr && !(overErr instanceof RangeError) && /exceeding total/.test(overErr.message),
+            overErr?.message);
+        let overIntoErr = null;
+        try { await loadFileInto(uOver, 'f.bin', async () => {}, { bytes: 100, retries: 0 }); } catch (e) { overIntoErr = e; }
+        ok('loadFileInto rejects oversized 206 with descriptive Error',
+            overIntoErr && !(overIntoErr instanceof RangeError) && /exceeding/.test(overIntoErr.message),
+            overIntoErr?.message);
+        sOver.close();
+
+        // loadFileInto: HTTP 200 shorter than `from` must throw Error, not RangeError.
+        const sShort200 = createServer((_, res) => {
+            res.writeHead(200, { 'content-length': '10' });
+            res.end(Buffer.alloc(10));
+        });
+        await new Promise((r) => sShort200.listen(0, '127.0.0.1', r));
+        const uShort = `http://127.0.0.1:${sShort200.address().port}`;
+        let shortErr = null;
+        try { await loadFileInto(uShort, 'f.bin', async () => {}, { bytes: 100, from: 50, retries: 0 }); }
+        catch (e) { shortErr = e; }
+        ok('loadFileInto rejects truncated HTTP 200 without RangeError',
+            shortErr && !(shortErr instanceof RangeError) && /HTTP 200 body size/.test(shortErr.message),
+            shortErr?.message);
+        sShort200.close();
+    }
+
+    // 3. loadWeights preserves HC mixer weights & cleans up buffers on partial failures.
+    {
+        const H = 4, V = 4, R = 2, C = 2, W = H * C;
+        const f32 = (n) => Buffer.alloc(n * 4);
+        const mkBin = (specs) => {
+            let off = 0;
+            const entries = [], parts = [];
+            for (const [name, shape] of specs) {
+                const sz = shape.reduce((a, b) => a * b, 1) * 4;
+                entries.push({ name, shape, offset: off, size: sz });
+                parts.push(f32(sz / 4));
+                off += sz;
+            }
+            return { buf: Buffer.concat(parts), entries };
+        };
+        const clientBin = mkBin([
+            ['wte', [V, H]],
+            ['mixer_norm', [W]],
+            ['mixer_down', [R, W]],
+            ['mixer_up', [W, R]],
+        ]);
+        const lmBin = mkBin([['lm_head', [V, H]]]);
+        const blkSpecs = [
+            ['q_proj', [H, H]], ['k_proj', [H, H]], ['v_proj', [H, H]], ['o_proj', [H, H]],
+            ['gate_proj', [H, H]], ['up_proj', [H, H]], ['down_proj', [H, H]],
+            ['hc_attn_norm', [W]], ['hc_attn_down', [R, W]], ['hc_attn_up', [W, R]], ['hc_attn_inject', [C, W]],
+            ['hc_mlp_norm', [W]], ['hc_mlp_down', [R, W]], ['hc_mlp_up', [W, R]], ['hc_mlp_inject', [C, W]],
+        ];
+        const blk0 = mkBin(blkSpecs);
+        const manifest = {
+            model: 'hc-tiny', dtype: 'f32', weight_layout: 'out_in',
+            hidden: H, n_layer: 2, n_head: 1, n_kv_head: 1, head_dim: H, ffn: H, vocab: V,
+            tied_lm_head: false, hc: { count: C, lowrank: R },
+            files: {
+                'client.bin': clientBin.entries,
+                'lm_head.bin': lmBin.entries,
+                'block_00.bin': blk0.entries,
+                'block_01.bin': blk0.entries,
+            },
+        };
+        const bins = { 'client.bin': clientBin.buf, 'lm_head.bin': lmBin.buf, 'block_00.bin': blk0.buf };
+        let failFile = null;
+        const srv = createServer((req, res) => {
+            const name = req.url.slice(1);
+            if (name === failFile || !bins[name]) { res.writeHead(404); res.end(); return; }
+            const body = bins[name];
+            if (req.headers.range) {
+                const [a, b] = req.headers.range.replace('bytes=', '').split('-').map(Number);
+                res.writeHead(206, { 'content-range': `bytes ${a}-${b}/${body.length}` });
+                res.end(body.subarray(a, b + 1));
+                return;
+            }
+            res.writeHead(200, { 'content-length': String(body.length) });
+            res.end(body);
+        });
+        await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+        const baseUrl = `http://127.0.0.1:${srv.address().port}`;
+        const d = dimsFromManifest(manifest);
+
+        // HC loadWeights returns mixer_norm, mixer_down, mixer_up.
+        const g1 = gpu();
+        const w = await loadWeights(g1.device, { baseUrl, manifest, d, blocks: [0, 1] });
+        ok('loadWeights preserves HC mixer_norm, mixer_down, mixer_up',
+            Boolean(w.wte && w.lm_head && w.mixer_norm && w.mixer_down && w.mixer_up));
+
+        // loadWeights partial failure on block_01 destroys shared + block_00 buffers.
+        const g2 = gpu();
+        let wErr = null;
+        try { await loadWeights(g2.device, { baseUrl, manifest, d, blocks: [0, 2] }); } catch (e) { wErr = e; }
+        ok('loadWeights destroys shared + earlier blocks on partial failure', wErr !== null && g2.live() === 0,
+            `live=${g2.live()}`);
+
+        // loadClient partial failure on lm_head.bin destroys client.bin buffers.
+        failFile = 'lm_head.bin';
+        const g3 = gpu();
+        let cErr = null;
+        try { await loadClient(g3.device, { baseUrl, manifest, d }); } catch (e) { cErr = e; }
+        ok('loadClient destroys client.bin buffers when lm_head.bin fails', cErr !== null && g3.live() === 0,
+            `live=${g3.live()}`);
+
+        // loadHead partial failure destroys newly loaded norm, but NOT borrowed `have` buffers.
+        const g4 = gpu();
+        let hErr = null;
+        try { await loadHead(g4.device, { baseUrl, manifest, d }); } catch (e) { hErr = e; }
+        ok('loadHead destroys newly loaded norm when lm_head.bin fails', hErr !== null && g4.live() === 0,
+            `live=${g4.live()}`);
+
+        const g5 = gpu();
+        const borrowed = {
+            mixer_norm: g5.device.createBuffer({ size: W * 4 }),
+            mixer_down: g5.device.createBuffer({ size: R * W * 4 }),
+            mixer_up: g5.device.createBuffer({ size: W * R * 4 }),
+        };
+        const beforeLive = g5.live();
+        try { await loadHead(g5.device, { baseUrl, manifest, d, have: borrowed }); } catch {}
+        ok('loadHead preserves borrowed `have` buffers when lm_head.bin fails', g5.live() === beforeLive,
+            `live=${g5.live()}, want=${beforeLive}`);
+
+        // uploadTensors rejects unknown dtype & wrong byte size.
+        failFile = null;
+        const badDtypeManifest = { ...manifest, files: {
+            ...manifest.files,
+            'lm_head.bin': [{ name: 'lm_head', shape: [V, H], offset: 0, size: V * H * 4, dtype: 'bf16' }],
+        } };
+        let dtErr = null;
+        try { await loadHead(gpu().device, { baseUrl, manifest: badDtypeManifest, d, have: borrowed }); }
+        catch (e) { dtErr = e; }
+        ok('uploadTensors rejects unsupported per-tensor dtype cleanly',
+            /unsupported dtype bf16/.test(dtErr?.message ?? ''), dtErr?.message);
+
+        const badSizeManifest = { ...manifest, files: {
+            ...manifest.files,
+            'lm_head.bin': [{ name: 'lm_head', shape: [V, H], offset: 0, size: 8 }],
+        } };
+        let szErr = null;
+        try { await loadHead(gpu().device, { baseUrl, manifest: badSizeManifest, d, have: borrowed }); }
+        catch (e) { szErr = e; }
+        ok('uploadTensors rejects size mismatch against shape',
+            /size is 8 bytes, expected 64/.test(szErr?.message ?? ''), szErr?.message);
+
+        srv.close();
+    }
+
+    // 4. uploadExpertRecords validates expert count, slice size, alignment, and record bounds.
+    {
+        const dMoe = { hidden: 4, moe: { nExp: 2, K: 1, inter: 4 } };
+        const blob = new ArrayBuffer(2 * 256);
+        const goodDesc = {
+            file: 'e.bin', experts: 2, record_bytes: 256,
+            slices: [
+                { name: 'gate', shape: [4, 4], dtype: 'f32', offset: 0, size: 64 },
+                { name: 'up', shape: [4, 4], dtype: 'f32', offset: 64, size: 64 },
+                { name: 'down', shape: [4, 4], dtype: 'f32', offset: 128, size: 64 },
+            ],
+        };
+        const expectFail = async (desc, re, label) => {
+            let err = null;
+            try { await uploadExpertRecords(gpu().device, blob, desc, dMoe); } catch (e) { err = e; }
+            ok(label, err && re.test(err.message), err?.message);
+        };
+        await expectFail({ ...goodDesc, experts: 1 }, /has 1 experts, expected 2/,
+            'uploadExpertRecords rejects desc.experts !== m.nExp');
+        await expectFail({ ...goodDesc, slices: [{ ...goodDesc.slices[0], size: 32 }, goodDesc.slices[1], goodDesc.slices[2]] },
+            /size is 32 bytes, expected 64/, 'uploadExpertRecords rejects wrong f32 slice size');
+        await expectFail({ ...goodDesc, slices: [{ ...goodDesc.slices[0], offset: 2 }, goodDesc.slices[1], goodDesc.slices[2]] },
+            /not 4-byte aligned/, 'uploadExpertRecords rejects unaligned slice offset');
+        await expectFail({ ...goodDesc, slices: [{ ...goodDesc.slices[0], offset: 224 }, goodDesc.slices[1], goodDesc.slices[2]] },
+            /exceeds record_bytes/, 'uploadExpertRecords rejects slice exceeding record_bytes');
+    }
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

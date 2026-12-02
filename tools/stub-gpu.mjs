@@ -95,6 +95,8 @@ export function makeGpu({ timestamps = false, fallback = null } = {}) {
         // length the next peer in the chain checks.
         createBuffer: ({ size }) => tracked(size),
         createShaderModule: () => ({}),
+        createBindGroupLayout: (desc) => ({ desc }),
+        createPipelineLayout: (desc) => ({ desc }),
         createComputePipeline: () => ({ getBindGroupLayout: () => ({}) }),
         createBindGroup: ({ entries = [] }) => ({
             __tags: entries.map((e) => e.resource?.buffer?.__tag).filter(Boolean),

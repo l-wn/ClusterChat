@@ -12,9 +12,10 @@
 export const DEFAULT_BUDGET = 32 * 1024 ** 3;
 
 // entries: [{ key, bytes, used }], used a timestamp. Returns the keys to
-// delete, oldest first, so that what remains fits `budget`.
-export function evictions(entries, budget, keep = null) {
-    let total = entries.reduce((a, e) => a + e.bytes, 0);
+// delete, oldest first, so that what remains (plus `needed` incoming bytes)
+// fits `budget`.
+export function evictions(entries, budget, keep = null, needed = 0) {
+    let total = entries.reduce((a, e) => a + e.bytes, 0) + Math.max(0, needed);
     const out = [];
     for (const e of [...entries].sort((a, b) => a.used - b.used)) {
         if (total <= budget) break;

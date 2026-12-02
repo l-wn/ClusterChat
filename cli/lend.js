@@ -14,7 +14,8 @@ const GB = 2 ** 30;
 // `log(text, { error })` writes a line. `onChange()` asks for a redraw.
 // `downloads` is cache.js's { hit, fetched } counts, to say where the weights came from.
 // `onLit()` is called the moment lending begins, for the box's light-up.
-export function makeLender(engine, { log = () => {}, onChange = () => {}, downloads = null, onLit = () => {} } = {}) {
+export function makeLender(engine, { log = () => {}, onChange = () => {}, downloads = null,
+                                     onLit = () => {}, experts = null } = {}) {
     // off -> starting -> lending | failed. `progress` is the last progress
     // text while starting (shown pinned, not logged: there are many).
     // `rates` is the last minute of tok/s samples, for the sparkline.
@@ -59,7 +60,14 @@ export function makeLender(engine, { log = () => {}, onChange = () => {}, downlo
                 }[d.code];
                 if (said) log(said(), { error: /^gpu-(lost|error)$/.test(d.code) });
                 if (/^(whole|limit|ceiling|grow-stopped)$/.test(d.code)) { state.progress = null; state.fraction = null; }
-                if (d.code === 'gpu-lost') state.phase = 'failed';
+                if (d.code === 'gpu-lost') {
+                    clearInterval(timer);
+                    timer = null;
+                    state.progress = null;
+                    state.fraction = null;
+                    state.phase = 'failed';
+                    state.note = d.cause?.message ?? d.text;
+                }
                 onChange();
             } else if (type === 'grow') {
                 log(`grew to ${size(engine.vramBytes)}`);
@@ -74,7 +82,7 @@ export function makeLender(engine, { log = () => {}, onChange = () => {}, downlo
             state.progress = 'checking this GPU…';
             onChange();
             const before = downloads && { ...downloads };
-            const r = await engine.serve({});
+            const r = await engine.serve(experts ? { experts } : {});
             if (r.role !== 'worker') {
                 state.phase = 'failed';
                 state.note = r.cause?.message ?? r.note;
@@ -99,7 +107,7 @@ export function makeLender(engine, { log = () => {}, onChange = () => {}, downlo
 
         setLimit(bytes) { engine.setVramLimit(bytes); onChange(); },
 
-        stop() { clearInterval(timer); state.phase = 'off'; },
+        stop() { clearInterval(timer); timer = null; state.phase = 'off'; },
 
         // What the status line and /clusterchat show.
         get stats() {

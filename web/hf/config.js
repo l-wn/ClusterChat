@@ -158,7 +158,7 @@ const unknown = (key, v, where = '') =>
 export function classify(key, where = '') {
     if (where === 'rope') return ROPE.has(key) ? 'read' : 'unknown';
     if (where === 'composite' && COMPOSITE.has(key)) return 'read';
-    if (MUST[key]) return 'must';
+    if (Object.hasOwn(MUST, key)) return 'must';
     if (where === '' && (READ.has(key) || READ_PATTERNS.some((p) => p.test(key)))) return 'read';
     return inert(key) ? 'inert' : 'unknown';
 }
@@ -173,7 +173,7 @@ export function checkConfig(config) {
     if (composite) {
         for (const [key, v] of Object.entries(config)) {
             if (v === null || COMPOSITE.has(key) || inert(key)) continue;
-            add(MUST[key] ? MUST[key](v, config) : unknown(key, v));
+            add(Object.hasOwn(MUST, key) ? MUST[key](v, config) : unknown(key, v));
         }
     }
     if (String(cfg.model_type ?? '').startsWith('gemma')) {
@@ -182,23 +182,24 @@ export function checkConfig(config) {
     }
     for (const [key, v] of Object.entries(cfg)) {
         if (v === null) continue;                 // unset
-        if (MUST[key]) { add(MUST[key](v, cfg)); continue; }
+        if (Object.hasOwn(MUST, key)) { add(MUST[key](v, cfg)); continue; }
         if (READ.has(key) || READ_PATTERNS.some((p) => p.test(key)) || inert(key)) continue;
         add(unknown(key, v));
     }
     // Which position scheme: the kernel has the plain form and Llama 3's.
-    const scheme = [cfg.rope_parameters, cfg.rope_scaling].find((r) => r && typeof r === 'object') ?? {};
-    const ropeType = scheme.rope_type || scheme.type || 'default';
-    if (ropeType === 'llama3') {
-        const missing = LLAMA3_ROPE_KEYS.filter((k) => !(k in scheme));
-        if (missing.length) add(`rope_type 'llama3' but rope_scaling is missing ${missing.join(', ')}`);
-    } else if (ropeType !== 'default') {
-        add(`rope_type '${ropeType}': the rope kernel implements only the plain form ` +
-            `and Llama 3's NTK-aware ('llama3') scaling`);
-    }
+    // Validate both rope_parameters and rope_scaling when both are present so
+    // an unsupported scaling in one is never masked by a default in the other.
     for (const nest of ['rope_parameters', 'rope_scaling']) {
         const rope = cfg[nest];
         if (!rope || typeof rope !== 'object') continue;
+        const ropeType = rope.rope_type || rope.type || 'default';
+        if (ropeType === 'llama3') {
+            const missing = LLAMA3_ROPE_KEYS.filter((k) => !Object.hasOwn(rope, k));
+            if (missing.length) add(`rope_type 'llama3' but ${nest} is missing ${missing.join(', ')}`);
+        } else if (ropeType !== 'default') {
+            add(`rope_type '${ropeType}': the rope kernel implements only the plain form ` +
+                `and Llama 3's NTK-aware ('llama3') scaling`);
+        }
         for (const [key, v] of Object.entries(rope)) {
             if (v !== null && !ROPE.has(key)) add(unknown(key, v, `${nest}.`));
         }
@@ -248,7 +249,7 @@ const NEEDS_VALUE = ['rms_norm_eps', 'max_position_embeddings', 'num_key_value_h
 // The text config with its family's defaults filled in, and the reasons a
 // missing setting cannot be filled.
 export function withDefaults(cfg) {
-    const defaults = FAMILY_DEFAULTS[cfg.model_type];
+    const defaults = Object.hasOwn(FAMILY_DEFAULTS, cfg.model_type) ? FAMILY_DEFAULTS[cfg.model_type] : null;
     if (defaults) {
         const set = Object.fromEntries(Object.entries(cfg).filter(([, v]) => v !== null));
         return { cfg: { ...cfg, ...defaults, ...set }, errors: [] };

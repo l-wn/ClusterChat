@@ -68,6 +68,10 @@ export const LIMITS = {
     pen: 64, ban: 4096,
 };
 
+// Temperatures below this threshold behave as greedy argmax to prevent
+// overflow when dividing logits by tiny positive values.
+const TEMP_MIN = 1e-6;
+
 // Returns `opts` clamped to LIMITS, for a row of `vocab` logits. A value that
 // is not a finite number is replaced by the sampler's default; the job does
 // not fail.
@@ -76,8 +80,9 @@ export function clampSampling(opts = {}, vocab = Infinity) {
         typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : dflt;
     const id = (v) => Number.isInteger(v) && v >= 0 && v < vocab;
 
+    const rawTemp = num(opts.temp, LIMITS.temp, 0);
     const out = {
-        temp: num(opts.temp, LIMITS.temp, 0),
+        temp: rawTemp < TEMP_MIN ? 0 : rawTemp,
         topK: Math.trunc(num(opts.topK, LIMITS.topK, 0)),
         rep: num(opts.rep, LIMITS.rep, 1.0),
         freq: num(opts.freq, LIMITS.freq, 0),
@@ -86,8 +91,15 @@ export function clampSampling(opts = {}, vocab = Infinity) {
         ban: null,
     };
     if (Array.isArray(opts.pen)) {
-        out.pen = opts.pen.slice(0, LIMITS.pen).filter((p) =>
-            Array.isArray(p) && id(p[0]) && Number.isFinite(p[1]) && p[1] >= 0);
+        const seen = new Map();
+        const lim = Math.min(opts.pen.length, LIMITS.pen);
+        for (let i = 0; i < lim; i++) {
+            const p = opts.pen[i];
+            if (!Array.isArray(p) || !id(p[0]) || !Number.isFinite(p[1]) || p[1] <= 0) continue;
+            const prev = seen.get(p[0]);
+            if (prev === undefined || p[1] > prev) seen.set(p[0], p[1]);
+        }
+        out.pen = [...seen];
     }
     if (Array.isArray(opts.ban)) out.ban = opts.ban.slice(0, LIMITS.ban).filter(id);
     return out;
@@ -146,13 +158,27 @@ export function candidatesFor(opts, vocab) {
 // token, `vals` is the whole row), in ascending token order.
 function sampleCore(vals, ids, opts, vocab) {
     const { temp, topK, rep, freq, pres, pen, ban } = clampSampling(opts, vocab);
-    const adjusted = Float32Array.from(vals);
+    const adjusted = new Float32Array(vals.length);
+    for (let i = 0; i < vals.length; i++) {
+        const v = vals[i];
+        // Sanitize NaN to -Infinity while preserving +Infinity (highest logit).
+        adjusted[i] = Number.isNaN(v) ? -Infinity : v;
+    }
     let slot = (id) => id;
     if (ids) {
         const at = new Map(ids.map((id, i) => [id, i]));
         slot = (id) => at.get(id);
     }
     const token = (i) => (ids ? ids[i] : i);
+    const banned = ban?.length ? new Set(ban) : null;
+    const firstUnbanned = () => {
+        if (!banned) return token(0);
+        for (let i = 0; i < adjusted.length; i++) {
+            const id = token(i);
+            if (!banned.has(id)) return id;
+        }
+        return token(0);
+    };
 
     if (ban) {
         for (const id of ban) {
@@ -166,50 +192,72 @@ function sampleCore(vals, ids, opts, vocab) {
             const i = slot(id);
             if (i === undefined) continue;
             let v = adjusted[i];
+            if (!Number.isFinite(v)) continue;
             if (rep !== 1.0) v = v > 0 ? v / rep : v * rep;
             v -= pres + Math.min(freq * count, PEN_CAP);
-            adjusted[i] = v;
+            adjusted[i] = Number.isNaN(v) ? -Infinity : v;
         }
     }
 
     if (temp <= 0) {
-        let bestI = 0, bestV = -Infinity;
+        let bestI = -1, bestV = -Infinity;
         for (let i = 0; i < adjusted.length; i++) {
             if (adjusted[i] > bestV) { bestV = adjusted[i]; bestI = i; }
         }
-        return token(bestI);
+        return bestI >= 0 ? token(bestI) : firstUnbanned();
     }
 
-    const scaled = adjusted.map((v) => v / temp);
     if (topK > 0 && topK < vocab) {
         // The cutoff is the k-th largest logit, found with an insertion-sorted
         // window of the k best: one pass, O(n·k). Most tokens are rejected
         // with one comparison.
         const best = new Float32Array(topK).fill(-Infinity);
-        for (let i = 0; i < scaled.length; i++) {
-            const v = scaled[i];
+        for (let i = 0; i < adjusted.length; i++) {
+            const v = adjusted[i];
             if (v <= best[topK - 1]) continue;
             let j = topK - 1;
             while (j > 0 && best[j - 1] < v) { best[j] = best[j - 1]; j--; }
             best[j] = v;
         }
         const cutoff = best[topK - 1];
-        for (let i = 0; i < scaled.length; i++) if (scaled[i] < cutoff) scaled[i] = -Infinity;
+        for (let i = 0; i < adjusted.length; i++) if (adjusted[i] < cutoff) adjusted[i] = -Infinity;
     }
 
     let maxV = -Infinity;
-    for (const v of scaled) if (v > maxV) maxV = v;
+    for (let i = 0; i < adjusted.length; i++) if (adjusted[i] > maxV) maxV = adjusted[i];
+    if (maxV === -Infinity) return firstUnbanned();
+
+    // Divide by temp in f64 only after subtracting maxV, avoiding Float32
+    // overflow at small temperatures. If maxV is +Infinity, assign uniform
+    // weight to the +Infinity tokens (the exact softmax limit).
+    const weights = new Float64Array(adjusted.length);
     let sum = 0;
-    for (let i = 0; i < scaled.length; i++) {
-        const e = scaled[i] === -Infinity ? 0 : Math.exp(scaled[i] - maxV);
-        scaled[i] = e;
-        sum += e;
+    let lastValid = -1;
+    if (maxV === Infinity) {
+        for (let i = 0; i < adjusted.length; i++) {
+            if (adjusted[i] === Infinity) {
+                weights[i] = 1;
+                sum += 1;
+                lastValid = i;
+            }
+        }
+    } else {
+        for (let i = 0; i < adjusted.length; i++) {
+            const v = adjusted[i];
+            if (v === -Infinity) continue;
+            const e = Math.exp((v - maxV) / temp);
+            weights[i] = e;
+            sum += e;
+            if (e > 0) lastValid = i;
+        }
     }
+    if (!(sum > 0) || !Number.isFinite(sum) || lastValid < 0) return firstUnbanned();
+
     const r = Math.random() * sum;
     let cum = 0;
-    for (let i = 0; i < scaled.length; i++) {
-        cum += scaled[i];
+    for (let i = 0; i < weights.length; i++) {
+        cum += weights[i];
         if (r < cum) return token(i);
     }
-    return token(scaled.length - 1);
+    return token(lastValid);
 }

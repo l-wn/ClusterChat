@@ -25,15 +25,16 @@
 import { makeBufferedArray, unpackError } from './serve-protocol.js';
 import { installRtcHost } from './rtc-host.js';
 import { source as tokenizerSource } from './model/tokenizer.js';
-import { OFFLOAD_DEFAULT_BYTES } from './split.js';
+import { OFFLOAD_DEFAULT_BYTES, claimPositions } from './split.js';
 
 // A snapshot before the worker has sent one. Every field reads as "nothing
 // yet", which is what the page showed before connect() resolved anyway.
 const EMPTY = {
     net: null, role: 'spectator', canPrompt: null, dims: null, ctxLen: 0, ctxMax: 0,
     ran: 0, vramBytes: 0, expertHostBytes: 0, vramLimit: Infinity, blocksPerSec: null, lastStopReason: null,
-    lastPromptTokens: 0, lastFed: 0, lastProfile: null, meshTag: null, manifest: null,
-    conversation: null, history: new Uint32Array(0), runner: null, capacity: null,
+    lastPromptTokens: 0, lastFed: 0, lastShared: 0, lastProfile: null, hybrid: false, meshTag: null,
+    manifest: null, conversation: null, history: new Uint32Array(0), runner: null,
+    congestion: null, share: null, capacity: null, offloadCost: null, claimCost: null,
 };
 
 // The `net` the page reads. Its roster and scalars are the snapshot's; its
@@ -61,6 +62,7 @@ export class EngineClient {
     #worker = null;
     #rtc = null;
     #buffered = null;
+    #onPageHide = null;
     #onEvent;
     #opts;
     #seq = 0;
@@ -68,6 +70,8 @@ export class EngineClient {
     #gens = new Map();
     #net = new NetView(this);
     #started = null;
+    #ready = false;
+    #dropped = false;
     #convSeq = 0;
 
     snap = EMPTY;
@@ -83,12 +87,12 @@ export class EngineClient {
 
     // Lazy, and the only place a Worker is constructed.
     start() {
+        if (this.#dropped) return Promise.reject(new Error('engine dropped'));
         if (this.#started) return this.#started;
         this.#worker = new Worker(new URL('./serve-worker.js', import.meta.url),
                                   { type: 'module', name: 'clusterchat-serve' });
         this.#worker.addEventListener('message', (e) => this.#receive(e.data));
-        this.#worker.addEventListener('error', (e) =>
-            console.error('the serving worker failed:', e.message ?? e));
+        this.#worker.addEventListener('error', (e) => this.#onWorkerError(e));
         if (this.#opts.wire !== 'bc') {
             this.#buffered = makeBufferedArray();
             this.#rtc = installRtcHost({
@@ -98,16 +102,79 @@ export class EngineClient {
         }
         // net.js reports the tokens this GPU ran as the tab goes. A worker
         // never gets pagehide, so the page forwards it.
-        globalThis.addEventListener?.('pagehide', () => {
-            try { this.#worker.postMessage({ t: 'cmd', id: 0, name: 'pagehide' }); } catch { /* going */ }
-        });
-        this.#started = this.call('init', { ...this.#opts, buffered: this.#buffered });
+        this.#onPageHide = () => {
+            try { this.#worker?.postMessage({ t: 'cmd', id: 0, name: 'pagehide' }); } catch { /* going */ }
+        };
+        globalThis.addEventListener?.('pagehide', this.#onPageHide);
+        this.#started = this.call('init', { ...this.#opts, buffered: this.#buffered })
+            .then((v) => { this.#ready = true; return v; });
         return this.#started;
+    }
+
+    #emit(type, detail) {
+        try { this.#onEvent(type, detail); }
+        catch (err) { console.error(`onEvent(${type}) threw; the page carried on:`, err); }
+    }
+
+    #onWorkerError(e) {
+        console.error('the serving worker failed:', e?.message ?? e);
+        const err = new Error(e?.message || 'the serving worker failed');
+        // Terminate the worker and mark this client dead so an uncaught worker
+        // exception cannot leave the worker still generating while the client
+        // has ended its waiters.
+        this.#dropped = true;
+        this.#ready = false;
+        if (this.#onPageHide) {
+            globalThis.removeEventListener?.('pagehide', this.#onPageHide);
+            this.#onPageHide = null;
+        }
+        const worker = this.#worker;
+        this.#worker = null;
+        this.#started = null;
+        this.#rtc?.stop();
+        this.#rtc = null;
+        worker?.terminate?.();
+        for (const w of this.#waiting.values()) w.reject(err);
+        this.#waiting.clear();
+        for (const q of this.#gens.values()) {
+            q.push({ t: 'gend', ok: false, fatal: true,
+                     err: { name: err.name, message: err.message } });
+        }
+        this.#gens.clear();
+        this.snap = {
+            ...this.snap,
+            role: 'spectator',
+            canPrompt: false,
+            runner: null,
+            vramBytes: 0,
+            expertHostBytes: 0,
+            net: this.snap.net && {
+                ...this.snap.net,
+                online: false,
+                connected: false,
+                links: [],
+                open: [],
+            },
+        };
+        if (this.snap.net) this.#emit('change', {});
+        this.#emit('status', {
+            code: 'worker-failed',
+            cause: err,
+            text: `The serving worker stopped (${err.message}). Reload the page.`,
+            error: true,
+            pill: 'engine stopped',
+        });
     }
 
     // --- The bridge ---
 
     call(name, args = {}) {
+        if (this.#dropped) return Promise.reject(new Error('engine dropped'));
+        if (name !== 'init' && !this.#ready) {
+            let p;
+            try { p = this.start(); } catch (err) { return Promise.reject(err); }
+            return p.then(() => this.call(name, args));
+        }
         const id = ++this.#seq;
         return new Promise((resolve, reject) => {
             this.#waiting.set(id, { resolve, reject });
@@ -122,8 +189,7 @@ export class EngineClient {
         if (m.snap) this.snap = m.snap;
         switch (m.t) {
         case 'ev':
-            try { this.#onEvent(m.type, m.detail); }
-            catch (err) { console.error(`onEvent(${m.type}) threw; the page carried on:`, err); }
+            this.#emit(m.type, m.detail);
             return;
         case 'res': {
             const w = this.#waiting.get(m.id);
@@ -175,7 +241,13 @@ export class EngineClient {
             try { tokenizerSource(r.weightsUrl); }
             catch (err) { console.warn('tokenizer source:', err.message); }
         }
-        return { manifest: r.manifest, canPrompt: r.canPrompt };
+        return {
+            manifest: r.manifest,
+            canPrompt: r.canPrompt,
+            notice: r.notice ?? null,
+            warnings: r.warnings ?? [],
+            chatTemplate: r.chatTemplate ?? null,
+        };
     }
 
     serve(args = {}) { return this.call('serve', args); }
@@ -187,10 +259,49 @@ export class EngineClient {
 
     // Fire and forget: the worker's generate() polls the flag this sets, and
     // with the closed loop the tokens already fed still arrive.
-    stop() { this.call('stop').catch(() => {}); }
+    stop() { if (this.#worker) this.call('stop').catch(() => {}); }
 
-    rewind(n) { this.#tell('rewind', { n }); }
-    drop() { this.call('drop').catch(() => {}); }
+    rewind(n) { return this.#tell('rewind', { n }); }
+    drop() {
+        this.#dropped = true;
+        this.#ready = false;
+        if (this.#onPageHide) {
+            globalThis.removeEventListener?.('pagehide', this.#onPageHide);
+            this.#onPageHide = null;
+        }
+        const worker = this.#worker;
+        this.#worker = null;
+        this.#started = null;
+        if (!worker) {
+            this.#rtc?.stop();
+            this.#rtc = null;
+            return;
+        }
+        let cleaned = false;
+        const finish = () => {
+            if (cleaned) return;
+            cleaned = true;
+            clearTimeout(timer);
+            this.#rtc?.stop();
+            this.#rtc = null;
+            worker.terminate?.();
+            for (const w of this.#waiting.values()) w.reject(new Error('engine dropped'));
+            this.#waiting.clear();
+            for (const q of this.#gens.values()) {
+                q.push({ t: 'gend', ok: false, fatal: true, err: { message: 'engine dropped' } });
+            }
+            this.#gens.clear();
+        };
+        const timer = setTimeout(finish, 250);
+        timer.unref?.();
+        try {
+            const id = ++this.#seq;
+            this.#waiting.set(id, { resolve: finish, reject: finish });
+            worker.postMessage({ t: 'cmd', id, name: 'drop', args: {} });
+        } catch {
+            finish();
+        }
+    }
 
     // --- Chats ---
     //
@@ -240,29 +351,53 @@ export class EngineClient {
     // would come off a snapshot taken before the drain and rewind the wrong
     // number of tokens, leaving the next turn conditioned on text nobody saw.
     async *generate(text, opts = {}) {
+        if (this.#dropped) throw new Error('engine dropped');
+        if (!this.#worker) throw new Error('engine not started');
+        if (!this.#ready && this.#started) await this.#started;
+        if (this.#dropped || !this.#worker) throw new Error('engine dropped');
         const id = ++this.#seq;
         const q = makeQueue();
         this.#gens.set(id, q);
         this.#worker.postMessage({ t: 'gen', id, text, opts });
         let ended = false;
+        let accum = '';
         try {
             for (;;) {
                 const m = await q.next();
-                if (m.t === 'tok') { yield m.chunk; continue; }
+                if (m.t === 'tok') {
+                    const delta = m.delta ?? '';
+                    accum += delta;
+                    yield { text: accum, delta, tokenId: m.tokenId, trace: m.trace };
+                    continue;
+                }
                 ended = true;
                 if (!m.ok) throw unpackError(m.err);
                 return;
             }
         } finally {
-            if (!ended) {
-                this.#worker.postMessage({ t: 'genreturn', id });
-                // The reply carries the settled snapshot; #receive applies it.
-                for (;;) {
-                    const m = await q.next();
-                    if (m.t === 'returned' || m.t === 'gend') break;
+            try {
+                if (!ended && this.#worker) {
+                    this.#worker.postMessage({ t: 'genreturn', id });
+                    // Wait specifically for 'returned' so the worker's
+                    // generator finally (drain, lastFed, #generating) has
+                    // settled and #receive has applied its snapshot.
+                    let gendErr = null;
+                    for (;;) {
+                        const m = await q.next();
+                        if (m.t === 'returned') {
+                            if (m.ok === false) throw unpackError(m.err);
+                            if (gendErr) throw unpackError(gendErr);
+                            break;
+                        }
+                        if (m.t === 'gend') {
+                            if (m.fatal) throw unpackError(m.err);
+                            if (!m.ok) gendErr = m.err;
+                        }
+                    }
                 }
+            } finally {
+                this.#gens.delete(id);
             }
-            this.#gens.delete(id);
         }
     }
 
@@ -275,7 +410,10 @@ export class EngineClient {
     get dims() { return this.snap.dims; }
     get ctxLen() { return this.snap.ctxLen; }
     get ctxMax() { return this.snap.ctxMax; }
+    get hybrid() { return !!this.snap.hybrid; }
     get ran() { return this.snap.ran; }
+    get congestion() { return this.snap.congestion ?? null; }
+    get share() { return this.snap.share ?? null; }
     get vramBytes() { return this.snap.vramBytes; }
     get expertHostBytes() { return this.snap.expertHostBytes ?? 0; }
     get vramLimit() { return this.snap.vramLimit; }
@@ -283,6 +421,7 @@ export class EngineClient {
     get lastStopReason() { return this.snap.lastStopReason; }
     get lastPromptTokens() { return this.snap.lastPromptTokens; }
     get lastFed() { return this.snap.lastFed; }
+    get lastShared() { return this.snap.lastShared ?? 0; }
     get lastProfile() { return this.snap.lastProfile; }
     get meshTag() { return this.snap.meshTag; }
     get manifest() { return this.snap.manifest; }
@@ -301,12 +440,12 @@ export class EngineClient {
     // worked out here from the two sums the worker sent (engine.js
     // offloadCosts), as engine.js #capacity does.
     capacityFor(bytes, experts = undefined) {
-        const cost = this.claimCostFor(experts);
+        const cost = this.#offloadCostFor(experts);
         if (cost) {
             const net = this.snap.net;
             if (!net?.positions || !(bytes > 0)) return 0;
             const budget = Number.isFinite(bytes) ? bytes : OFFLOAD_DEFAULT_BYTES;
-            const n = Math.max(0, Math.min(Math.floor((budget - cost.fixed) / cost.per) || 0, net.positions));
+            const n = claimPositions(cost, budget, net.positions);
             return n >= Math.max(1, net.minBlocks || 1) ? n : 0;
         }
         const table = this.snap.capacity;
@@ -316,15 +455,20 @@ export class EngineClient {
         return table[Math.min(Math.max(gb, 0), table.length - 2)] ?? 0;
     }
 
-    // What a claim costs a tab given `experts`: `fixed` bytes whatever it
-    // holds plus `per` bytes a position. Null when the tab would not offload
-    // (a dense model, no `experts`, 'resident') or before the manifest: the
-    // capacity table covers those.
-    claimCostFor(experts = undefined) {
+    #offloadCostFor(experts) {
         const c = this.snap.offloadCost;
         if (!c || !experts?.mode || experts.mode === 'resident') return null;
         return experts.vramBytes != null
-            ? { fixed: c.set.fixed + experts.vramBytes, per: c.set.per } : c.auto;
+            ? { fixed: c.set.fixed + experts.vramBytes, per: c.set.per,
+                ...(c.set.whole != null && { whole: c.set.whole + experts.vramBytes }) }
+            : c.auto;
+    }
+
+    // What a claim costs a tab given `experts`: `fixed` bytes whatever it
+    // holds plus `per` bytes a position. Matches Engine.claimCostFor() for
+    // both offloaded and dense/resident models; null before connect().
+    claimCostFor(experts = undefined) {
+        return this.#offloadCostFor(experts) ?? this.snap.claimCost ?? null;
     }
 
     // The worker's own state, for web/dev/harness.js. Includes `lag`, the

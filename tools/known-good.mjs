@@ -2,8 +2,9 @@
 // page's full check (web/hf/source.js hfModel, the same code the page runs),
 // with what the page needs to offer one instead of a model that cannot run
 // (web/hf/verdict.js suggest): name, family, parameter count, active
-// parameters for a MoE model, and the graphics card memory the create page
-// would show at the default chat length.
+// parameters for a MoE model, and the figure the create page shows on the
+// model's own tile once it is picked: its weights alone, with none of the
+// chat memory a chat length or prefix count adds (create.js CHAT0).
 //
 //   node tools/known-good.mjs            # needs network; reads configs and headers, no weights
 //
@@ -15,7 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hfModel } from '../web/hf/source.js';
-import { costDims, modelBytes, expertsTotalBytes, positions, DEFAULT_CTX, SNAP_SLOTS } from '../web/split.js';
+import { costDims, modelBytes, endBytes, blockWeightBytes, expertsTotalBytes, CONTEXTS } from '../web/split.js';
 import { dimsFromManifest } from '../web/model/loader.js';
 import { claimCost } from '../web/model/budget.js';
 import { familyOf } from '../web/hf/verdict.js';
@@ -46,6 +47,8 @@ const SEEDS = [
 
 const OUT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'web', 'hf', 'known-good.json');
 const GIB = 2 ** 30;
+// The fewest shared prefixes the create page offers (create.js SNAPS[0]).
+const SNAPS_MIN = 4;
 
 // "30B-A3B" says its active size; otherwise estimate it from the experts'
 // share of the bytes (q8 stores ~1.06 bytes a weight).
@@ -63,12 +66,19 @@ for (const id of SEEDS) {
         const model = await hfModel(`hf:${id}:q8`);
         const man = model.manifest;
         const d = costDims(man);
-        // A MoE model as the create page prices it: what one computer must
-        // lend to hold it all with experts offloaded (budget.js claimCost).
-        const ctx = Math.min(DEFAULT_CTX, man.n_pos ?? Infinity);
-        const cost = d.moe ? claimCost(dimsFromManifest(man), { ctx, snaps: SNAP_SLOTS, offload: true }) : null;
-        const gib = (cost ? cost.fixed + positions(d.n_layer) * cost.per
-            : modelBytes(d, { nMax: ctx, snaps: SNAP_SLOTS })) / GIB;
+        // As create.js sizesOf() and its model tile: the smallest setup (the
+        // shortest chat, the fewest prefixes) less the chat memory in it. On
+        // a dense model that is the weights. A MoE model is priced as what
+        // one computer must lend to hold it all with experts offloaded
+        // (budget.js claimCost), so its figure keeps the expert cache and
+        // working memory, as the tile does.
+        const ctx = CONTEXTS.filter((c) => !man.n_pos || c <= man.n_pos)[0] ?? man.n_pos ?? CONTEXTS[0];
+        const least = modelBytes(d, { nMax: ctx, snaps: SNAPS_MIN });
+        let weights = endBytes(d, 'embed') + endBytes(d, 'head') + (d.stored?.mtp ?? 0);
+        for (let i = 0; i < d.n_layer; i++) weights += blockWeightBytes(d, { index: i });
+        const chat0 = Math.max(0, least - weights);
+        const cost = d.moe ? claimCost(dimsFromManifest(man), { ctx, snaps: SNAPS_MIN, offload: true }) : null;
+        const gib = ((cost ? cost.whole : least) - chat0) / GIB;
         const info = await model.repo.info();
         const params = info.params ?? null;
         const config = await model.repo.json('config.json');

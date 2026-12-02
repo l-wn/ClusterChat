@@ -14,7 +14,7 @@ const GB = 2 ** 30;
 // { name, total, used, shared } in bytes, one per GPU found. Never throws.
 export async function readGpus() {
     const found = [...await nvidia(), ...await amd()];
-    if (!found.length && process.platform === 'darwin' && process.arch === 'arm64') found.push(apple());
+    if (!found.length && process.platform === 'darwin' && process.arch === 'arm64') found.push(await apple());
     return found;
 }
 
@@ -46,10 +46,39 @@ async function amd() {
     return out;
 }
 
+// `vm_stat` prints the page size in its header and one page count per line.
+// On macOS, inactive, speculative, and purgeable pages are reclaimable under
+// allocation pressure, unlike `os.freemem()` which reports only free pages.
+export function parseVmStat(text) {
+    const ps = /page size of (\d+) bytes/i.exec(text);
+    if (!ps) return null;
+    const pageSize = Number(ps[1]);
+    if (!(pageSize > 0)) return null;
+    const pages = (label) => {
+        const m = new RegExp(`^${label}:\\s*(\\d+)\\.?\\s*$`, 'im').exec(text);
+        return m ? Number(m[1]) : null;
+    };
+    const free = pages('Pages free');
+    const inactive = pages('Pages inactive');
+    if (free === null || inactive === null) return null;
+    const speculative = pages('Pages speculative') ?? 0;
+    const purgeable = pages('Pages purgeable') ?? 0;
+    return (free + inactive + speculative + purgeable) * pageSize;
+}
+
 // Metal lets the GPU use about three quarters of system memory by default.
-function apple() {
-    const total = os.totalmem() * 0.75;
-    return { name: 'Apple GPU', total, used: Math.min(total, os.totalmem() - os.freemem()), shared: true };
+export function appleMemory(totalmem, availBytes) {
+    const total = totalmem * 0.75;
+    const used = Math.max(0, Math.min(total, totalmem - availBytes));
+    return { name: 'Apple GPU', total, used, shared: true };
+}
+
+async function apple() {
+    const vmAvail = await new Promise((resolve) => {
+        execFile('vm_stat', [], { timeout: 5000 },
+            (err, stdout) => resolve(err ? null : parseVmStat(stdout)));
+    });
+    return appleMemory(os.totalmem(), vmAvail ?? os.freemem());
 }
 
 // The GPU that matches the WebGPU adapter's label, else the one with the most

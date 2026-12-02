@@ -9,12 +9,143 @@
 // reused for later ranges of the same file until the CDN refuses it.
 
 import { chatFormat } from './ingest.js';
+import { assertSafeRepoPath, abortedError } from './safetensors.js';
+import { readPreTokenizer } from '../model/pretokenizer.js';
 
 export const HUB = 'https://huggingface.co';
 
 // One range request, body included, gets this long. Ranges are a few MiB
 // (safetensors.js PIECE), so even a slow link finishes well inside it.
 const RANGE_MS = 120000;
+
+// Maximum bytes read from an HTTP 200 fallback response (when a server
+// ignores Range). Large files must be served with HTTP 206 Range support.
+export const RANGE_200_MAX = 32 * 1024 * 1024;
+
+// Validates a bare `<org>/<name>` HuggingFace model ID, rejecting `.` and `..`
+// path traversal segments.
+function assertValidModelId(id, ref = id) {
+    if (typeof id !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(id)) {
+        throw Object.assign(new Error(`${ref}: not a HuggingFace model id (expected <org>/<name>)`), { permanent: true });
+    }
+    const [org, name] = id.split('/');
+    if (org === '.' || org === '..' || name === '.' || name === '..') {
+        throw Object.assign(new Error(`${ref}: not a HuggingFace model id (expected <org>/<name>)`), { permanent: true });
+    }
+    return id;
+}
+
+function assertValidRevision(revision, ref = revision) {
+    if (typeof revision !== 'string' || !/^[\w./-]+$/.test(revision)
+        || revision.split('/').some((seg) => !seg || seg === '.' || seg === '..')) {
+        throw Object.assign(new Error(`${ref}: bad revision`), { permanent: true });
+    }
+    return revision;
+}
+
+export const encodeRepoPath = (path) => assertSafeRepoPath(path).split('/').map(encodeURIComponent).join('/');
+
+// Reads bytes [from, to] (inclusive) from a Range response (206) or a full-body
+// fallback response (200) with strict byte caps so an untrusted server cannot
+// force unbounded memory allocation.
+export async function readRangeResponse(r, from, to, label, { maxFullBytes = RANGE_200_MAX } = {}) {
+    const want = to - from + 1;
+    const clRaw = r.headers?.get?.('content-length');
+    const cl = clRaw != null && /^\d+$/.test(clRaw.trim()) ? Number(clRaw.trim()) : null;
+
+    if (r.status === 206) {
+        if (cl !== null && cl > want) {
+            await r.body?.cancel?.().catch(() => {});
+            throw Object.assign(new Error(`${label}: 206 response length ${cl} exceeds requested ${want} bytes`), { permanent: true });
+        }
+        if (r.body?.getReader) {
+            const reader = r.body.getReader();
+            const cap = cl ?? want;
+            const out = new Uint8Array(cap);
+            let total = 0;
+            try {
+                for (;;) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+                    if (total + chunk.byteLength > cap) {
+                        await reader.cancel().catch(() => {});
+                        throw Object.assign(new Error(`${label}: 206 response exceeded requested ${cap} bytes`), { permanent: true });
+                    }
+                    out.set(chunk, total);
+                    total += chunk.byteLength;
+                }
+            } finally {
+                reader.releaseLock();
+            }
+            if (cl !== null && total < cl) {
+                throw new Error(`${label}: truncated 206 response (${total} of ${cl} bytes)`);
+            }
+            return total === out.byteLength ? out : out.slice(0, total);
+        }
+        const buf = new Uint8Array(await r.arrayBuffer());
+        if (buf.byteLength > want) {
+            throw Object.assign(new Error(`${label}: 206 response length ${buf.byteLength} exceeds requested ${want} bytes`), { permanent: true });
+        }
+        if (cl !== null && buf.byteLength < cl) {
+            throw new Error(`${label}: truncated 206 response (${buf.byteLength} of ${cl} bytes)`);
+        }
+        return buf;
+    }
+
+    if (r.status === 200) {
+        const need = to + 1;
+        if (need > maxFullBytes) {
+            await r.body?.cancel?.().catch(() => {});
+            throw Object.assign(new Error(`${label}: server ignored Range (HTTP 200) for offset ${from}..${to}`), { permanent: true });
+        }
+        if (cl !== null && cl > maxFullBytes) {
+            await r.body?.cancel?.().catch(() => {});
+            throw Object.assign(new Error(`${label}: server ignored Range (HTTP 200, Content-Length ${cl} exceeds ${maxFullBytes} bytes)`), { permanent: true });
+        }
+        if (r.body?.getReader) {
+            const reader = r.body.getReader();
+            const out = new Uint8Array(want);
+            let pos = 0, written = 0;
+            try {
+                for (;;) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+                    const chunkEnd = pos + chunk.byteLength;
+                    if (chunkEnd > from && pos < need) {
+                        const sliceStart = Math.max(0, from - pos);
+                        const sliceEnd = Math.min(chunk.byteLength, need - pos);
+                        out.set(chunk.subarray(sliceStart, sliceEnd), written);
+                        written += sliceEnd - sliceStart;
+                    }
+                    pos = chunkEnd;
+                    if (pos >= need) {
+                        await reader.cancel().catch(() => {});
+                        break;
+                    }
+                }
+            } finally {
+                reader.releaseLock();
+            }
+            if (cl !== null && pos < Math.min(cl, need)) {
+                throw new Error(`${label}: truncated HTTP 200 response (${pos} of ${Math.min(cl, need)} bytes)`);
+            }
+            return written === want ? out : out.subarray(0, written);
+        }
+        const buf = new Uint8Array(await r.arrayBuffer());
+        if (buf.byteLength > maxFullBytes) {
+            throw Object.assign(new Error(`${label}: server ignored Range (HTTP 200, body ${buf.byteLength} exceeds ${maxFullBytes} bytes)`), { permanent: true });
+        }
+        if (cl !== null && buf.byteLength < cl) {
+            throw new Error(`${label}: truncated HTTP 200 response (${buf.byteLength} of ${cl} bytes)`);
+        }
+        return buf.subarray(from, Math.min(need, buf.byteLength));
+    }
+
+    await r.body?.cancel?.().catch(() => {});
+    throw Object.assign(new Error(`${label}: unexpected range status ${r.status}`), { permanent: true, status: r.status });
+}
 
 // The hub every reference resolves against. A mirror or a test server can
 // stand in for huggingface.co (what HF_ENDPOINT does for the Python tools).
@@ -40,8 +171,8 @@ export function parseModelRef(ref) {
         const at = s.lastIndexOf('@');
         if (at > 0) { revision = s.slice(at + 1); s = s.slice(0, at); }
     }
-    if (!/^[\w.-]+\/[\w.-]+$/.test(s)) throw new Error(`${ref}: not a HuggingFace model id (expected <org>/<name>)`);
-    if (revision !== null && !/^[\w./-]+$/.test(revision)) throw new Error(`${ref}: bad revision`);
+    assertValidModelId(s, ref);
+    if (revision !== null) assertValidRevision(revision, ref);
     return { id: s, revision, dtype };
 }
 
@@ -56,7 +187,7 @@ export const isHf = (url) => typeof url === 'string' && /^hf:/i.test(url);
 // tokenizer). `ref` is an hf: reference.
 export function fileUrl(ref, path, hub = hubUrl) {
     const { id, revision } = parseModelRef(ref);
-    return `${hub}/${id}/resolve/${encodeURIComponent(revision ?? 'main')}/${path}`;
+    return `${hub}/${id}/resolve/${encodeURIComponent(revision ?? 'main')}/${encodeRepoPath(path)}`;
 }
 
 // An access token for gated and private repositories, used by every httpRepo
@@ -80,32 +211,49 @@ function fail(status, what, hadToken = false) {
     return err;
 }
 
+export function sleep(ms, signals = []) {
+    const active = signals.filter(Boolean);
+    for (const s of active) if (s.aborted) return Promise.reject(abortedError(s));
+    if (!active.length) return new Promise((res) => setTimeout(res, ms));
+    return new Promise((res, rej) => {
+        const cleanup = () => { for (const s of active) s.removeEventListener('abort', onAbort); };
+        const onAbort = (ev) => { clearTimeout(timer); cleanup(); rej(abortedError(ev.target)); };
+        const timer = setTimeout(() => { cleanup(); res(); }, ms);
+        for (const s of active) s.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
 // `files`, when given, is the repo's file listing (from info()): a file not in
 // it is known to be absent without asking, which keeps a browser's console
 // free of 404s for the optional ones.
 export function httpRepo(id, { revision = 'main', fetch: fetcher = globalThis.fetch, token = hubToken,
-                               hub = hubUrl, retries = 4, files = null } = {}) {
+                               hub = hubUrl, retries = 4, files = null, signal: repoSignal = null } = {}) {
+    assertValidModelId(id);
+    assertValidRevision(revision);
     const listed = files ? new Set(files) : null;
     const auth = token ? { Authorization: `Bearer ${token}` } : {};
     const refused = (status, what) => fail(status, what, Boolean(token));
     const memo = new Map();          // small files already read: path → promise
     const signed = new Map();        // path → the CDN URL its resolve redirected to
-    const url = (path) => `${hub}/${id}/resolve/${encodeURIComponent(revision)}/${path}`;
+    const url = (path) => `${hub}/${id}/resolve/${encodeURIComponent(revision)}/${encodeRepoPath(path)}`;
 
     // Retries a network failure, a 5xx or a 429 with backoff. Anything else
     // comes back to the caller, which knows whether a 404 is an error.
     async function get(target, headers) {
         let last;
         for (let attempt = 0; attempt <= retries; attempt++) {
+            if (repoSignal?.aborted) throw abortedError(repoSignal);
             try {
-                const r = await fetcher(target, { headers });
+                const init = repoSignal ? { headers, signal: repoSignal } : { headers };
+                const r = await fetcher(target, init);
                 if (r.status < 500 && r.status !== 429) return r;
                 last = fail(r.status, target.split('?')[0]);
                 await r.body?.cancel?.().catch(() => {});
             } catch (e) {
+                if (repoSignal?.aborted) throw abortedError(repoSignal);
                 last = e;
             }
-            if (attempt < retries) await new Promise((res) => setTimeout(res, 500 * 2 ** attempt));
+            if (attempt < retries) await sleep(500 * 2 ** attempt, [repoSignal]);
         }
         throw last;
     }
@@ -113,8 +261,8 @@ export function httpRepo(id, { revision = 'main', fetch: fetcher = globalThis.fe
     async function small(path) {
         if (listed && !listed.has(path)) return null;
         const r = await get(url(path), auth);
-        if (r.status === 404) return null;
-        if (!r.ok) throw refused(r.status, `${id}/${path}`);
+        if (r.status === 404) { await r.body?.cancel?.().catch(() => {}); return null; }
+        if (!r.ok) { await r.body?.cancel?.().catch(() => {}); throw refused(r.status, `${id}/${path}`); }
         return r;
     }
 
@@ -124,7 +272,7 @@ export function httpRepo(id, { revision = 'main', fetch: fetcher = globalThis.fe
         // The commit this revision names, and whether the repo is open.
         async info() {
             const r = await get(`${hub}/api/models/${id}/revision/${encodeURIComponent(revision)}`, auth);
-            if (!r.ok) throw refused(r.status, id);
+            if (!r.ok) { await r.body?.cancel?.().catch(() => {}); throw refused(r.status, id); }
             const j = await r.json();
             return { sha: j.sha, gated: Boolean(j.gated), private: Boolean(j.private),
                      files: (j.siblings ?? []).map((s) => s.rfilename),
@@ -149,13 +297,18 @@ export function httpRepo(id, { revision = 'main', fetch: fetcher = globalThis.fe
         // Request and body are retried as one: a large download usually
         // fails in the streamed body, and a deadline covers a connection
         // that goes silent, which fetch alone never reports.
-        async range(path, from, to) {
+        async range(path, from, to, { signal: callSignal = null } = {}) {
+            assertSafeRepoPath(path);
             const headers = { Range: `bytes=${from}-${to}` };
-            const want = to - from + 1;
+            const extSignals = [repoSignal, callSignal].filter(Boolean);
             let last;
             for (let attempt = 0; attempt <= retries; attempt++) {
+                for (const s of extSignals) if (s.aborted) throw abortedError(s);
                 const ac = new AbortController();
-                const timer = setTimeout(() => ac.abort(), RANGE_MS);
+                let timedOut = false;
+                const onExtAbort = () => ac.abort();
+                for (const s of extSignals) s.addEventListener('abort', onExtAbort, { once: true });
+                const timer = setTimeout(() => { timedOut = true; ac.abort(); }, RANGE_MS);
                 try {
                     let r = null;
                     const cdn = signed.get(path);
@@ -177,45 +330,38 @@ export function httpRepo(id, { revision = 'main', fetch: fetcher = globalThis.fe
                         // when a redirect leaves the origin.
                         const hop = await fetcher(url(path), { headers: { ...headers, ...auth },
                                                                redirect: 'manual', signal: ac.signal });
-                        const to = hop.headers?.get?.('location');
-                        if (hop.status >= 300 && hop.status < 400 && to) {
+                        const toLoc = hop.headers?.get?.('location');
+                        if (hop.status >= 300 && hop.status < 400 && toLoc) {
                             await hop.body?.cancel?.().catch(() => {});
-                            const cdnUrl = new URL(to, url(path)).href;
+                            const cdnUrl = new URL(toLoc, url(path)).href;
                             signed.set(path, cdnUrl);
                             r = await fetcher(cdnUrl, { headers, signal: ac.signal });
                         } else if (hop.type !== 'opaqueredirect') {
                             r = hop;                       // answered directly, or refused
                         }
                         if (r && !r.ok) {
-                            const err = refused(r.status, `${id}/${path}`);
-                            if (err.permanent) throw err;
-                            last = err;
-                            continue;
+                            await r.body?.cancel?.().catch(() => {});
+                            throw refused(r.status, `${id}/${path}`);
                         }
                     }
                     if (!r) {
                         r = await fetcher(url(path), { headers: { ...headers, ...auth }, signal: ac.signal });
                         if (!r.ok) {
-                            const err = refused(r.status, `${id}/${path}`);
-                            if (err.permanent) throw err;
-                            last = err;
-                            continue;
+                            await r.body?.cancel?.().catch(() => {});
+                            throw refused(r.status, `${id}/${path}`);
                         }
                         if (r.url && r.url !== url(path)) signed.set(path, r.url);
                     }
-                    const buf = new Uint8Array(await r.arrayBuffer());
-                    // A 200 means Range was ignored and this is the whole file.
-                    const got = r.status === 206 ? buf : buf.subarray(from, to + 1);
-                    // The last range of a file may be shorter than asked for.
-                    if (got.byteLength === want || r.status === 206) return got;
-                    last = new Error(`${id}/${path}: ${got.byteLength} of ${want} bytes`);
+                    return await readRangeResponse(r, from, to, `${id}/${path}`);
                 } catch (e) {
+                    for (const s of extSignals) if (s.aborted) throw abortedError(s);
                     if (e.permanent) throw e;
-                    last = ac.signal.aborted ? new Error(`${id}/${path}: no answer in ${RANGE_MS} ms`) : e;
+                    last = timedOut ? new Error(`${id}/${path}: no answer in ${RANGE_MS} ms`) : e;
                 } finally {
                     clearTimeout(timer);
+                    for (const s of extSignals) s.removeEventListener('abort', onExtAbort);
                 }
-                if (attempt < retries) await new Promise((res) => setTimeout(res, 500 * 2 ** attempt));
+                if (attempt < retries) await sleep(500 * 2 ** attempt, extSignals);
             }
             throw last;
         },
@@ -224,15 +370,27 @@ export function httpRepo(id, { revision = 'main', fetch: fetcher = globalThis.fe
 
 // --- re-uploads: a copy of a model, and where its original is ---
 
-const WEIGHTS = /^model[\w.-]*\.safetensors$/;
+// Matches what Shards.open() actually reads: either a single-file checkpoint
+// (`model.safetensors`) or a sharded index (`model.safetensors.index.json`).
+export const hasSafetensors = (files) =>
+    files.includes('model.safetensors') || files.includes('model.safetensors.index.json');
 
 // A repo's base models by relation, from its base_model: tags. A quantized or
 // re-formatted copy says `quantized`; a fine-tune says `finetune`.
 export function baseModels(tags) {
     const out = [];
     for (const t of tags ?? []) {
-        const m = /^base_model:(?:([a-z]+):)?(.+\/.+)$/.exec(t);
-        if (m) out.push({ relation: m[1] ?? 'plain', id: m[2] });
+        if (typeof t !== 'string') continue;
+        const m = /^base_model:(?:([a-z]+):)?(.+)$/.exec(t);
+        if (!m) continue;
+        const raw = m[2];
+        try {
+            const parsed = parseModelRef(raw);
+            if (parsed.id !== raw || parsed.revision !== null || parsed.dtype !== null) continue;
+            out.push({ relation: m[1] ?? 'plain', id: parsed.id });
+        } catch {
+            // Skip malformed or unsafe base_model tags.
+        }
     }
     return out;
 }
@@ -241,7 +399,13 @@ export function baseModels(tags) {
 // "<org>/<name>-GGUF" is usually a copy of "<org>/<name>".
 export const strippedName = (id) => {
     const bare = id.replace(/[-_.](GGUF|gguf|AWQ|awq|GPTQ|MLX|mlx|FP8|fp8|[48]bit|bnb-4bit|NVFP4|Q\d\w*|\d-bit|quantized)[\w.-]*$/, '');
-    return bare !== id ? bare : null;
+    if (bare === id) return null;
+    try {
+        const parsed = parseModelRef(bare);
+        return parsed.id === bare && parsed.revision === null && parsed.dtype === null ? bare : null;
+    } catch {
+        return null;
+    }
 };
 
 // Whether a repo is a copy of a model in a form this converter cannot read
@@ -254,7 +418,7 @@ export const strippedName = (id) => {
 // that a candidate exists.
 export function reupload({ id, files = [], tags = [], library = null, config = null }) {
     const quant = [config, config?.text_config].some((c) => c && (c.quantization_config || c.quantization));
-    const why = !files.some((f) => WEIGHTS.test(f))
+    const why = !hasSafetensors(files)
         ? (files.some((f) => f.endsWith('.gguf')) ? 'it holds only GGUF weights' : 'it holds no safetensors weights')
         : quant ? 'its weights are already quantized'
         : (library === 'mlx' || tags.includes('mlx')) ? 'it is an MLX export' : null;
@@ -286,15 +450,24 @@ export async function tokenizerFacts(repo) {
         problems.push('no tokenizer.json: a slow or SentencePiece tokenizer, which the client cannot run');
     } else {
         const kind = tokenizer.model?.type;
-        const pre = tokenizer.pre_tokenizer?.type;
-        if (kind !== 'BPE' || (pre !== 'ByteLevel' && pre !== 'Sequence')) {
-            problems.push(`tokenizer is ${kind ?? 'unknown'} with a ${pre ?? 'missing'} pre-tokenizer; ` +
-                `the client implements byte-level BPE only`);
+        if (kind !== 'BPE') {
+            problems.push(`tokenizer is ${kind ?? 'unknown'}; the client implements byte-level BPE only`);
+        } else {
+            const vocab = tokenizer.model?.vocab;
+            if (!vocab || typeof vocab !== 'object' || Array.isArray(vocab) || !Array.isArray(tokenizer.model?.merges)) {
+                problems.push('tokenizer.json missing model.vocab or model.merges');
+            }
+            try {
+                readPreTokenizer(tokenizer.pre_tokenizer);
+            } catch (e) {
+                problems.push(e.message);
+            }
         }
         const eos = typeof tokCfg.eos_token === 'string' ? tokCfg.eos_token : tokCfg.eos_token?.content;
         if (eos != null) {
+            const vocab = tokenizer.model?.vocab;
             eosTokenId = (tokenizer.added_tokens ?? []).find((t) => t.content === eos)?.id
-                ?? tokenizer.model?.vocab?.[eos] ?? null;
+                ?? (vocab && typeof vocab === 'object' && Object.hasOwn(vocab, eos) ? vocab[eos] : null);
         }
     }
     return { chatFormat: fmt, eosTokenId, template: Boolean(template), templateText: template, problems };

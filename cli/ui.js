@@ -11,7 +11,7 @@
 // (piped, NO_COLOR, TERM=dumb) there is no colour, no dashboard and nothing
 // pinned, just one plain line per event.
 
-import { LABEL, visible, k } from './screen.js';
+import { LABEL, visible, k, clip, stripControl } from './screen.js';
 
 const out = process.stdout;
 export const live = !!out.isTTY && !process.env.NO_COLOR && process.env.TERM !== 'dumb';
@@ -29,18 +29,9 @@ const clock = () => new Date().toTimeString().slice(0, 8);
 const pad = (s, w) => s + ' '.repeat(Math.max(0, w - s.length));
 
 // `s` cut to the terminal's width, so a pinned line never wraps and the
-// redraw always knows how many lines it drew. Escapes take no width.
-function fit(s) {
-    const w = (out.columns || 120) - 1;
-    let shown = 0, o = '';
-    for (let i = 0; i < s.length; i++) {
-        if (s[i] === '\x1b') { const j = s.indexOf('m', i); o += s.slice(i, j + 1); i = j; continue; }
-        if (shown === w - 1 && s.slice(i).replace(/\x1b\[[0-9;]*m/g, '').length > 1) return `${o}…\x1b[0m`;
-        o += s[i];
-        shown++;
-    }
-    return o;
-}
+// redraw always knows how many lines it drew. SGR escapes take no width;
+// non-SGR escapes and control characters are stripped.
+export const fit = (s, cols = out.columns || 120) => clip(s, cols - 1, '…\x1b[0m');
 
 // --- The pinned lines and the log above them ---
 
@@ -113,7 +104,9 @@ function drawDashboard() {
     const running = [...pinned].map((p) => `${indent}${p.line(spin).replace(/^ {3}/, '')}`);
     const used = head.reduce((n, l) => n + tall(l), 0);
     const room = Math.max(0, rows - used - foot.length);
-    const body = [...log.map((l) => `${indent}${l.replace(/^ {3}/, '')}`), ...running].slice(-room);
+    const body = room
+        ? [...log.map((l) => `${indent}${l.replace(/^ {3}/, '')}`), ...running].slice(-room)
+        : [];
     if (!body.length && dash.empty && room) body.push(`${indent}${c.dim(dash.empty)}`);
     while (body.length < room) body.push('');
     const lines = [...head, ...body, ...foot];
@@ -258,7 +251,7 @@ export function request({ agent }, totals) {
 function reason(err) {
     if (err.kind === 'context') return `too long: ${n(err.tokens)} tokens, the cluster holds ${n(err.max)}`;
     if (err.kind === 'busy') return 'the cluster is busy';
-    return err.message;
+    return stripControl(err.message ?? String(err));
 }
 
 // Send console output from the web/ code to the log.
@@ -267,7 +260,7 @@ function reason(err) {
 const QUIET = /^\s*PASS\s|^WebGPU adapter:|^kernel tests: (\d+)\/\1 passed|^link to peer \d+:/;
 export function capture() {
     const say = (...a) => {
-        const text = a.map((x) => typeof x === 'string' ? x : x?.message ?? String(x)).join(' ');
+        const text = stripControl(a.map((x) => typeof x === 'string' ? x : x?.message ?? String(x)).join(' '));
         if (!QUIET.test(text)) note(text);
     };
     console.log = console.info = console.warn = say;

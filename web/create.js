@@ -23,7 +23,7 @@ import { suggest, paramsLabel, isMoe, FAMILIES, browseUrl, badge, matchKnown, co
 // (written by tools/known-good.mjs).
 import KNOWN_GOOD from './hf/known-good.json' with { type: 'json' };
 import { openSource } from './model/sources.js';
-import { storedBytes, costDims, modelBytes, expertsTotalBytes, expertCacheFloor, positions, poolSlots, CONTEXTS, DEFAULT_CTX, SNAP_SLOTS, SESSIONS, MAX_PRIVATE_SNAPS } from './split.js';
+import { storedBytes, costDims, modelBytes, endBytes, blockWeightBytes, expertsTotalBytes, expertCacheFloor, positions, poolSlots, CONTEXTS, DEFAULT_CTX, SNAP_SLOTS, SESSIONS, MAX_PRIVATE_SNAPS } from './split.js';
 import { dimsFromManifest } from './model/loader.js';
 import { claimCost } from './model/budget.js';
 import { saveChoice, joinedKey } from './welcome.js';
@@ -39,9 +39,17 @@ const PER_PERSON_GB = 8;
 // are the figures from the last time they were worked out, shown until the
 // manifests load (or if they cannot).
 const SIZES = {
-    'qwen3.8-27b': { '4096_4': 29, '4096_12': 30.1, '4096_24': 31.9, '4096_48': 35.4, '8192_4': 29.3, '8192_12': 30.4, '8192_24': 32.2, '8192_48': 35.7, '16384_4': 29.8, '16384_12': 31, '16384_24': 32.7, '16384_48': 36.3, '32768_4': 30.9, '32768_12': 32.1, '32768_24': 33.9, '32768_48': 37.4 },
-    'qwen3.5-4b': { '4096_4': 5.6, '4096_12': 6, '4096_24': 6.6, '4096_48': 7.8, '8192_4': 5.8, '8192_12': 6.2, '8192_24': 6.8, '8192_48': 7.9, '16384_4': 6.1, '16384_12': 6.4, '16384_24': 7, '16384_48': 8.2, '32768_4': 6.6, '32768_12': 7, '32768_24': 7.6, '32768_48': 8.8 },
+    'qwen3.8-27b': { '4096_4': 30.1, '4096_12': 31.2, '4096_24': 33, '4096_48': 36.5, '8192_4': 30.4, '8192_12': 31.5, '8192_24': 33.3, '8192_48': 36.8, '16384_4': 31, '16384_12': 32.1, '16384_24': 33.9, '16384_48': 37.4, '32768_4': 32.2, '32768_12': 33.3, '32768_24': 35.1, '32768_48': 38.6 },
+    'qwen3.5-4b': { '4096_4': 6.1, '4096_12': 6.5, '4096_24': 7.1, '4096_48': 8.3, '8192_4': 6.3, '8192_12': 6.7, '8192_24': 7.2, '8192_48': 8.4, '16384_4': 6.6, '16384_12': 7, '16384_24': 7.6, '16384_48': 8.7, '32768_4': 7.2, '32768_12': 7.6, '32768_24': 8.2, '32768_48': 9.4 },
 };
+// GiB of chat memory (the KV cache) inside each model's smallest SIZES entry:
+// what the shortest chat length and fewest prefixes reserve on top of the
+// weights. The model's own figure is that entry less this, so the model tile
+// and the "Model weights" line show weights alone and the chat length line
+// carries all of the chat memory. Worked out with SIZES, by sizesOf().
+const CHAT0 = { 'qwen3.8-27b': 2.4, 'qwen3.5-4b': 0.9 };
+const chat0 = (id) => CHAT0[id] ?? 0;
+
 // MoE models' expert figures, in GiB, by id: `cache`, what each person
 // lending keeps on their GPU before any of the model's pieces (the expert
 // cache, the working memory and an end table: budget.js's `fixed`; the SIZES
@@ -93,9 +101,18 @@ let models = [
 ];
 const state = { model: LEGACY_MODEL, ctx: DEFAULT_CTX, snaps: SNAP_SLOTS, cap: '', expert: 0 };
 
-const k = (n) => `${n / 1024}K`;
+const k = (n) => (n >= 1024 && n % 1024 === 0 ? `${n / 1024}K` : n >= 1024 ? `${+(n / 1024).toFixed(1)}K` : String(n));
 // The chat lengths model `id` can have: the longest is its own limit.
-const ctxsOf = (id) => CONTEXTS.filter((n) => SIZES[id]?.[`${n}_${SNAPS[0]}`] != null);
+const ctxsOf = (id) => {
+    const t = SIZES[id];
+    if (!t) return [];
+    const suffix = `_${SNAPS[0]}`;
+    return Object.keys(t)
+        .filter((key) => key.endsWith(suffix))
+        .map((key) => Number(key.slice(0, -suffix.length)))
+        .filter((n) => Number.isFinite(n) && n > 0)
+        .sort((a, b) => a - b);
+};
 // A model's size at a chat length it may not reach: its longest instead.
 function gb(id, ctx, snaps) {
     const t = SIZES[id];
@@ -160,8 +177,8 @@ function priceCards() {
     const now = size(state);
     const own = (g, v) => {
         const id = g === 'model' ? v : state.model, low = ctxsOf(id)[0];
-        if (g === 'model') return gb(id, low, SNAPS[0]);
-        if (g === 'ctx') return gb(id, v, SNAPS[0]) - gb(id, low, SNAPS[0]);
+        if (g === 'model') return gb(id, low, SNAPS[0]) - chat0(id);
+        if (g === 'ctx') return gb(id, v, SNAPS[0]) - gb(id, low, SNAPS[0]) + chat0(id);
         return gb(id, state.ctx, v) - gb(id, state.ctx, SNAPS[0]);
     };
     document.querySelectorAll('[data-price]').forEach((p) => {
@@ -223,9 +240,11 @@ function render() {
     // Auto prices some expert cache into each piece (`pieces`); a set cache
     // is all in the per-person line.
     const withBase = gb(state.model, low, SNAPS[0]);
-    const base = withBase - (moe?.cache ?? 0) - (expertSet(state.model) ? moe.pieces : 0);
+    // The weights alone: the smallest setup less the chat memory in it, which
+    // the chat length line shows with whatever a longer chat adds.
+    const base = withBase - (moe?.cache ?? 0) - (expertSet(state.model) ? moe.pieces : 0) - chat0(state.model);
     const withCtx = gb(state.model, state.ctx, SNAPS[0]);
-    const ctxAdd = withCtx - withBase, snapAdd = gb(state.model, state.ctx, state.snaps) - withCtx;
+    const ctxAdd = withCtx - withBase + chat0(state.model), snapAdd = gb(state.model, state.ctx, state.snaps) - withCtx;
     const name = models.find((m) => m.id === state.model)?.name ?? state.model;
 
     showName(name);
@@ -263,7 +282,7 @@ function render() {
     cur('ctx', `${k(state.ctx)} tokens`);
     cur('snaps', `${state.snaps} prefixes`);
     cur('cap', state.cap ? `${state.cap} chats` : 'No limit');
-    cur('moe', state.expert ? `At least ${state.expert} GB expert cache` : 'Auto');
+    cur('moe', state.expert ? `${state.expert} GB+ cache` : 'Auto');
     cur('name', $('name').value.trim() || 'Not set');
 }
 
@@ -293,7 +312,7 @@ function renderLend() {
             + 'to hold their part of the model beside its expert cache and working memory.';
         return;
     }
-    const people = Math.ceil(rest / each);
+    const people = rest === 0 ? 0 : Math.ceil(rest / each);
     drawCrowd(lend, people);
     $('cover').innerHTML = rest === 0
         ? '<b>You can run it all yourself.</b> Invite people to make it faster.'
@@ -345,11 +364,13 @@ function sizesOf(man, id) {
     const full = off ? dimsFromManifest(man) : null;
     const N = positions(dims.n_layer);
     let each = 0, fixed0 = 0, pieces = 0;
-    for (const n of CONTEXTS.filter((c) => !man.n_pos || c <= man.n_pos)) {
+    const ctxList = CONTEXTS.filter((c) => !man.n_pos || c <= man.n_pos);
+    const offered = ctxList.length ? ctxList : (man.n_pos > 0 ? [man.n_pos] : [CONTEXTS[0]]);
+    for (const n of offered) {
         for (const s of SNAPS) {
             if (full) {
                 const c = claimCost(full, { ctx: n, sessions, slots, snaps: s, offload: true });
-                t[`${n}_${s}`] = (c.fixed + N * c.per) / GIB;
+                t[`${n}_${s}`] = c.whole / GIB;
                 each = Math.max(each, c.fixed);
                 // The same claim with the cache set by the creator: `fixed0`
                 // is what a person keeps beside it, `pieces` the cache Auto
@@ -362,6 +383,11 @@ function sizesOf(man, id) {
             }
         }
     }
+    // The chat memory in the smallest setup: its price less the weights, as
+    // the chat page counts them (peer.js positionWeights()).
+    let weights = endBytes(dims, 'embed') + endBytes(dims, 'head') + (dims.stored?.mtp ?? 0);
+    for (let i = 0; i < dims.n_layer; i++) weights += blockWeightBytes(dims, { index: i });
+    CHAT0[id] = Math.max(0, modelBytes(dims, { nMax: offered[0], snaps: SNAPS[0], sessions, slots }) - weights) / GIB;
     if (off) {
         // The least a set cache may be: the store's floor for any number of
         // layers a computer might hold (split.js expertCacheBytes), with room
@@ -507,9 +533,12 @@ function mark(i) {
 function showList() {
     if (!results.length) { closeList(); return; }
     list.innerHTML = results.map((r, i) => {
-        const [owner, name] = r.id.split('/');
+        const slash = r.id.indexOf('/');
+        const label = slash >= 0
+            ? `<span class="o-owner">${esc(r.id.slice(0, slash))}/</span>${esc(r.id.slice(slash + 1))}`
+            : esc(r.id);
         return `<li role="option" id="opt${i}" aria-selected="false" data-i="${i}">`
-            + `<span class="o-name"><span class="o-owner">${esc(owner)}/</span>${esc(name)}</span>`
+            + `<span class="o-name">${label}</span>`
             + (r.meta ? `<span class="o-meta">${esc(r.meta)}</span>` : '')
             + `<span class="badge ${r.badge.kind}"${r.badge.original ? ` title="Loads ${esc(r.badge.original)}"` : ''}>${esc(r.badge.label)}</span></li>`;
     }).join('');

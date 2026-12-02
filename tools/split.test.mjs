@@ -6,9 +6,11 @@ import {
     holds, holders, depths, minDepth, covers, gaps, size, place, assign,
     blockBytes, blockWeightBytes, kvRowBytes, modelBytes, endBytes, kvShare, recurrentStateBytes, replayLayerBytes, floorBlocks, budgetBlocks, costDims, MIN_BYTES,
     positions, headPos, blockRange, served, filling, coverage, EMBED,
+    CONTEXTS, runnerCtx, mtpBytes, positionBytes,
     SESSIONS, SLOTS, MAX_SESSIONS, SNAP_SLOTS, MAX_PRIVATE_SNAPS, poolSlots, runnerSessions,
     runnerSnaps, expertCacheBytes, expertsTotalBytes,
 } from '../web/split.js';
+import { claimCost, claimPositions } from '../web/model/budget.js';
 
 // The floor depends on the model, so every call passes one. Ten is
 // SmolLM2-135M's value, which these placement cases assume.
@@ -80,6 +82,23 @@ console.log('\ndepths / minDepth / covers: the whole health of the network');
         d[4] < d[8], `open ${d[4]}, border ${d[8]}`);
     ok("peer 1's open (right) side reads shallower than its shared border",
         d[11] < d[7], `open ${d[11]}, border ${d[7]}`);
+
+    // Non-integer or out-of-range endpoints must never corrupt the Int32Array
+    // difference array (TypedArray ignores non-integer/negative indices).
+    eq('fractional hi floors cleanly without leaking +1 to the rest of the line',
+        arr(depths([P(0, 0, 5.5)], 10)),
+        [1, 1, 1, 1, 1, 0, 0, 0, 0, 0]);
+    ok('fractional hi does not falsely report coverage',
+        covers([P(0, 0, 5.5)], 10) === false);
+    eq('fractional lo and hi floor cleanly',
+        arr(depths([P(0, 1.9, 4.1)], 6)),
+        [0, 1, 1, 1, 0, 0]);
+    eq('a range collapsing to empty after flooring adds nothing',
+        arr(depths([P(0, 2, 2.5)], 6)),
+        [0, 0, 0, 0, 0, 0]);
+    eq('intervals completely below 0 or above L add nothing',
+        arr(depths([P(0, -5, -1), P(1, -3, 0), P(2, 6, 10)], 6)),
+        [0, 0, 0, 0, 0, 0]);
 }
 
 // --- size: the floor ---
@@ -838,6 +857,108 @@ console.log('\nmoe: a block is priced with its experts');
     eq('a dense model has no cache', expertCacheBytes(costDims(SMOLLM2_135M), 1), 0);
     eq('the experts kept off the GPU are every experts file',
         expertsTotalBytes(stored), moeLayers.length * 8 * rec);
+}
+
+console.log('\ncostDims / positionBytes / runnerCtx / claimCost: pricing & budget edge cases');
+{
+    // 1. costDims preserves mtp and attn_bias (both spellings).
+    const mtpFiles = {
+        'client.bin': [{ name: 'wte', size: 1000 }, { name: 'norm', size: 100 }],
+        'lm_head.bin': [{ name: 'lm_head', size: 1000 }],
+        'mtp.bin': [{ name: 'mtp_w', size: 50000 }],
+    };
+    for (let i = 0; i < 4; i++) {
+        mtpFiles[`block_${String(i).padStart(2, '0')}.bin`] = [{ name: 'w', size: 20000 }];
+    }
+    const mtpManifest = {
+        ...SMOLLM2_135M, n_layer: 4, vocab: 1000, tied_lm_head: false, attn_bias: true,
+        mtp: { file: 'mtp.bin', draft_vocab: 500 },
+        files: mtpFiles,
+    };
+    const dMtp = costDims(mtpManifest);
+    ok('costDims preserves mtp', !!dMtp.mtp && dMtp.mtp.file === 'mtp.bin');
+    ok('costDims preserves attn_bias', dMtp.attn_bias === true);
+    ok('costDims preserves loader attnBias spelling',
+        costDims({ ...SMOLLM2_135M, attnBias: true }).attn_bias === true);
+    const kv1 = kvRowBytes(dMtp) * 4096 * 2 * SLOTS;
+    eq('mtpBytes prices stored.mtp plus KV layer', mtpBytes(dMtp, { nMax: 4096 }), 50000 + kv1);
+    const dNoBias = costDims(SMOLLM2_135M);
+    const dBias = costDims({ ...SMOLLM2_135M, attn_bias: true });
+    const qDim = SMOLLM2_135M.n_head * SMOLLM2_135M.head_dim;
+    const kv = SMOLLM2_135M.n_kv_head * SMOLLM2_135M.head_dim;
+    eq('formulaWeightBytes includes attn_bias when costDims receives it',
+        blockWeightBytes(dBias) - blockWeightBytes(dNoBias), (qDim + 2 * kv) * 4);
+
+    // 2. positionBytes forwards slots = poolSlots(sessions) to blockBytes & mtpBytes.
+    const pos32 = positionBytes(mtpManifest, { nMax: 4096, sessions: 32 });
+    const slots32 = poolSlots(32);
+    eq('positionBytes scales block KV slots by poolSlots(sessions)',
+        pos32[1], blockBytes(dMtp, { nMax: 4096, sessions: 32, slots: slots32, index: 0 }));
+    eq('positionBytes scales mtpBytes KV slots by poolSlots(sessions)',
+        pos32.at(-1), endBytes(dMtp, 'head') + mtpBytes(dMtp, { nMax: 4096, slots: slots32 }));
+
+    // 3. runnerCtx never returns 0/NaN when nPos is null/0/NaN and asked < CONTEXTS[0].
+    eq('runnerCtx(100, null, null) falls back to CONTEXTS[0]', runnerCtx(100, null, null), CONTEXTS[0]);
+    eq('runnerCtx(100, null, 0) falls back to CONTEXTS[0]', runnerCtx(100, null, 0), CONTEXTS[0]);
+    eq('runnerCtx(100, null, NaN) falls back to CONTEXTS[0]', runnerCtx(100, null, NaN), CONTEXTS[0]);
+    eq('runnerCtx(100, null, 2048) clamps to nPos', runnerCtx(100, null, 2048), 2048);
+
+    // 4. claimCost / claimPositions accounts for both end tables on untied offloaded MoE models.
+    const GiB = 2 ** 30, MiB = 2 ** 20;
+    const Lmoe = 16, Nmoe = positions(Lmoe);
+    const moeFiles = {
+        'client.bin': [{ name: 'wte', size: GiB }, { name: 'norm', size: 16384 }],
+        'lm_head.bin': [{ name: 'lm_head', size: GiB }],
+    };
+    const moeExperts = {};
+    for (let i = 0; i < Lmoe; i++) {
+        const k = `block_${String(i).padStart(2, '0')}`;
+        moeFiles[`${k}.bin`] = [{ name: 'w', size: 40 * MiB }];
+        moeExperts[k] = { file: `${k}.experts.bin`, experts: 16, record_bytes: 2 * MiB,
+                          align: 4096, size: 32 * MiB, slices: [] };
+    }
+    const { dimsFromManifest } = await import('../web/model/loader.js');
+    const untiedMan = {
+        hidden: 2048, n_layer: Lmoe, n_head: 16, n_kv_head: 2, head_dim: 128, ffn: 4096,
+        vocab: 248320, n_pos: 16384, tied_lm_head: false, dtype: 'q8',
+        moe_num_experts: 16, moe_top_k: 2, moe_intermediate_size: 512,
+        moe_shared_expert_intermediate_size: 512, moe_shared_gate: true,
+        files: moeFiles, experts: moeExperts,
+    };
+    const untiedMoe = dimsFromManifest(untiedMan);
+    const cost = claimCost(untiedMoe, { ctx: 4096, sessions: 8, slots: 2, snaps: 4, offload: true });
+    const linearWhole = cost.fixed + Nmoe * cost.per;
+    ok('untied offloaded MoE whole cost exceeds linear fixed + N*per',
+        cost.whole > linearWhole + 500 * MiB,
+        `whole=${(cost.whole / GiB).toFixed(2)} GiB, linear=${(linearWhole / GiB).toFixed(2)} GiB`);
+    eq('budget between linearWhole and cost.whole caps claim at N - 1',
+        claimPositions(cost, linearWhole + 100 * MiB, Nmoe), Nmoe - 1);
+    eq('budget at cost.whole claims all N positions',
+        claimPositions(cost, cost.whole, Nmoe), Nmoe);
+
+    const tiedMoe = dimsFromManifest({ ...untiedMan, tied_lm_head: true });
+    const tiedCost = claimCost(tiedMoe, { ctx: 4096, sessions: 8, slots: 2, snaps: 4, offload: true });
+    eq('tied model whole cost matches fixed + N*per',
+        tiedCost.whole, tiedCost.fixed + Nmoe * tiedCost.per);
+
+    // 5. PLE replayLayerBytes and blockBytes charge pleRing + pleGn on d.ple.layer.
+    const { pleRingBytes, rowWidth, SPEC_COLS } = await import('../web/split.js');
+    const pleDims = costDims({
+        ...SMOLLM2_135M,
+        layer_types: ['linear_attention', 'linear_attention', 'full_attention', 'full_attention'],
+        linear_num_key_heads: 4, linear_num_value_heads: 8,
+        linear_key_head_dim: 32, linear_value_head_dim: 32, linear_conv_kernel_dim: 4,
+        hc: { count: 2, lowrank: 16 },
+        ple: { layer: 0, conv_kernel: 4, dilation: 2, embed_dim: 32 },
+    });
+    const baseReplay = replayLayerBytes(pleDims);
+    const pleReplay = replayLayerBytes(pleDims, SPEC_COLS, true);
+    eq('replayLayerBytes with ple=true adds pleRing + cols*rowWidth*4',
+        pleReplay - baseReplay, pleRingBytes(pleDims) + SPEC_COLS * rowWidth(pleDims) * 4);
+    const bPle = blockBytes(pleDims, { index: 0, sessions: 2, snaps: 1, spec: 3 });
+    const bLin = blockBytes(pleDims, { index: 1, sessions: 2, snaps: 1, spec: 3 });
+    eq('blockBytes on d.ple.layer includes pleRing for sessions+snaps AND PLE replay slots',
+        bPle - bLin, pleRingBytes(pleDims) * (2 + 1) + (pleReplay - baseReplay) * 3);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

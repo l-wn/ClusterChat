@@ -37,9 +37,10 @@ const FOLLOW = ['Now list five ways the code above could fail, one paragraph eac
                 'Rewrite the first function you described with comments on every line.'];
 
 // One streamed request. Resolves { status, ttft, text, error }.
-async function ask(url, messages) {
+async function ask(url, token, messages) {
     const t0 = performance.now();
-    const res = await fetch(`${url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' },
+    const headers = { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) };
+    const res = await fetch(`${url}/v1/chat/completions`, { method: 'POST', headers,
         body: JSON.stringify({ model: 'x', stream: true, max_tokens: max, temperature: 0, messages }) });
     if (!res.ok) return { status: res.status, error: (await res.json().catch(() => ({}))).error?.message ?? res.statusText };
     let text = '', ttft = null, error = null, buf = '';
@@ -60,12 +61,12 @@ async function ask(url, messages) {
     return { status: res.status, ttft, text, error };
 }
 
-async function client(url, i, level) {
+async function client(url, token, i, level) {
     const out = [];
     for (const size of prompts) {
         const messages = [{ role: 'user', content: `${filler(size, i * 31 + level * 7 + size)}\n\nExplain what the code above does, in detail, as a numbered list.` }];
         for (let t = 0; t < turns; t++) {
-            const r = await ask(url, messages);
+            const r = await ask(url, token, messages);
             out.push(r);
             if (r.error) break;
             messages.push({ role: 'assistant', content: r.text }, { role: 'user', content: FOLLOW[t % FOLLOW.length] });
@@ -84,7 +85,7 @@ try {
         // per process, so it is set by marking the lines after the fact.
         const before = readLog(log).length;
         const t0 = Date.now();
-        const res = (await Promise.all(fleet.infos.slice(0, level).map((x, i) => client(x.url, i, level)))).flat();
+        const res = (await Promise.all(fleet.infos.slice(0, level).map((x, i) => client(x.url, x.token, i, level)))).flat();
         markLevel(log, before, level);
         const failed = res.filter((r) => r.error).length;
         console.log(`\nlevel ${level}: ${res.length} requests, ${failed} failed, ${((Date.now() - t0) / 1000).toFixed(0)} s`);

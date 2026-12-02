@@ -33,8 +33,26 @@ import { isModelRef } from './web/room.js';
 import { parseRawRef, openRaw } from './web/hf/url-repo.js';
 import { dirRepo } from './web/hf/dir-repo.js';
 
-// A WebSocket close reason is at most 123 bytes.
-const brief = (why) => (why.length > 110 ? `${why.slice(0, 107)}...` : why);
+// A WebSocket close reason is at most 123 UTF-8 bytes. Truncate by UTF-8 byte
+// length on valid Unicode code-point boundaries so multi-byte characters never
+// exceed the frame limit or split a surrogate pair.
+export function truncateUtf8(str, maxBytes, ellipsis = '') {
+    const s = String(str ?? '');
+    if (Buffer.byteLength(s, 'utf8') <= maxBytes) return s;
+    const suffixBytes = Buffer.byteLength(ellipsis, 'utf8');
+    const budget = Math.max(0, maxBytes - suffixBytes);
+    let out = '';
+    let bytes = 0;
+    for (const ch of s) {
+        const n = Buffer.byteLength(ch, 'utf8');
+        if (bytes + n > budget) break;
+        out += ch;
+        bytes += n;
+    }
+    return budget > 0 ? out + ellipsis : out;
+}
+
+const brief = (why) => truncateUtf8(why, 110, '...');
 
 // A raw: reference to a rooted path is a directory beside this server.
 function localDir(ref, root) {
@@ -45,20 +63,46 @@ function localDir(ref, root) {
     return join(root, `.${path}`);
 }
 
+// Normalizes a configured MODEL_ORIGINS entry to a canonical `scheme://host[:port]` origin.
+function normalizeOrigin(o) {
+    let u;
+    try {
+        u = new URL(o);
+    } catch {
+        throw new Error(`invalid MODEL_ORIGINS entry "${o}" (expected an http:// or https:// origin)`);
+    }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+        throw new Error(`invalid MODEL_ORIGINS entry "${o}" (expected an http:// or https:// origin)`);
+    }
+    return u.origin;
+}
+
 // Opens a reference with no policy applied: for the operator's own catalog,
-// and for the store below once a visitor's reference has passed.
-export async function openModelRef(ref, { root, timeoutMs = 30000 } = {}) {
+// and for the store below once a visitor's reference has passed. Defaults to
+// `token: null` and `cache: false` so global hub credentials are never attached
+// implicitly and heavy Source/tokenizer objects are not retained permanently.
+export async function openModelRef(ref, { root, timeoutMs = 30000, token = null, allowedOrigins = null, cache = false } = {}) {
     const dir = schemeOf(ref) === 'raw' ? localDir(ref, root) : null;
     if (dir === false) throw Object.assign(new Error('not a path under /weights/'), { permanent: true });
-    const opening = dir ? openRaw(ref, dirRepo(dir, parseRawRef(ref).url)) : openSource(ref);
+    const ac = new AbortController();
+    const localRepo = dir ? dirRepo(dir, parseRawRef(ref).url) : null;
+    const opening = localRepo
+        ? openRaw(ref, localRepo, { signal: ac.signal })
+        : openSource(ref, { token, cache, signal: ac.signal, ...(allowedOrigins ? { allowedOrigins } : {}) });
+    // Prevent an unhandled rejection if the timeout fires before `opening` settles.
+    opening.catch(() => {});
     let timer;
     const late = new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('the model source did not answer in time')), timeoutMs);
+        timer = setTimeout(() => {
+            ac.abort();
+            reject(new Error('the model source did not answer in time'));
+        }, timeoutMs);
     });
     try {
         return await Promise.race([opening, late]);
     } finally {
         clearTimeout(timer);
+        if (localRepo) await localRepo.close();
     }
 }
 
@@ -66,7 +110,7 @@ export async function openModelRef(ref, { root, timeoutMs = 30000 } = {}) {
 export function makeModelStore({ sources = ['hf'], origins = [], root = '.', geometry,
                                  open = openModelRef, max = 64, failMs = 60000, now = Date.now } = {}) {
     const allowed = new Set(sources.map((s) => s.toLowerCase()));
-    const hosts = new Set(origins.map((o) => o.replace(/\/$/, '')));
+    const hosts = new Set(origins.map(normalizeOrigin));
     const held = new Map();       // ref → { at, result: Promise<{ model } | { refuse }> }
 
     // What can be said before fetching anything, or null to go ahead.
@@ -74,28 +118,31 @@ export function makeModelStore({ sources = ['hf'], origins = [], root = '.', geo
         if (!isModelRef(ref) || !isSource(ref)) return 'unknown model';
         const scheme = schemeOf(ref);
         if (!allowed.has(scheme)) return allowed.size ? `this server does not load ${scheme}: models` : 'this server runs only its own models';
-        if (!isPinned(ref)) return 'the link does not pin its model to a commit; make it again';
-        if (scheme === 'raw') {
-            const { url } = parseRawRef(ref);
-            if (url.startsWith('/')) return localDir(ref, root) === false ? 'not a model this server holds' : null;
-            if (!hosts.has(new URL(url).origin)) return 'this server does not load models from that address';
+        try {
+            if (!isPinned(ref)) return 'the link does not pin its model to a commit; make it again';
+            if (scheme === 'raw') {
+                const { url } = parseRawRef(ref);
+                if (url.startsWith('/')) return localDir(ref, root) === false ? 'not a model this server holds' : null;
+                if (!hosts.has(new URL(url).origin)) return 'this server does not load models from that address';
+            }
+        } catch {
+            return 'invalid model reference';
         }
         return null;
     }
 
     async function load(ref) {
-        let source;
         try {
-            source = await open(ref, { root });
+            const source = await open(ref, { root, token: null, cache: false, allowedOrigins: hosts });
+            if (source.ref !== ref) return { refuse: brief(`this link names a copy; the model is ${source.ref}`) };
+            const manifest = await source.manifest();
+            return { model: Object.freeze({ id: ref, name: manifest.model ?? ref, url: source.ref,
+                                            unverified: Boolean(source.warnings?.length), ...geometry(manifest) }) };
         } catch (e) {
             // A reason the source gave (the model cannot run) is an answer.
             // Anything else may be the network and is not remembered for long.
-            return { refuse: brief(e.reasons?.[0] ?? e.message), transient: !e.permanent };
+            return { refuse: brief(e?.reasons?.[0] ?? e?.message ?? 'could not load model'), transient: !e?.permanent };
         }
-        if (source.ref !== ref) return { refuse: brief(`this link names a copy; the model is ${source.ref}`) };
-        const manifest = await source.manifest();
-        return { model: Object.freeze({ id: ref, name: manifest.model ?? ref, url: source.ref,
-                                        unverified: Boolean(source.warnings?.length), ...geometry(manifest) }) };
     }
 
     return {
@@ -107,14 +154,22 @@ export function makeModelStore({ sources = ['hf'], origins = [], root = '.', geo
         async get(ref) {
             const no = barred(ref);
             if (no) return { refuse: no };
-            const hit = held.get(ref);
-            if (hit) {
+            for (;;) {
+                const hit = held.get(ref);
+                if (!hit) break;
                 const r = await hit.result;
                 if (!(r.transient && now() - hit.at > failMs)) {
-                    held.delete(ref); held.set(ref, hit);          // most recently used last
+                    if (held.get(ref) === hit || !held.has(ref)) {
+                        held.delete(ref);
+                        held.set(ref, hit);          // most recently used last
+                        while (held.size > max) held.delete(held.keys().next().value);
+                    }
                     return r;
                 }
-                held.delete(ref);
+                if (held.get(ref) === hit) {
+                    held.delete(ref);
+                    break;
+                }
             }
             const entry = { at: now(), result: load(ref) };
             held.set(ref, entry);

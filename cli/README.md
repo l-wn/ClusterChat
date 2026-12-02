@@ -177,12 +177,18 @@ This adds the cluster as a provider to `./opencode.json`, keeping the rest
 of the file. It becomes the default model only if the file names none;
 otherwise pick it with `/models`. A file with comments is left alone, and
 the lines to add are printed instead. Without `--write`, the whole config is
-printed.
+printed. The provider's `apiKey` uses your per-user bridge token from
+`~/.config/clusterchat/bridge.token` (so it stays valid across `connect`
+restarts); if you commit `opencode.json` to git, replace the literal `apiKey`
+with `"{env:CLUSTERCHAT_TOKEN}"` and export `CLUSTERCHAT_TOKEN` (or pass
+`--token`).
 
 Anything else that speaks the Anthropic Messages API or the OpenAI Chat
-Completions API can use `http://127.0.0.1:4747` (OpenAI: `/v1`). These are
-compatible APIs served on your own machine: nothing is sent to Anthropic or
-OpenAI.
+Completions API can use `http://127.0.0.1:4747` (OpenAI: `/v1`) with
+`Content-Type: application/json` and `Authorization: Bearer <token>` (or
+`x-api-key: <token>`), using the token in `~/.config/clusterchat/bridge.token`
+or one pinned via `--token` / `CLUSTERCHAT_TOKEN`. These are compatible APIs
+served on your own machine: nothing is sent to Anthropic or OpenAI.
 
 ## What to expect
 

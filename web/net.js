@@ -60,12 +60,24 @@ const ASSIGN_TIMEOUT_MS = 10000;
 export const hasTurn = (ice) => (ice ?? []).some((s) =>
     [].concat(s?.urls ?? []).some((u) => /^turns?:/.test(u)));
 
-// Returns the SDP with every non-relay ICE candidate removed. Host,
-// server-reflexive and peer-reflexive candidates are this machine's own
-// addresses. All other lines are kept.
+// Returns the SDP with every non-relay ICE candidate removed, `raddr`/`rport`
+// scrubbed from relay candidates, and `c=IN` addresses zeroed. Host,
+// server-reflexive, peer-reflexive, raddr and connection-line addresses can
+// expose this machine's own IP on non-Chrome WebRTC stacks.
 export function relayOnlySdp(sdp) {
-    return sdp.split(/\r\n/).filter((line) => !/^a=candidate:/.test(line)
-        || / typ relay( |$)/.test(line)).join('\r\n');
+    return sdp.split(/\r?\n/)
+        .filter((line) => !/^a=candidate:/.test(line) || / typ relay( |$)/.test(line))
+        .map((line) => {
+            if (/^a=candidate:/.test(line)) {
+                return line
+                    .replace(/\braddr\s+(\S+)/, (_, addr) => `raddr ${addr.includes(':') ? '::' : '0.0.0.0'}`)
+                    .replace(/\brport\s+\d+/, 'rport 0');
+            }
+            if (/^c=IN IP4 \S+/.test(line)) return line.replace(/^c=IN IP4 \S+/, 'c=IN IP4 0.0.0.0');
+            if (/^c=IN IP6 \S+/.test(line)) return line.replace(/^c=IN IP6 \S+/, 'c=IN IP6 ::');
+            return line;
+        })
+        .join('\r\n');
 }
 
 // Close codes from signal-server.js that a reconnect cannot fix: a join the
@@ -173,6 +185,9 @@ export function fragment(buf, limit = WIRE_DEFAULT, id = 0) {
 // claiming a huge fragment count to make this tab buffer everything that
 // follows.
 export const MAX_MESSAGE = 32 * 1024 * 1024;
+export const MIN_FRAG_BODY = 32;
+export const MAX_FRAGMENTS = Math.ceil(MAX_MESSAGE / 4096);
+const FRAG_OVERHEAD = 64;
 
 // The receiving half. `state` is one plain object per link, owned by #attach.
 // Returns the whole message, or null while fragments are still arriving. An
@@ -185,19 +200,29 @@ export function reassemble(state, buf) {
     const id = dv.getUint32(4, true);
     const i = dv.getUint32(8, true);
     const count = dv.getUint32(12, true);
+    const body = buf.byteLength - FRAG_HEAD;
+
+    if (count < 1 || count > MAX_FRAGMENTS) {
+        state.parts = null;
+        throw new Error(`message ${id} has invalid fragment count ${count}`);
+    }
+    if (body <= 0 || (i < count - 1 && body < MIN_FRAG_BODY)) {
+        state.parts = null;
+        throw new Error(`fragment ${i} of message ${id} is too small (${body} B)`);
+    }
 
     if (i === 0) {
         state.id = id;
         state.count = count;
         state.parts = [];
         state.bytes = 0;
-    } else if (state.parts == null || state.id !== id || state.parts.length !== i) {
+    } else if (state.parts == null || state.id !== id || state.count !== count || state.parts.length !== i) {
         // Cannot happen over an ordered channel. Throwing loses one message
         // and avoids passing on a corrupt hidden state.
         state.parts = null;
         throw new Error(`fragment ${i} of message ${id} arrived out of order`);
     }
-    state.bytes += buf.byteLength - FRAG_HEAD;
+    state.bytes += buf.byteLength + FRAG_OVERHEAD;
     if (state.bytes > MAX_MESSAGE) {
         state.parts = null;
         throw new Error(`message ${id} is over ${MAX_MESSAGE / 1048576} MiB`);
@@ -244,6 +269,7 @@ export const SEND_CEILING = 12 * 1024 * 1024;
 // and the sender repairs around this tab.
 export const RATE = {
     bytes: [64 * 1024 * 1024, 128 * 1024 * 1024],
+    frames: [20000, 40000],
     msgs: [5000, 10000],
 };
 
@@ -301,7 +327,7 @@ export class Mesh {
     // LINK_RETRY_MS, LINK_OPEN_MS and FULL_RETRY_MS, for tests.
     // `server` is the signaling server's origin, e.g. 'https://clusterchat.io'.
     // `WebSocket` and `RTCPeerConnection` are the constructors to use.
-    constructor({ onMessage, onChange, rate = RATE, room = GLOBAL, chats = null, sessions = null,
+    constructor({ onMessage, onChange, onRelease = null, rate = RATE, room = GLOBAL, chats = null, sessions = null,
                   snaps = null, ctx = null, relayOnly = true,
                   server = location.origin,
                   WebSocket = globalThis.WebSocket,
@@ -319,6 +345,7 @@ export class Mesh {
         this.peers = [];
         this.onMessage = onMessage;
         this.onChange = onChange;
+        this.onRelease = onRelease;
         this.rate = rate;
         this.ice = ICE;             // until the welcome brings the real list
         this.links = new Map();     // id -> { pc, ch, offerer, transport }
@@ -345,7 +372,8 @@ export class Mesh {
         this.client = client;       // what this peer says it is in its join; null for a page
         this.#ran = ran;            // tokens this peer's GPU has run (route.js's ran)
         // A closing tab's last event. Node has none; it calls stop().
-        globalThis.addEventListener?.('pagehide', () => { if (!this.#closed) this.reportRan(); });
+        this.#onPageHide = () => { if (!this.#closed) this.reportRan(); };
+        globalThis.addEventListener?.('pagehide', this.#onPageHide);
         this.#WebSocket = WebSocket;
         this.#RTCPeerConnection = RTCPeerConnection;
         this.linkWait = linkWait;
@@ -390,9 +418,14 @@ export class Mesh {
     #retries = new Map();       // peer id -> { delay, timer }: re-offering a failed link
     #assigned = null;
     #watchdog = null;
+    #reconnectTimer = null;     // backoff timer for #connect()
+    #onPageHide = null;
     #backoff = RECONNECT_MIN_MS;
     #closed = false;            // stop() was called; do not reconnect
     #rejoining = false;         // this socket is a reconnect, not a first join
+    #reclaiming = null;         // [lo, hi] awaiting assign confirmation on rejoin
+    #pendingShrink = null;      // `have` deferred while awaiting reclaim assign
+    #pendingGrow = null;        // [lo, hi] deferred until `ready` is announced
     #firstUrl;                  // the first welcome's weightsUrl (undefined before it)
 
     // Open the signaling socket. Called again after every drop.
@@ -406,6 +439,7 @@ export class Mesh {
     // must not open two replacements: the extra one would join the mesh as a
     // peer nothing controls.
     #connect() {
+        if (this.#closed) return;
         const ws = new this.#WebSocket(new URL('/ws', this.server.replace(/^http/, 'ws')).href);
         this.ws = ws;
         let gone = false;
@@ -474,13 +508,18 @@ export class Mesh {
     #dropped(why) {
         clearTimeout(this.#watchdog);
         clearTimeout(this.#hang);
+        clearTimeout(this.#reconnectTimer);
+        this.#reconnectTimer = null;
         this.online = false;
         if (!this.#closed) {
             this.#rejoining = true;
             const wait = this.full ? this.fullRetry : this.#backoff;
             this.trouble = `${why}, retrying in ${Math.round(wait / 1000)}s`;
             console.warn(`signaling: ${this.trouble}`);
-            setTimeout(() => this.#connect(), wait);
+            this.#reconnectTimer = setTimeout(() => {
+                this.#reconnectTimer = null;
+                if (!this.#closed) this.#connect();
+            }, wait);
             if (!this.full) this.#backoff = Math.min(this.#backoff * 2, RECONNECT_MAX_MS);
         }
         this.onChange?.();
@@ -497,14 +536,30 @@ export class Mesh {
         if (n) this.#ws({ type: 'ran', n });
     }
 
+    #closeLinks() {
+        for (const link of this.links.values()) {
+            clearTimeout(link.openTimer);
+            link.pc?.close?.();
+        }
+        this.links.clear();
+        for (const r of this.#retries.values()) clearTimeout(r.timer);
+        this.#retries.clear();
+    }
+
     stop() {
         if (!this.#closed) this.reportRan();
         this.#closed = true;
         clearTimeout(this.#watchdog);
         clearTimeout(this.#hang);
+        clearTimeout(this.#reconnectTimer);
+        this.#reconnectTimer = null;
         clearTimeout(this.#held?.timer);
-        for (const r of this.#retries.values()) clearTimeout(r.timer);
-        this.#retries.clear();
+        this.#held = null;
+        if (this.#onPageHide) {
+            globalThis.removeEventListener?.('pagehide', this.#onPageHide);
+            this.#onPageHide = null;
+        }
+        this.#closeLinks();
         try { this.ws.close(); } catch { /* gone */ }
     }
 
@@ -517,8 +572,6 @@ export class Mesh {
         console.warn(`signaling: ${why}`);
         this.#refuse?.(why);
         this.stop();
-        for (const link of this.links.values()) { clearTimeout(link.openTimer); link.pc.close(); }
-        this.links.clear();
         this.peers = [];
         this.onChange?.();
     }
@@ -660,6 +713,9 @@ export class Mesh {
     // in VRAM, and by `?at=` in peer.js. The server falls back to placement if
     // the range is invalid, so the caller must validate it.
     claim(cap, at = null) {
+        this.#reclaiming = null;
+        this.#pendingShrink = null;
+        this.#pendingGrow = null;
         this.#ws(at ? { type: 'capacity', cap, lo: at[0], hi: at[1] }
                     : { type: 'capacity', cap });
         return new Promise((resolve, reject) => {
@@ -701,7 +757,7 @@ export class Mesh {
     // Runs on every request, roster change, link open or close, and on the
     // `linkWait` timer.
     #flush() {
-        if (!this.range) return this.#settle();
+        if (!this.range || this.#reclaiming) return this.#settle();
         const [lo, hi] = this.range;
         const late = this.#held && performance.now() - this.#held.since >= this.linkWait;
         if (this.#wantHave == null) {
@@ -709,6 +765,7 @@ export class Mesh {
                 this.#announced = true;
                 this.#ws({ type: 'ready' });
             }
+            this.#flushGrow();
             return this.#settle();
         }
         const want = this.#wantHave;
@@ -729,14 +786,23 @@ export class Mesh {
             this.#announced = true;
             this.#ws({ type: 'ready' });
         }
+        this.#flushGrow();
         this.#settle();
+    }
+
+    #flushGrow() {
+        if (!this.#announced || !this.#pendingGrow) return;
+        const [lo, hi] = this.#pendingGrow;
+        this.#pendingGrow = null;
+        if (this.#ws({ type: 'grow', lo, hi }) && hi > (this.#have ?? -1)) this.#have = hi;
     }
 
     // Run a timer while an announcement is held, so #flush() runs again at
     // `linkWait`. Clear it when nothing is held.
     #settle() {
-        const holding = this.#wantHave != null && this.#wantHave > (this.#have ?? -1)
-            || (this.#wantReady && !this.#announced);
+        const holding = !!this.range && !this.#reclaiming
+            && (this.#wantHave != null && this.#wantHave > (this.#have ?? -1)
+                || (this.#wantReady && !this.#announced));
         if (!holding) {
             clearTimeout(this.#held?.timer);
             this.#held = null;
@@ -783,8 +849,20 @@ export class Mesh {
     // claim(0) gives up the whole range, and the server refuses that once a
     // peer is ready.
     releaseTail(have) {
-        this.range = [this.range?.[0] ?? 0, have];
+        const cur = this.range ?? this.#reclaiming;
+        const lo = cur?.[0] ?? 0;
+        this.#wantHave = have;
+        this.#pendingGrow = null;
+        if (this.#reclaiming) {
+            this.#pendingShrink = have;
+            return;
+        }
+        this.range = [lo, have];
+        if (have > (this.#have ?? -1) && have > lo && this.#ws({ type: 'have', have })) {
+            this.#have = have;
+        }
         this.#ws({ type: 'shrink' });
+        this.#settle();
     }
 
     // Give up the whole holding, ready or not, and become a client. Used
@@ -792,6 +870,9 @@ export class Mesh {
     // claim() starts the announcements from scratch.
     release() {
         this.range = null;
+        this.#reclaiming = null;
+        this.#pendingShrink = null;
+        this.#pendingGrow = null;
         this.#wantReady = false;
         this.#announced = false;
         this.#wantHave = null;
@@ -810,9 +891,19 @@ export class Mesh {
     //
     // `#wantHave` is raised too. A reconnect re-states the holding from it,
     // and would otherwise announce only the top of the initial claim.
+    // Gated on `#announced`: signal-room.js ignores `grow` before `ready`.
     grow(lo, hi) {
-        this.range = [lo, hi];
         if (hi > (this.#wantHave ?? -1)) this.#wantHave = hi;
+        if (this.#reclaiming) {
+            this.#pendingGrow = [lo, hi];
+            return;
+        }
+        this.range = [lo, hi];
+        if (!this.#announced) {
+            this.#pendingGrow = [lo, hi];
+            return;
+        }
+        this.#pendingGrow = null;
         if (this.#ws({ type: 'grow', lo, hi }) && hi > (this.#have ?? -1)) this.#have = hi;
     }
 
@@ -835,16 +926,26 @@ export class Mesh {
         // session on this link. The router uses backedUp() to tell this
         // refusal from a link that is down.
         const mark = buf.byteLength < SEND_SMALL ? SEND_CEILING : SEND_HIGH_WATER;
-        if (link.ch.bufferedAmount > mark) {
+        const queued = link.ch.bufferedAmount ?? 0;
+        if (queued + buf.byteLength > mark) {
+            link.refusedAt = queued;
             console.warn(`link to peer ${id} is backed up (` +
-                `${(link.ch.bufferedAmount / 1048576).toFixed(1)} MiB queued)`);
+                `${(queued / 1048576).toFixed(1)} MiB queued)`);
             return false;
         }
+        if (buf.byteLength >= SEND_SMALL) link.refusedAt = null;
 
         // Every fragment is sent before this returns, so the far end can
         // reassemble without reordering.
         link.frag = (link.frag ?? 0) + 1;
-        for (const part of fragment(buf, wireLimit(link.pc), link.frag)) link.ch.send(part);
+        try {
+            for (const part of fragment(buf, wireLimit(link.pc), link.frag)) link.ch.send(part);
+        } catch (err) {
+            link.refusedAt = null;
+            this.#linkFailed(link, `send failed (${err?.message ?? err})`);
+            link.dead = true;
+            return false;
+        }
         return true;
     }
 
@@ -853,8 +954,17 @@ export class Mesh {
     buffered(id) { return this.links.get(id)?.ch?.bufferedAmount ?? 0; }
 
     // Whether the link to `id` is open but has too much queued for send() to
-    // add a job.
-    backedUp(id) { return this.#live(id) && this.buffered(id) > SEND_HIGH_WATER; }
+    // add a job (either past SEND_HIGH_WATER, or because send() just refused
+    // for queue headroom and the buffer has not drained since).
+    backedUp(id) {
+        const link = this.links.get(id);
+        if (!this.#live(id) || link.dead) return false;
+        const queued = this.buffered(id);
+        if (queued > SEND_HIGH_WATER) return true;
+        if (link.refusedAt != null && queued >= link.refusedAt) return true;
+        link.refusedAt = null;
+        return false;
+    }
 
     #live(id) { return this.links.get(id)?.ch?.readyState === 'open'; }
 
@@ -948,7 +1058,12 @@ export class Mesh {
             this.trouble = null;
             this.full = false;
             const rejoin = this.#rejoining;
-            const held = this.range;
+            const prevId = this.id;
+            const held = this.#pendingGrow
+                ?? (this.#reclaiming && this.#pendingShrink != null
+                    ? [this.#reclaiming[0], this.#pendingShrink] : null)
+                ?? this.#reclaiming
+                ?? this.range;
             const sessions = Number.isInteger(m.sessions) && m.sessions >= 1 ? m.sessions : null;
             // A runner is sized once, so a different number after a reconnect
             // (a restarted server) does not apply to it.
@@ -979,28 +1094,63 @@ export class Mesh {
             });
             this.#welcomed();
 
+            // Every datachannel from before a reconnect (or an id change)
+            // carries the old peer id at the remote end and must be torn down
+            // so #sync() establishes fresh links under the new id.
+            if (rejoin || (prevId != null && prevId !== m.id)) {
+                this.#closeLinks();
+            }
+
             // After a reconnect the server sees a new peer: new id, no range,
             // not ready. The weights are still in VRAM, so re-send the claim
-            // and readiness.
+            // and wait for `assign` to confirm the exact range before flushing.
             if (rejoin) {
                 this.#rejoining = false;
+                this.#pendingShrink = null;
+                this.#pendingGrow = null;
                 if (held) {
                     this.#ws({ type: 'capacity', cap: held[1] - held[0],
                                lo: held[0], hi: held[1] });
-                    this.range = held;
+                    this.#reclaiming = held;
+                    this.range = null;
                     // Placement resets `have` to `lo`, so the holding and
-                    // readiness are announced again through #flush(), since
-                    // every link is new under the new id.
+                    // readiness are announced again through #flush() once
+                    // `assign` confirms the reclaimed range.
                     this.#have = null;
                     this.#announced = false;
                     clearTimeout(this.#held?.timer);
                     this.#held = null;
-                    this.#flush();
                 }
             }
         }
         if (m.type === 'assign') {
-            this.range = m.lo == null ? null : [m.lo, m.hi];
+            const got = m.lo == null ? null : [m.lo, m.hi];
+            if (this.#reclaiming) {
+                const want = this.#reclaiming;
+                this.#reclaiming = null;
+                if (!got || got[0] !== want[0] || got[1] !== want[1]) {
+                    this.#pendingShrink = null;
+                    this.#pendingGrow = null;
+                    console.warn(`reclaim of [${want[0]}, ${want[1]}) was granted `
+                        + `${got ? `[${got[0]}, ${got[1]})` : 'nothing'}; releasing`);
+                    this.release();
+                    this.onRelease?.(want, got);
+                } else {
+                    this.range = got;
+                    const grow = this.#pendingGrow;
+                    if (this.#pendingShrink != null) {
+                        const have = this.#pendingShrink;
+                        this.#pendingShrink = null;
+                        this.releaseTail(have);
+                    }
+                    if (grow) {
+                        this.#pendingGrow = grow;
+                        this.range = [...grow];
+                    }
+                }
+            } else {
+                this.range = got;
+            }
             this.#assigned?.(this.range);
         }
         if (m.type === 'welcome' || m.type === 'roster' || m.type === 'assign') {
@@ -1093,7 +1243,11 @@ export class Mesh {
         }
 
         // The lower id offers. The higher id waits for the offer.
-        for (const id of want) if (id > this.id && !this.links.has(id)) this.#offer(id);
+        for (const id of want) {
+            if (id > this.id && !this.links.has(id)) {
+                this.#offer(id).catch((e) => console.warn(`offer to peer ${id}: ${e.message}`));
+            }
+        }
     }
 
     #attach(link, ch) {
@@ -1104,10 +1258,11 @@ export class Mesh {
         // message's fragments together.
         const frag = {};
         // Buckets are per channel, so a new link starts with a full budget.
-        // Bytes are charged per frame and messages once reassembled. If a
-        // fragment is dropped, reassembly of that message fails on its next
-        // fragment.
+        // Bytes and frames are charged per frame before reassembly, and
+        // messages once reassembled. If a fragment is dropped, reassembly of
+        // that message fails on its next fragment.
         const bytes = bucket(...this.rate.bytes);
+        const frames = bucket(...(this.rate.frames ?? RATE.frames));
         const msgs = bucket(...this.rate.msgs);
         link.dropped = 0;
         let warned = 0;
@@ -1121,6 +1276,7 @@ export class Mesh {
         ch.addEventListener('message', (ev) => {
             if (!(ev.data instanceof ArrayBuffer)) return drop('a message that is not binary');
             if (!bytes(ev.data.byteLength)) return drop('over the byte rate');
+            if (!frames()) return drop('over the frame rate');
             let raw, header, payload;
             try {
                 raw = reassemble(frag, ev.data);
@@ -1244,15 +1400,27 @@ export class Mesh {
     }
 
     async #offer(to) {
+        if (this.#closed) return;
         const pc = new this.#RTCPeerConnection(this.#rtcConfig());
         const link = { pc, ch: null, offerer: true, id: to };
         this.links.set(to, link);                 // before any await, so #sync cannot offer twice
         this.#watch(link);
         this.#attach(link, pc.createDataChannel('mesh', { ordered: true }));
 
-        await pc.setLocalDescription(await pc.createOffer());
-        await iceDone(pc);
-        this.#ws(await this.#seal(to, 'offer', pc.localDescription));
+        try {
+            const offer = await pc.createOffer();
+            if (this.links.get(to) !== link || this.#closed) return;
+            await pc.setLocalDescription(offer);
+            if (this.links.get(to) !== link || this.#closed) return;
+            await iceDone(pc);
+            if (this.links.get(to) !== link || this.#closed || !pc.localDescription) return;
+            const sealed = await this.#seal(to, 'offer', pc.localDescription);
+            if (this.links.get(to) !== link || this.#closed) return;
+            this.#ws(sealed);
+        } catch (err) {
+            if (this.links.get(to) !== link || this.#closed) return;
+            throw err;
+        }
     }
 
     // Seal an outgoing SDP to this room. `from` and `to` are in the MAC, so
@@ -1286,9 +1454,9 @@ export class Mesh {
 
     async #answered(m) {
         const link = this.links.get(m.from);
-        if (!link?.offerer) return;
+        if (!link?.offerer || this.#closed) return;
         if (!(await this.#verified(m))) return;
-        if (this.links.get(m.from) !== link) return;     // replaced meanwhile
+        if (this.links.get(m.from) !== link || this.#closed) return;     // replaced meanwhile
         await link.pc.setRemoteDescription(m.sdp);
     }
 
@@ -1297,15 +1465,17 @@ export class Mesh {
     // link.
     async #answer(m) {
         const { from, sdp } = m;
+        if (this.#closed) return;
         if (this.id != null && from > this.id) return;   // the lower id offers
         // Verified before the existing link is closed, so an unsealed offer
         // cannot close a working link.
         if (!(await this.#verified(m))) return;
+        if (this.#closed) return;
         const existing = this.links.get(from);
         if (existing) {
             this.links.delete(from);
             clearTimeout(existing.openTimer);
-            existing.pc.close();
+            existing.pc?.close?.();
         }
 
         const pc = new this.#RTCPeerConnection(this.#rtcConfig());
@@ -1313,13 +1483,26 @@ export class Mesh {
         this.links.set(from, link);
         this.#watch(link);
         pc.addEventListener('datachannel', (e) => {
+            if (this.links.get(from) !== link || this.#closed) return;
             this.#attach(link, e.channel);
             this.onChange?.();
         });
 
-        await pc.setRemoteDescription(sdp);
-        await pc.setLocalDescription(await pc.createAnswer());
-        await iceDone(pc);
-        this.#ws(await this.#seal(from, 'answer', pc.localDescription));
+        try {
+            await pc.setRemoteDescription(sdp);
+            if (this.links.get(from) !== link || this.#closed) return;
+            const ans = await pc.createAnswer();
+            if (this.links.get(from) !== link || this.#closed) return;
+            await pc.setLocalDescription(ans);
+            if (this.links.get(from) !== link || this.#closed) return;
+            await iceDone(pc);
+            if (this.links.get(from) !== link || this.#closed || !pc.localDescription) return;
+            const sealed = await this.#seal(from, 'answer', pc.localDescription);
+            if (this.links.get(from) !== link || this.#closed) return;
+            this.#ws(sealed);
+        } catch (err) {
+            if (this.links.get(from) !== link || this.#closed) return;
+            throw err;
+        }
     }
 }

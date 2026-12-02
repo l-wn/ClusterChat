@@ -20,16 +20,15 @@ import { positions, coverage, holders, holding, filling, describeRange, storedBy
 import { resolveExperts, moeRows } from './moe-settings.js';
 import { defaultExpertRam, UPLOAD_COST } from './model/experts.js';
 import { chatFormat, stopRe, hasThinking, chatNotice } from './prompt.js';
-import { isSource, openSource } from './model/sources.js';
 import { setToken as setHubToken } from './hf/repo.js';
 import { runTurn } from './turn.js';
 import { makeMessage } from './message.js';
 import { summarize, formatLine, formatText } from './profile.js';
-import { readInvite, inviteModel, inviteExperts, inviteExpertVram, openRoom, inviteUrl, cleanName, NAME_MAX, nameKey, creatorKey, chatsKey, sessionsKey, snapsKey, ctxKey } from './room.js';
+import { readInvite, inviteModel, inviteExperts, inviteExpertVram, openRoom, inviteUrl, shellQuote, cleanName, NAME_MAX, nameKey, creatorKey, chatsKey, sessionsKey, snapsKey, ctxKey } from './room.js';
 import { saveChoice } from './welcome.js';
 import { lendSlider, limitGb, MAX_GB, DEFAULT_GB } from './lend.js';
 import { PROBLEMS, classify, report, ContextFullError } from './errors.js';
-import { openHistory, idbBackend, memoryBackend, newRecord, groupByDay } from './history.js';
+import { openHistory, idbBackend, memoryBackend, newRecord, groupByDay, ConflictError } from './history.js';
 
 // The turn wrapper and the regex that cuts a runaway reply, from the
 // manifest's chat_format (see prompt.js). The plain transcript until the
@@ -243,6 +242,14 @@ function handleEngineEvent(type, detail) {
                 case 'gpu-error':
                     console.error(detail.text);
                     problem('GPU_ERROR', detail.cause);
+                    break;
+                case 'worker-failed':
+                    console.error(detail.text);
+                    problem('WORKER_FAILED', detail.cause);
+                    showDownload(false);
+                    setStatus('engine stopped', 'err');
+                    ui.input.disabled = true;
+                    ui.send.disabled = true;
                     break;
                 default:
                     console.info(detail.text);
@@ -485,7 +492,7 @@ function wholeModel() {
     const offload = (expertsParam()?.mode ?? 'resident') !== 'resident';
     const cost = offload ? engine.claimCostFor(expertsParam()) : null;
     if (!cost || !engine.net?.positions) return { total: posBytes.reduce((a, b) => a + b, 0), each: 0 };
-    return { total: cost.fixed + engine.net.positions * cost.per, each: cost.fixed };
+    return { total: cost.whole ?? (cost.fixed + engine.net.positions * cost.per), each: cost.fixed };
 }
 
 function positionWeights(manifest) {
@@ -690,7 +697,10 @@ function renderLanes(net) {
     for (const [id, lane] of lanes) {
         if (ids.has(id) || lane.el.classList.contains('leaving')) continue;
         lane.el.classList.add('leaving');
-        setTimeout(() => { lane.el.remove(); lanes.delete(id); }, 400);
+        lane.leaveTimer = setTimeout(() => {
+            lane.el.remove();
+            if (lanes.get(id) === lane) lanes.delete(id);
+        }, 400);
         hopMs.delete(id);
     }
 
@@ -698,6 +708,7 @@ function renderLanes(net) {
     for (const p of holders) {
         let lane = lanes.get(p.id);
         if (!lane || lane.el.classList.contains('leaving')) {
+            clearTimeout(lane?.leaveTimer);
             lane?.el.remove();
             lane = makeLane(p.id);
             lanes.set(p.id, lane);
@@ -715,12 +726,13 @@ function renderLanes(net) {
         // (showDownload's comment), so ask the download line instead.
         const loading = me ? downloading() : filling(p);
         const pct = Math.round(((have - p.lo) / (p.hi - p.lo)) * 100);
-        // The column is the weights, the same bytes the download line counts,
-        // so "0.6 GB downloading" is what is coming down. The chat memory its
-        // GPU reserves on top (the KV cache) is in the detail below.
+        // The column is the GPU memory its share of the model takes: the
+        // weights and the chat memory reserved on top (the KV cache), which
+        // is what a lender gives up. How much of that is the download is in
+        // the detail below, and the download line counts it as it arrives.
         const weights = laneBytes(net, p.lo, p.hi, posWeights);
         const bytes = laneBytes(net, p.lo, p.hi);
-        const size = weights != null ? gb(weights) : '';
+        const size = bytes != null ? gb(bytes) : '';
 
         lane.el.classList.toggle('me', me);
         lane.el.classList.toggle('loading', loading);
@@ -729,12 +741,12 @@ function renderLanes(net) {
         lane.have.style.width = `${((have - p.lo) / (p.hi - p.lo)) * 100}%`;
 
         if (lane.name.textContent !== name) lane.name.textContent = name;
-        const stat = size + (loading ? ' <i class="loading">downloading</i>' : '');
+        const stat = size + (loading ? ' <i class="loading">loading</i>' : '');
         if (lane.said !== stat) {
             lane.said = stat;
             lane.stat.innerHTML = stat;
         }
-        lane.stat.title = loading ? 'The model weights it is downloading' : 'The model weights it holds';
+        lane.stat.title = loading ? 'The GPU memory it will use once its weights are downloaded' : 'The GPU memory it uses';
 
         // describeRange() names the embedding for any range starting at 0,
         // empty or not.
@@ -742,14 +754,14 @@ function renderLanes(net) {
         const joined = `joined ${ago(now - firstSeen.get(p.id))}`;
         const lines = [
             `Holds ${held}${have < p.hi ? ` (${pct}% downloaded)` : ''}`,
-            // `weights` is null until the manifest has been read, and the lane
+            // `bytes` is null until the manifest has been read, and the lane
             // is drawn before that.
-            weights != null ? `${gb(weights)} of model weights · ${joined}` : joined,
+            bytes != null ? `${gb(bytes)} of GPU memory · ${joined}` : joined,
         ];
         // Its share of the model takes more GPU memory than it downloads:
         // room for the conversations running through it.
         if (weights != null && bytes > weights) {
-            lines.push(`+ ${gb(bytes - weights)} of chat memory (KV cache) = ${gb(bytes)} of GPU memory`);
+            lines.push(`= ${gb(weights)} of model weights (the download) + ${gb(bytes - weights)} of chat memory (KV cache)`);
         }
         if (ms != null) lines.push(`${Math.round(ms)} ms per word on your last reply`);
         const detail = lines.join('\n');
@@ -866,7 +878,7 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
     }
     showMesh(room);
     showSide();
-    openStore(room);
+    const storeReady = openStore(room);
 
     showDownload(true);
     downloadWhat('Joining');
@@ -891,7 +903,7 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
     // still a chunk the session asked for. Nothing in the page reads this.
     window.ccRunner = () => engine?.runner ?? null;
 
-    let manifest;
+    let manifest, notice = null, warnings = [], chatTemplate = null;
     try {
         // The invite, not the room: openRoom()'s result closes over a
         // non-extractable CryptoKey and cannot be cloned, so the worker
@@ -902,7 +914,7 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
         // and the cache of converted files, which a peer always keeps.
         const token = (() => { try { return localStorage.getItem('hf_token'); } catch { return null; } })();
         setHubToken(token);
-        ({ manifest } = await engine.connect({
+        ({ manifest, notice, warnings, chatTemplate } = await engine.connect({
             source: { token, cache: true },
             invite: { secret, model: inviteModel(location.hash) },
             relayOnly: !directParam(),
@@ -918,9 +930,10 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
         refresh();
         return;
     }
+    await storeReady;
     showChatLimit();
 
-    CHAT = chatFormat(manifest);
+    CHAT = chatFormat(manifest, chatTemplate);
     TURN_RE = stopRe(CHAT);
     running = { model: manifest.model ?? null, weights: engine.net.weightsUrl ?? null };
     moeInfo = moeInfoOf(manifest);
@@ -932,24 +945,16 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
     attach();
     render();
     ui.thinkingLabel.hidden = !hasThinking(CHAT);
-    // A model loaded from its source may have more to say: that the link was
-    // a re-upload and its original is what runs, and which prompt format its
-    // own chat template calls for.
-    if (isSource(running.weights)) {
-        openSource(running.weights).then(async (source) => {
-            if (source.notice) note(source.notice);
-            // A family not compared with its reference: it runs, and may be wrong.
-            if (source.warnings?.length) {
-                note(`⚠ ${manifest.model} is a kind of model that has not been verified here. It runs, but its `
-                    + 'answers may be wrong in ways that show no error.');
-            }
-            const template = await source.chat();
-            CHAT = chatFormat(manifest, template);
-            TURN_RE = stopRe(CHAT);
-            ui.thinkingLabel.hidden = !hasThinking(CHAT);
-            const weaker = chatNotice(manifest, template);
-            if (weaker) note(weaker);
-        }).catch((err) => console.warn('could not read the model source for its notices:', err));
+    // Notices and prompt warnings returned from the source already opened in
+    // the serving worker — applied synchronously before the composer opens.
+    if (notice) note(notice);
+    if (warnings?.length) {
+        note(`⚠ ${manifest.model} is a kind of model that has not been verified here. It runs, but its `
+            + 'answers may be wrong in ways that show no error.');
+    }
+    if (chatTemplate != null) {
+        const weaker = chatNotice(manifest, chatTemplate);
+        if (weaker) note(weaker);
     }
     // The model's name: beside the brand in the header, and heading its bar
     // on the pre-join card.
@@ -993,6 +998,7 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
     ui.dlDetail.textContent = 'for your answer about lending your GPU';
     const { contribute, limit, experts = null, expertGb = null } = await gpuConsent;
     personal = { experts, expertGb };
+    drawerRows?.set(personal);
     // Take a spot among the people chatting. Two people can press Join for
     // the last one at once; the one turned away is told here, and gets a spot
     // with their next message if one has freed.
@@ -1002,6 +1008,7 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
     ui.vramlimit.value = limit;
     ui.vramlimit.dispatchEvent(new Event('input'));
     appliedLimit = limit.trim();
+    offerApply();
     if (!contribute) {
         showDownload(false);
         lending = false;
@@ -1552,17 +1559,28 @@ async function openStore(room) {
     renderList();
 }
 
+let pendingStoreSync = null;
+let listSeq = 0;
+let renaming = false;
+
 // Another tab of this mesh changed the list. If it changed the chat on screen,
 // this tab's conversation differs from the saved one. Load the saved one; the
 // next turn rebuilds from it.
 async function onStoreChange(m) {
     renderList();
     const id = current.rec?.id;
-    if (!id || (m.op !== 'clear' && m.id !== id) || state.busy) return;
+    if (!id || (m.op !== 'clear' && m.id !== id)) return;
+    if (state.busy) { pendingStoreSync = m; return; }
     const rec = await store.get(id);
+    // Re-check after awaiting IndexedDB: the user may have switched chats or
+    // started generating while store.get(id) was in flight.
+    if (current.rec?.id !== id) return;
+    if (state.busy) { pendingStoreSync = m; return; }
     if (!rec) {
+        const oldConv = convs.get(id);
         convs.delete(id);
         showChat(null);
+        if (oldConv && engine?.conversation) engine.discard(oldConv);
         note('That chat was deleted in another tab.');
         return;
     }
@@ -1570,14 +1588,23 @@ async function onStoreChange(m) {
     const ids = rec.ids.length !== current.rec.ids.length
         || rec.ids.some((x, i) => x !== current.rec.ids[i]);
     current.rec = rec;
-    if (ids) { convs.delete(id); current.conv = null; attach(); }
+    if (ids) {
+        const oldConv = convs.get(id);
+        convs.delete(id);
+        current.conv = null;
+        attach();
+        if (oldConv && engine?.conversation) engine.discard(oldConv);
+    }
     render();
     refresh();
 }
 
 async function renderList() {
     if (!store) return;
+    if (renaming) return;
+    const seq = ++listSeq;
     const [recs, elsewhere] = await Promise.all([store.list(), store.countElsewhere()]);
+    if (seq !== listSeq || renaming) return;
 
     const priv = store.mesh !== 'global';
     ui.chatsElsewhere.hidden = !(priv && elsewhere);
@@ -1624,6 +1651,7 @@ function iconButton(label, path) {
 }
 
 function renameChat(item, rec) {
+    renaming = true;
     const input = document.createElement('input');
     input.value = rec.title;
     input.setAttribute('aria-label', 'Chat name');
@@ -1631,10 +1659,15 @@ function renameChat(item, rec) {
     const finish = async (keep) => {
         if (done) return;
         done = true;
+        renaming = false;
         const title = input.value.trim();
         if (keep && title && title !== rec.title) {
-            const saved = await store.rename(rec.id, title);
-            if (saved && current.rec?.id === rec.id) current.rec = saved;
+            try {
+                const saved = await store.rename(rec.id, title);
+                if (saved && current.rec?.id === rec.id) current.rec = saved;
+            } catch (err) {
+                console.warn('renaming chat:', err);
+            }
         }
         renderList();
     };
@@ -1784,7 +1817,7 @@ function shareCard() {
     // otherwise reuses whichever version it cached first.
     const cmd = card.querySelector('.share-agent input');
     const copyCmd = card.querySelector('.share-agent button');
-    cmd.value = `npx clusterchat@latest connect '${inviteUrl(secret, location, '', room?.model)}'`;
+    cmd.value = `npx clusterchat@latest connect ${shellQuote(inviteUrl(secret, location, '', room?.model, linkExperts(), linkExpertVram()))}`;
     cmd.addEventListener('focus', () => cmd.select());
     copyCmd.addEventListener('click', () => copyText(cmd.value, copyCmd, 'Copy command',
         'Copy this command and run it in a terminal:'));
@@ -1834,17 +1867,61 @@ function suggestions() {
 // as the peers hold them after any rewind. A rebuild re-feeds those ids.
 async function saveTurn(user, reply) {
     if (!store) return;
+    const added = [user, ...(reply ? [reply] : [])];
+    const nextIds = engine.history;
+    const created = !current.rec;
+    const base = current.rec ?? newRecord({ mesh: store.mesh, ...running });
+    const draft = { ...base, messages: [...base.messages, ...added], ids: nextIds };
     try {
-        if (!current.rec) {
-            current.rec = newRecord({ mesh: store.mesh, ...running });
-            convs.set(current.rec.id, current.conv);
-        }
-        current.rec.messages.push(user, ...(reply ? [reply] : []));
-        current.rec.ids = engine.history;
-        await store.save(current.rec);
+        await store.save(draft);
+        current.rec = draft;
+        if (created) convs.set(draft.id, current.conv);
     } catch (err) {
-        console.warn('saving the chat:', err);
-        problem('SAVE_FAILED', err);
+        if (err instanceof ConflictError) {
+            if (err.reason === 'deleted') {
+                // Never resurrect a chat that another tab deleted while we
+                // were generating, and detach/discard the old engine
+                // conversation so a follow-up turn starts with an empty
+                // context matching its fresh record.
+                const oldConv = current.conv ?? convs.get(base.id);
+                convs.delete(base.id);
+                current = { rec: null, conv: null, staleDeleted: true };
+                attach();
+                if (oldConv && engine?.conversation) engine.discard(oldConv);
+                note('That chat was deleted in another tab, so this reply was not saved to it. '
+                    + 'Your next message will start a new chat.');
+            } else if (err.current) {
+                const sameHistory = err.current.messages.length === base.messages.length
+                    && err.current.ids.length === base.ids.length
+                    && err.current.ids.every((x, i) => x === base.ids[i]);
+                if (sameHistory) {
+                    // Only metadata (e.g., title) changed in another tab; keep
+                    // its title and rev and save our new turn cleanly.
+                    const merged = { ...err.current, messages: [...err.current.messages, ...added], ids: nextIds };
+                    try {
+                        await store.save(merged);
+                        current.rec = merged;
+                    } catch (retryErr) {
+                        console.warn('saving the chat after merge:', retryErr);
+                        problem('SAVE_FAILED', retryErr);
+                    }
+                } else {
+                    // Another tab added messages concurrently: do not clobber
+                    // its edits; reload the stored version on the next sync.
+                    const oldConv = convs.get(base.id);
+                    convs.delete(base.id);
+                    current.rec = err.current;
+                    current.conv = null;
+                    attach();
+                    if (oldConv && engine?.conversation) engine.discard(oldConv);
+                    render();
+                    note('That chat was updated in another tab while this reply was generating.');
+                }
+            }
+        } else {
+            console.warn('saving the chat:', err);
+            problem('SAVE_FAILED', err);
+        }
     }
     renderList();
 }
@@ -1877,54 +1954,88 @@ async function submitPrompt() {
     // shown. A refused prompt stays in the input to send again.
     setBusy(true);
     ui.stop.disabled = true;
-    const seat = await engine.net.seat();
-    if (!seat.ok && seat.full) {
-        setBusy(false);
-        problem('DEMO_FULL');
-        setStatus('demo full', 'busy');
-        return;
-    }
-    if (!seat.ok) {
-        setBusy(false);
-        problem('REPLY_LIMIT', `the cluster's limit of ${seat.max} replies at once`);
-        setStatus('cluster busy', 'busy');
-        return;
-    }
 
-    ui.input.value = '';
-    ui.input.style.height = 'auto';
-    addMessage('you', text, 'user');
-    const how = { chat: opts.chat, thinking: opts.chat && opts.thinking };
-    const user = { role: 'user', text, reasoning: null, meta: '', opts: how };
-    // The reply as shown, updated while streaming, so a failed turn saves what
-    // was displayed.
-    const reply = { role: 'assistant', text: '', reasoning: null, meta: '', opts: how };
-
-    ui.stop.disabled = false;
-    setStatus('generating…', 'busy');
-    ui.messages.querySelector('.share')?.remove();
-    ui.messages.querySelector('.suggest')?.remove();
-    const out = addMessage('ClusterChat', '', 'model streaming');
-    out.meta = 'Writing…';
-
-    let fed = true;
+    let seated = false;
+    let out = null;
+    let userMsg = null;
+    let user = null;
+    let reply = null;
+    let fed = false;
     try {
-        fed = await respond(text, opts, out, reply);
+        let seat;
+        try {
+            seat = await engine.net.seat();
+        } catch (err) {
+            console.error(err);
+            problem('NO_CONNECTION', err);
+            setStatus('error', 'err');
+            return;
+        }
+        if (!seat.ok && seat.full) {
+            problem('DEMO_FULL');
+            setStatus('demo full', 'busy');
+            return;
+        }
+        if (!seat.ok) {
+            problem('REPLY_LIMIT', `the cluster's limit of ${seat.max} replies at once`);
+            setStatus('cluster busy', 'busy');
+            return;
+        }
+        seated = true;
+
+        if (current.staleDeleted) {
+            current.staleDeleted = false;
+            ui.messages.replaceChildren();
+        }
+        ui.input.value = '';
+        ui.input.style.height = 'auto';
+        userMsg = addMessage('you', text, 'user');
+        const how = { chat: opts.chat, thinking: opts.chat && opts.thinking };
+        user = { role: 'user', text, reasoning: null, meta: '', opts: how };
+        // The reply as shown, updated while streaming, so a failed turn saves what
+        // was displayed.
+        reply = { role: 'assistant', text: '', reasoning: null, meta: '', opts: how };
+
+        ui.stop.disabled = false;
+        setStatus('generating…', 'busy');
+        ui.messages.querySelector('.share')?.remove();
+        ui.messages.querySelector('.suggest')?.remove();
+        out = addMessage('ClusterChat', '', 'model streaming');
+        out.meta = 'Writing…';
+
+        fed = await respond(text, opts, out, reply, userMsg);
     } catch (err) {
         console.error(err);
         let key = classify(err);
         if (key === 'GPU_FULL' || key === 'NO_WEBGPU') key = 'REPLY_FAILED';
+        const hasPartial = !!(reply?.text || reply?.reasoning);
+        if (!hasPartial) {
+            out?.el.remove();
+            userMsg?.el.remove();
+            ui.input.value = text;
+            ui.input.dispatchEvent(new Event('input'));
+        } else if (reply && out) {
+            reply.meta = `Failed (${PROBLEMS[key].code})`;
+            out.meta = reply.meta;
+        }
         problem(key, err);
         setStatus('error', 'err');
-        reply.meta = `Failed (${PROBLEMS[key].code})`;
-        out.meta = reply.meta;
     } finally {
-        engine.net.unseat();
-        out.el.classList.remove('streaming');
-        // If nothing reached the mesh (the context was full), nothing is saved.
-        if (fed) await saveTurn(user, reply.text || reply.reasoning ? reply : null);
+        if (seated) engine.net.unseat();
+        out?.finalize();
+        out?.el.classList.remove('streaming');
+        // Save completed turns or partial replies; never persist an unanswered
+        // user turn after a zero-token failure or context-full refusal.
+        if (user && (fed || reply?.text || reply?.reasoning)) {
+            await saveTurn(user, reply.text || reply.reasoning ? reply : null);
+        }
         setBusy(false);
         refresh();
+        if (pendingStoreSync) {
+            const m = pendingStoreSync;
+            pendingStoreSync = null;
+            onStoreChange(m);
+        }
     }
 }
 
@@ -1932,31 +2043,66 @@ async function submitPrompt() {
 // tools/mesh.gpu.test.mjs). This renders the reply and fills in `reply` for
 // the chat's record. Returns false when the prompt was refused before
 // anything was sent.
-async function respond(text, opts, out, reply) {
+async function respond(text, opts, out, reply, userMsg) {
     const show = (field, v) => { out[field] = v; reply[field === 'body' ? 'text' : field] = v; };
+    const atBottom = () => {
+        const el = ui.transcript;
+        return el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    };
+
+    // Coalesce streaming DOM writes and scroll reads into one rAF per frame,
+    // measuring scroll position before mutating DOM to avoid forced reflows.
+    let pending = null;
+    let rafId = 0;
+    const paint = () => {
+        rafId = 0;
+        if (!pending) return;
+        const p = pending;
+        pending = null;
+        const stick = atBottom();
+        if (p.reasoning !== null) out.reasoning = p.reasoning;
+        out.body = p.body;
+        setStatus(p.status, 'busy');
+        if (stick) ui.transcript.scrollTop = ui.transcript.scrollHeight;
+    };
+    const flushPaint = () => {
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+        paint();
+    };
+
     let turn;
     try {
         turn = await runTurn(engine, text, opts, {
             chat: CHAT,
             turnRe: TURN_RE,
             onToken: ({ text: shown, reasoning, answer, n }) => {
-                if (reasoning !== null) show('reasoning', reasoning);
-                show('body', (reasoning === null ? shown : answer).replace(/^\s+/, ''));
-                // A reply can run for minutes, so show progress.
-                setStatus(`generating… ${n} tok · ${
-                    Math.max(0, engine.ctxMax - engine.ctxLen)} left`, 'busy');
-                scrollDown();
+                const bodyText = (reasoning === null ? shown : answer).replace(/^\s+/, '');
+                if (reasoning !== null) reply.reasoning = reasoning;
+                reply.text = bodyText;
+                pending = {
+                    reasoning,
+                    body: bodyText,
+                    // A reply can run for minutes, so show progress.
+                    status: `generating… ${n} tok · ${
+                        Math.max(0, engine.ctxMax - engine.ctxLen)} left`,
+                };
+                if (!rafId) rafId = requestAnimationFrame(paint);
             },
         });
     } catch (err) {
+        flushPaint();
         if (err instanceof ContextFullError) {
             out.el.remove();
+            userMsg?.el.remove();
+            ui.input.value = text;
+            ui.input.dispatchEvent(new Event('input'));
             problem('CHAT_FULL', err);
             setStatus('context full', 'err');
             return false;
         }
         throw err;
     }
+    flushPaint();
 
     // Checked on the answer, not the whole reply: a reply that is all
     // reasoning would leave an empty bubble.

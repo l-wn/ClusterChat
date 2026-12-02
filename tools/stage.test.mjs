@@ -16,11 +16,12 @@
 //
 //   node tools/stage.test.mjs
 
-import { Runner, MAX_QUEUE, MAX_SESSION_QUEUE } from '../web/model/stage.js';
+import { Runner, MAX_QUEUE, MAX_SESSION_QUEUE, COALESCE_WINDOW } from '../web/model/stage.js';
 import { adoptPages, freePages } from '../web/model/model.js';
 import { fromF16 } from '../web/f16.js';
+import { pleRingBytes, qsaStateBytes, recurrentStateBytes, replayLayerBytes } from '../web/split.js';
 import { device, D, L, N, SINGLE, BLOCK_TENSORS, marker, weightsFor, pieceFor,
-         resetTrace, takeTrace, makeGpu, DH, LAYER_TYPES, hybridWeightsFor } from './stub-gpu.mjs';
+         resetTrace, takeTrace, makeGpu, DH, LAYER_TYPES, hybridWeightsFor, hybridPieceFor } from './stub-gpu.mjs';
 
 let pass = 0, fail = 0;
 const ok = (name, cond, detail = '') => {
@@ -1938,6 +1939,1222 @@ console.log('\nbatching: jobs queued together run as one pass');
         await Promise.all([r.run(job('a'), rows(1)), r.run({ ...job('b'), replay: true }, rows(1)),
                            r.run({ ...job('c'), prof: 1 }, rows(1))]);
         eq('replays and profiled jobs are not batched', gpu.passes.opened - before, 3);
+    }
+}
+
+console.log('\ncoalesced prefill: single segment (no this.seg overflow / null crash) and mtpBatchIds sizing');
+{
+    // A minimal offload store stub: enables #coalesce() without altering block
+    // dispatch when held() is false.
+    const stubExperts = () => ({ held: () => false, bytes: { vram: 0 } });
+    // Wraps a stub GPU to fail loudly on out-of-bounds queue.writeBuffer calls
+    // and track whether any buffer belonging to a Runner's `this.seg` is bound.
+    const checkedGpu = () => {
+        const gpu = makeGpu();
+        const segBufs = new Set();
+        let segBound = 0;
+        const origBind = gpu.device.createBindGroup.bind(gpu.device);
+        gpu.device.createBindGroup = (desc) => {
+            for (const e of desc.entries ?? []) {
+                if (segBufs.has(e.resource?.buffer)) segBound++;
+            }
+            return origBind(desc);
+        };
+        gpu.device.queue.writeBuffer = (buf, offset, data) => {
+            const bytes = data.byteLength ?? data.length * 4;
+            if (offset < 0 || offset + bytes > buf.size) {
+                throw new RangeError(`writeBuffer OOB: offset ${offset} + ${bytes} > size ${buf.size}`);
+            }
+        };
+        const watchSeg = (seg, scratch) => {
+            if (!seg) return;
+            const shared = new Set(Object.values(scratch ?? {}));
+            for (const v of Object.values(seg)) {
+                if (v && typeof v === 'object' && 'size' in v && !shared.has(v)) segBufs.add(v);
+            }
+        };
+        return { gpu, watchSeg, segBound: () => segBound };
+    };
+    const mtpWeights = () => ({
+        ...Object.fromEntries(['input_layernorm', 'q_proj', 'k_proj', 'v_proj',
+            'o_proj', 'post_attention_layernorm', 'gate_proj', 'up_proj', 'down_proj', 'enorm',
+            'hnorm', 'fc_e', 'fc_h', 'mtp_norm', 'embed_draft', 'head_draft']
+            .map((n) => [n, marker('M')])),
+        kind: 'full_attention', draftVocab: 20, bytes: 5000,
+    });
+
+    // 1. Default batchRows (32) with 64-row chunks (tMax = 256) and MTP attached:
+    // coalesced chunks collapse into one segment on this.scratch (never touching
+    // this.seg), and mtpBatchIds fits all tMax rows without writeBuffer OOB.
+    {
+        const { gpu, watchSeg, segBound } = checkedGpu();
+        const dm = { ...D, mtp: { file: 'mtp.bin', draftVocab: 20 } };
+        const chunk = 64, tMax = COALESCE_WINDOW * chunk;
+        const r = new Runner(gpu.device, dm, weightsFor(0, N),
+            { lo: 0, hi: N, nMax: 512, tMax, chunkTokens: chunk, slots: 2, sessions: 2,
+              pageTokens: chunk, idleMs: 0, peerId: 'off' });
+        watchSeg(r.seg, r.scratch);
+        r.attachExperts(stubExperts());
+        r.attachMtp(mtpWeights());
+        eq('mtpBatchIds is sized to tMax floats', r.mtpBatchIds.size, tMax * 4);
+        const before = gpu.passes.opened;
+        const jobs = Array.from({ length: COALESCE_WINDOW }, (_, c) =>
+            r.run({ k: 'job', s: 's', pos: 0, past: c * chunk, n: chunk,
+                    ids: Array(chunk).fill(1), fill: true, mtp: true, opts: {} }, null));
+        await Promise.all(jobs);
+        eq('four 64-row prefill chunks coalesce into one pass', gpu.passes.opened - before, 1);
+        eq('counted as coalesced', [r.counts.coalesced, r.counts.coalescedChunks], [1, COALESCE_WINDOW]);
+        eq('collapsed single segment never touches this.seg', segBound(), 0);
+    }
+
+    // 2. batchRows === 1 (?batch=0): this.seg is null; coalescing must not crash.
+    {
+        const { gpu } = checkedGpu();
+        const chunk = 64, tMax = COALESCE_WINDOW * chunk;
+        const r = new Runner(gpu.device, DH, hybridWeightsFor(0, LAYER_TYPES.length + 1),
+            { lo: 0, hi: LAYER_TYPES.length + 1, nMax: 512, tMax, chunkTokens: chunk,
+              batchRows: 1, slots: 2, sessions: 2, pageTokens: chunk, idleMs: 0, peerId: 'off' });
+        eq('batchRows 1 leaves this.seg null', r.seg, null);
+        r.attachExperts(stubExperts());
+        const before = gpu.passes.opened;
+        await Promise.all([0, 1].map((c) =>
+            r.run({ k: 'job', s: 's', pos: 0, past: c * chunk, n: chunk,
+                    ids: Array(chunk).fill(1), fill: true, opts: {} }, null)));
+        eq('coalesced hybrid prefill with batchRows 1 runs in one pass without crashing',
+            gpu.passes.opened - before, 1);
+    }
+}
+
+console.log('\ncoalesced prefill: a chain broken by a refused chunk never shares a pass');
+{
+    // A re-sent prompt over rows the session already holds: the middle chunk
+    // is refused, so the one behind it no longer chains after the first. The
+    // two must run as separate passes — as two segments of one pass they
+    // would go through this.seg, which is null here and too small otherwise.
+    const gpu = makeGpu();
+    const chunk = 4, tMax = COALESCE_WINDOW * chunk;
+    const r = new Runner(gpu.device, D, weightsFor(0, N),
+        { lo: 0, hi: N, nMax: 64, tMax, chunkTokens: chunk, batchRows: 1,
+          slots: 2, sessions: 2, pageTokens: chunk, idleMs: 0, peerId: 'off' });
+    r.attachExperts({ held: () => false, bytes: { vram: 0 } });
+    const fillAt = (c, ids = [1, 1, 1, 1]) => r.run({ k: 'job', s: 's', pos: 0, past: c * chunk,
+        n: chunk, ids, fill: true, opts: {} }, null);
+    for (let c = 0; c < 3; c++) await fillAt(c);
+    const before = gpu.passes.opened;
+    const res = await Promise.allSettled([fillAt(0), fillAt(1, [1, 1, 1]), fillAt(2)]);
+    eq('the first and last chunks run, the malformed one is refused',
+        res.map((x) => x.status), ['fulfilled', 'rejected', 'fulfilled']);
+    eq('as two passes, not two segments of one', gpu.passes.opened - before, 2);
+}
+
+console.log('\nprefix sharing under offload: chunkTokens is separate from tMax');
+{
+    // Offloading peer: tMax = COALESCE_WINDOW * chunkTokens (16), chunkTokens = 4,
+    // pageTokens = 4 — mirrors engine.js's tMax = 256, chunkTokens = 64, pageTokens = 64.
+    const chunk = 4, tMax = COALESCE_WINDOW * chunk;
+    const r = new Runner(device, DH, hybridWeightsFor(0, LAYER_TYPES.length + 1),
+        { lo: 0, hi: LAYER_TYPES.length + 1, nMax: 64, tMax, chunkTokens: chunk,
+          slots: 2, sessions: 3, pageTokens: chunk, idleMs: 0, peerId: 'off', snapEvery: 2 });
+    const hashes = ['h4', 'h8', 'h12', 'h16'];
+    for (let c = 0; c < 4; c++) {
+        await r.run({ k: 'job', s: 'a', pos: 0, past: c * chunk, n: chunk,
+                      ids: [1, 1, 1, 1], fill: true, hash: hashes[c], opts: {} }, null);
+    }
+    const keyframes = [...r.snaps.entries()].filter(([, v]) => v.keyframe).map(([k]) => k);
+    eq('keyframes land every snapEvery * chunkTokens (8 and 16), not snapEvery * tMax',
+        keyframes.length, 2);
+    ok('hasPrefix finds page 0 via chunkTokens',
+        r.hasPrefix({ k: 'probe', s: 'b', pos: 0, hashes }, LAYER_TYPES.length + 1));
+    eq('probe returns 4 chunks (all 4 pages), not 0 or 1',
+        r.probe({ k: 'probe', s: 'b', pos: 0, hashes }, LAYER_TYPES.length + 1), 4);
+    await r.run({ k: 'job', s: 'b', pos: 0, past: 4 * chunk, n: chunk,
+                  ids: [1, 1, 1, 1], adopt: 4, opts: {} }, null);
+    eq('adoptable accepts past === adopt * chunkTokens and restores pages + snapshot',
+        [r.counts.adopted, r.counts.snapAdopted], [4, 1]);
+}
+
+console.log('\ncoalesced hybrid prefill: no future recurrent state under earlier keys, stops at keyframes');
+{
+    const stubExperts = () => ({ held: () => false, bytes: { vram: 0 } });
+    const chunk = 4, tMax = COALESCE_WINDOW * chunk;
+
+    // 1. Coalescing 3 chunks before any keyframe indexes all 3 KV pages, but only
+    // snapshots the last chunk (whose position matches the cache's recurrent state).
+    {
+        const gpu = makeGpu();
+        const r = new Runner(gpu.device, DH, hybridWeightsFor(0, LAYER_TYPES.length + 1),
+            { lo: 0, hi: LAYER_TYPES.length + 1, nMax: 64, tMax, chunkTokens: chunk,
+              slots: 2, sessions: 3, pageTokens: chunk, idleMs: 0, peerId: 'off', snapEvery: 4 });
+        r.attachExperts(stubExperts());
+        const hashes = ['h4', 'h8', 'h12'];
+        await Promise.all(hashes.map((hash, c) =>
+            r.run({ k: 'job', s: 'a', pos: 0, past: c * chunk, n: chunk,
+                    ids: [1, 1, 1, 1], fill: true, hash, opts: {} }, null)));
+        eq('all 3 chunks coalesced into one pass',
+            [r.counts.coalesced, r.counts.coalescedChunks], [1, 3]);
+        eq('all 3 KV pages are indexed', r.pool.index.size, 3);
+        eq('only the last coalesced chunk is snapshotted (never earlier chunks)',
+            r.counts.snapped, 1);
+        eq('only h12 exists in snaps',
+            [...r.snaps.keys()].map((k) => k.split(':')[0]), ['h12']);
+        // A concurrent session hitting h4 must not reuse a future recurrent state.
+        await r.run({ k: 'job', s: 'b', pos: 0, past: 0, n: chunk,
+                      ids: [1, 1, 1, 1], fill: true, hash: 'h4', opts: {} }, null);
+        eq('earlier chunk h4 is not reused with future recurrent state', r.counts.reused, 0);
+    }
+
+    // 2. #coalesce stops right after a keyframe boundary (snapEvery = 2 -> kf = 8),
+    // so both keyframes (8 and 16) are captured accurately at the end of their passes.
+    {
+        const gpu = makeGpu();
+        const r = new Runner(gpu.device, DH, hybridWeightsFor(0, LAYER_TYPES.length + 1),
+            { lo: 0, hi: LAYER_TYPES.length + 1, nMax: 64, tMax, chunkTokens: chunk,
+              slots: 2, sessions: 3, pageTokens: chunk, idleMs: 0, peerId: 'off', snapEvery: 2 });
+        r.attachExperts(stubExperts());
+        const hashes = ['h4', 'h8', 'h12', 'h16'];
+        const before = gpu.passes.opened;
+        await Promise.all(hashes.map((hash, c) =>
+            r.run({ k: 'job', s: 'a', pos: 0, past: c * chunk, n: chunk,
+                    ids: [1, 1, 1, 1], fill: true, hash, opts: {} }, null)));
+        eq('4 chunks split at keyframe boundary 8 into 2 coalesced passes',
+            gpu.passes.opened - before, 2);
+        eq('both keyframes h8 and h16 are captured, neither intermediate chunk is',
+            [...r.snaps.keys()].map((k) => k.split(':')[0]), ['h8', 'h16']);
+        ok('both captured snapshots are marked as keyframes',
+            [...r.snaps.values()].every((s) => s.keyframe));
+        eq('probe offers the first keyframe when diverging after chunk 2',
+            r.probe({ k: 'probe', s: 'b', pos: 0, hashes: ['h4', 'h8', 'x12'] },
+                LAYER_TYPES.length + 1), 2);
+        eq('and offers both keyframes when matching all 4 chunks',
+            r.probe({ k: 'probe', s: 'c', pos: 0, hashes }, LAYER_TYPES.length + 1), 4);
+    }
+
+    // 3. When the lead chunk itself lands on a keyframe boundary, #coalesce does
+    // not merge the next chunk past it.
+    {
+        const gpu = makeGpu();
+        const r = new Runner(gpu.device, DH, hybridWeightsFor(0, LAYER_TYPES.length + 1),
+            { lo: 0, hi: LAYER_TYPES.length + 1, nMax: 64, tMax, chunkTokens: chunk,
+              slots: 2, sessions: 3, pageTokens: chunk, idleMs: 0, peerId: 'off', snapEvery: 2 });
+        r.attachExperts(stubExperts());
+        await r.run({ k: 'job', s: 'a', pos: 0, past: 0, n: chunk,
+                      ids: [1, 1, 1, 1], fill: true, hash: 'h4', opts: {} }, null);
+        const before = gpu.passes.opened;
+        await Promise.all([1, 2, 3].map((c) =>
+            r.run({ k: 'job', s: 'a', pos: 0, past: c * chunk, n: chunk,
+                    ids: [1, 1, 1, 1], fill: true, hash: `h${(c + 1) * chunk}`, opts: {} }, null)));
+        eq('lead at keyframe 8 runs alone, then chunks 12 and 16 coalesce',
+            gpu.passes.opened - before, 2);
+        eq('both keyframes h8 and h16 are snapshotted',
+            [...r.snaps.entries()].filter(([, v]) => v.keyframe).map(([k]) => k.split(':')[0]),
+            ['h8', 'h16']);
+    }
+}
+
+console.log('\nprefix-adopted boundary logs never record past a missing prefix');
+{
+    const r = new Runner(device, D, weightsFor(0, 4),
+        { lo: 0, hi: 4, nMax: 32, tMax: 4, slots: 2, sessions: 2, pageTokens: 4,
+          idleMs: 0, peerId: 'p1' });
+    for (let past = 0; past < 8; past += 4) {
+        await r.run({ k: 'job', s: 'a', pos: 0, past, n: 4, ids: [1, 1, 1, 1],
+                      hash: `h${past + 4}`, opts: {} }, null);
+    }
+    eq('probe offers 2 chunks', r.probe({ k: 'probe', s: 'b', pos: 0, hashes: ['h4', 'h8'] }, 4), 2);
+    await r.run({ k: 'job', s: 'b', pos: 0, past: 8, n: 4, ids: [1, 1, 1, 1],
+                  adopt: 2, opts: {} }, null);
+    eq('adopting at past > 0 creates no gapped boundary log', r.logs.get('b'), undefined);
+    await r.run({ k: 'job', s: 'b', pos: 0, past: 12, n: 2, ids: [1, 1], opts: {} }, null);
+    eq('continuing after adopt still creates no gapped boundary log', r.logs.get('b'), undefined);
+
+    // Rebuilding from position 0 restores contiguous logging from row 0.
+    await r.release('b');
+    await r.run({ k: 'job', s: 'b', pos: 0, past: 0, n: 4, ids: [1, 1, 1, 1], opts: {} }, null);
+    eq('after rebuild from past 0, boundary log records contiguously',
+        r.logs.get('b')?.get(4)?.len, 4);
+}
+
+console.log('\ngrowth on QSA + PLE models keeps frame.qsa, pleRing, warm cache, and vramBytes exact');
+{
+    const qsaTypes = ['linear_attention', 'indexed_attention', 'full_attention',
+                      'linear_attention', 'indexed_attention', 'full_attention'];
+    const DQ = {
+        ...DH,
+        layer_types: qsaTypes,
+        ple: { layer: 0, conv_kernel: 4, dilation: 2, embed_dim: 4, ngram_size: 2, heads_per_ngram: 1 },
+        indexer: { nHeads: 1, headDim: 8, budget: 8, ratio: 4, blockTopk: 2 },
+    };
+    const qsaPiece = (p) => {
+        if (p === 0 || p === N - 1) return pieceFor(p);
+        const kind = qsaTypes[p - 1];
+        if (kind === 'linear_attention') return hybridPieceFor(1); // linear tensors
+        return { kind, ...pieceFor(2) }; // full/indexed tensors with q_proj
+    };
+    const qsaWeights = (lo, hi) => {
+        const w = { layers: [] };
+        for (let p = Math.max(lo, 1); p < Math.min(hi, N - 1); p++) w.layers.push(qsaPiece(p));
+        if (lo === 0) w.wte = marker('wte');
+        if (hi === N) { w.norm = marker('norm'); w.lm_head = marker('head'); }
+        return w;
+    };
+
+    const destroyed = new Set();
+    const gpu = makeGpu();
+    const origCreate = gpu.device.createBuffer;
+    gpu.device.createBuffer = (desc) => {
+        const b = origCreate(desc);
+        const origDestroy = b.destroy;
+        b.destroy = () => { destroyed.add(b); origDestroy(); };
+        return b;
+    };
+    const r = new Runner(gpu.device, DQ, qsaWeights(3, 5),
+        { lo: 3, hi: 5, nMax: 16, tMax: 4, slots: 2, sessions: 2, pageTokens: 4, idleMs: 0 });
+    eq('initial allocated bytes match vramBytes before any kernel uniforms', gpu.allocated(), r.vramBytes);
+    await r.warmup();
+    let uniforms = gpu.allocated() - r.vramBytes;
+    ok('warm cache allocated before growth', r.warm !== null);
+
+    // Grow left onto block 1 (indexed_attention), then block 0 (linear_attention + PLE).
+    const res1 = r.growLeft();
+    r.prepend(qsaPiece(2), res1);
+    ok('prepend indexed_attention drops warm cache without leaking', r.warm === null);
+    eq('after prepend indexed_attention: allocated - uniforms === vramBytes',
+        gpu.allocated() - uniforms, r.vramBytes);
+    eq('after prepend indexed_attention: frame.qsa aligned',
+        r.free[0].qsa.map(Boolean), [true, false, false]);
+
+    await r.warmup(); // recreate warm cache with indexed_attention (rawK/pooled)
+    uniforms = gpu.allocated() - r.vramBytes;
+    const warmQsa1 = r.warm.qsa[0];
+    const res0 = r.growLeft();
+    r.prepend(qsaPiece(1), res0);
+    ok('prepend destroyed warm QSA rawK and pooled buffers',
+        destroyed.has(warmQsa1.rawK) && destroyed.has(warmQsa1.pooled));
+    eq('after prepend PLE linear_attention: allocated - uniforms === vramBytes',
+        gpu.allocated() - uniforms, r.vramBytes);
+    ok('PLE linear_attention frame entry has pleRing', !!r.free[0].recurrent[0]?.pleRing);
+    eq('after prepend PLE: frame.qsa shifted and aligned',
+        r.free[0].qsa.map(Boolean), [false, true, false, false]);
+
+    // Recreate warm cache (now has both pleRing and QSA rawK/pooled), then grow right
+    // onto block 4 (indexed_attention) and block 5 (full_attention).
+    await r.warmup();
+    uniforms = gpu.allocated() - r.vramBytes;
+    const warmPle = r.warm.recurrent[0]?.pleRing;
+    const warmQsa2 = r.warm.qsa[1];
+    ok('warm cache has pleRing and qsa before growRight', !!warmPle && !!warmQsa2?.rawK);
+    r.growRight();
+    r.append(qsaPiece(5));
+    ok('growRight destroyed warm pleRing and QSA buffers',
+        destroyed.has(warmPle) && destroyed.has(warmQsa2.rawK) && destroyed.has(warmQsa2.pooled));
+    eq('after growRight indexed_attention: allocated - uniforms === vramBytes',
+        gpu.allocated() - uniforms, r.vramBytes);
+    eq('after growRight indexed_attention: frame.qsa aligned',
+        r.free[0].qsa.map(Boolean), [false, true, false, false, true]);
+
+    r.growRight();
+    r.append(qsaPiece(6));
+    eq('after growRight full_attention: allocated - uniforms === vramBytes',
+        gpu.allocated() - uniforms, r.vramBytes);
+    eq('after growRight full_attention: frame.qsa aligned',
+        r.free[0].qsa.map(Boolean), [false, true, false, false, true, false]);
+    const expectedFrameBytes = Math.max(r.maxPages * 4, 16)
+        + 2 * recurrentStateBytes(DQ) + pleRingBytes(DQ)
+        + 2 * qsaStateBytes(DQ, r.maxPages * r.pageTokens);
+    eq('frame.bytes matches exact sum of recurrent + pleRing + qsa', r.free[0].bytes, expectedFrameBytes);
+
+    // Rollback helpers: cancelGrowLeft, cancelGrowRight, undoPrepend, undoAppend.
+    const gpu2 = makeGpu();
+    const r2 = new Runner(gpu2.device, DQ, qsaWeights(3, 5),
+        { lo: 3, hi: 5, nMax: 16, tMax: 4, slots: 2, sessions: 2, pageTokens: 4, idleMs: 0 });
+    const baseAlloc = gpu2.allocated(), baseVram = r2.vramBytes;
+
+    const cRes = r2.growLeft();
+    ok('growLeft allocates buffers before cancel', gpu2.allocated() > baseAlloc);
+    r2.cancelGrowLeft(cRes);
+    eq('cancelGrowLeft frees every reserved buffer', gpu2.allocated(), baseAlloc);
+    eq('cancelGrowLeft leaves vramBytes unchanged', r2.vramBytes, baseVram);
+
+    r2.growRight();
+    ok('growRight mutates hi/blocks/allocated before cancel',
+        r2.hi === 6 && r2.blocks === 3 && gpu2.allocated() > baseAlloc);
+    r2.cancelGrowRight();
+    eq('cancelGrowRight restores allocated bytes', gpu2.allocated(), baseAlloc);
+    eq('cancelGrowRight restores vramBytes', r2.vramBytes, baseVram);
+    eq('cancelGrowRight restores hi/blocks/frame arrays',
+        [r2.hi, r2.blocks, r2.free[0].recurrent.length, r2.free[0].qsa.length], [5, 2, 2, 2]);
+
+    const uLeft = r2.growLeft();
+    r2.prepend(qsaPiece(2), uLeft);
+    r2.undoPrepend(qsaPiece(2));
+    eq('undoPrepend restores allocated, vramBytes, lo, blocks, blockLo',
+        [gpu2.allocated(), r2.vramBytes, r2.lo, r2.blocks, r2.blockLo],
+        [baseAlloc, baseVram, 3, 2, 2]);
+
+    r2.growRight();
+    r2.append(qsaPiece(5));
+    r2.undoAppend(qsaPiece(5));
+    eq('undoAppend restores allocated, vramBytes, hi, have, blocks',
+        [gpu2.allocated(), r2.vramBytes, r2.hi, r2.have, r2.blocks],
+        [baseAlloc, baseVram, 5, 5, 2]);
+}
+
+console.log('\n#snapClear sweeps leased snapshots so adopting jobs never read destroyed buffers');
+{
+    const destroyed = new Set();
+    const gpu = makeGpu();
+    const origCreate = gpu.device.createBuffer;
+    gpu.device.createBuffer = (desc) => {
+        const b = origCreate(desc);
+        const origDestroy = b.destroy;
+        b.destroy = () => { destroyed.add(b); origDestroy(); };
+        return b;
+    };
+    const r = new Runner(gpu.device, DH, hybridWeightsFor(0, 5),
+        { lo: 0, hi: 5, nMax: 32, tMax: 4, slots: 2, sessions: 2, pageTokens: 4,
+          idleMs: 0, peerId: 'p1', snapEvery: 1 });
+    await r.run({ k: 'job', s: 'a', pos: 0, past: 0, n: 4, ids: [1, 1, 1, 1],
+                  hash: 'h4', opts: {} }, null);
+    eq('probe leases snapshot for session b',
+        r.probe({ k: 'probe', s: 'b', pos: 0, hashes: ['h4'] }, 5), 1);
+    ok('lease exists before growth', r.leases.has('b'));
+
+    r.growRight();
+    r.append(hybridPieceFor(5));
+    eq('growth sweeps leases before destroying snapshots', r.leases.size, 0);
+
+    gpu.takeMoves();
+    let adoptErr = null;
+    try {
+        await r.run({ k: 'job', s: 'b', pos: 0, past: 4, n: 4, ids: [1, 1, 1, 1],
+                      adopt: 1, opts: {} }, null);
+    } catch (e) { adoptErr = e; }
+    ok('adopting after growth is refused as busy', !!adoptErr?.busy, adoptErr?.message);
+    const badCopies = gpu.takeMoves().filter((m) => m.src && destroyed.has(m.src));
+    eq('zero copyBufferToBuffer calls from destroyed snapshot buffers', badCopies.length, 0);
+}
+
+console.log('\n#specSlot and #snapSlot handle concurrent growth during async popErrorScope');
+{
+    const trackScoped = (gpu) => {
+        const scoped = [], destroyed = new Set();
+        let inScope = false;
+        const origCreate = gpu.device.createBuffer;
+        gpu.device.createBuffer = (desc) => {
+            const b = origCreate(desc);
+            if (inScope) scoped.push(b);
+            const origDestroy = b.destroy;
+            b.destroy = () => { destroyed.add(b); origDestroy(); };
+            return b;
+        };
+        const origPush = gpu.device.pushErrorScope;
+        gpu.device.pushErrorScope = (f) => { inScope = true; return origPush(f); };
+        return { scoped, destroyed, stopScope: () => { inScope = false; } };
+    };
+
+    // #specSlot race: growRight fires while #specSlot awaits popErrorScope().
+    const gpu1 = makeGpu();
+    const tr1 = trackScoped(gpu1);
+    let racedSpec = false, firstAttemptBufs = [];
+    const origPop1 = gpu1.device.popErrorScope;
+    const r1 = new Runner(gpu1.device, DH, hybridWeightsFor(0, 4),
+        { lo: 0, hi: 4, nMax: 32, tMax: 8, slots: 2, sessions: 2, pageTokens: 4, idleMs: 0 });
+    gpu1.device.popErrorScope = async () => {
+        tr1.stopScope();
+        if (!racedSpec) {
+            racedSpec = true;
+            firstAttemptBufs = tr1.scoped.splice(0);
+            r1.growRight();
+            r1.append(hybridPieceFor(4));
+        }
+        return origPop1();
+    };
+    await r1.run({ k: 'job', s: 's1', pos: 0, past: 0, n: 2, ids: [1, 2], drafts: [2], opts: {} }, null);
+    const specSlot = r1.specLive.get('s1');
+    ok('spec slot rebuilt after concurrent growRight', racedSpec && specSlot?.layers.length === r1.blocks);
+    ok('every stale specSlot buffer from the raced attempt was destroyed',
+        firstAttemptBufs.length > 0 && firstAttemptBufs.every((b) => tr1.destroyed.has(b)));
+
+    // #snapSlot race: growRight fires while #snapSlot awaits popErrorScope().
+    const gpu2 = makeGpu();
+    const tr2 = trackScoped(gpu2);
+    let racedSnap = false, staleSnapBufs = [];
+    const origPop2 = gpu2.device.popErrorScope;
+    const r2 = new Runner(gpu2.device, DH, hybridWeightsFor(0, 4),
+        { lo: 0, hi: 4, nMax: 32, tMax: 4, slots: 2, sessions: 2, pageTokens: 4,
+          idleMs: 0, peerId: 'p1', snapEvery: 1 });
+    gpu2.device.popErrorScope = async () => {
+        tr2.stopScope();
+        if (!racedSnap) {
+            racedSnap = true;
+            staleSnapBufs = tr2.scoped.splice(0);
+            r2.growRight();
+            r2.append(hybridPieceFor(4));
+        }
+        return origPop2();
+    };
+    await r2.run({ k: 'job', s: 's2', pos: 0, past: 0, n: 4, ids: [1, 1, 1, 1],
+                   hash: 'h4', opts: {} }, null);
+    ok('snapSlot discarded stale snapshot after concurrent growRight', racedSnap && r2.snaps.size === 0);
+    ok('every stale snapSlot buffer from the raced attempt was destroyed',
+        staleSnapBufs.length > 0 && staleSnapBufs.every((b) => tr2.destroyed.has(b)));
+}
+
+console.log('\nBucket 06: PLE speculative replay, forwardIds readback, conv1d/QSA, dynamic uniforms, and WGSL guards');
+{
+    const K = await import('../web/model/kernels.js');
+    const M = await import('../web/model/model.js');
+    const G = await import('../web/model/generate.js');
+    const { makeGpuProf } = await import('../web/model/gpuprof.js');
+    const { SPEC_COLS, rowWidth } = await import('../web/split.js');
+
+    // --- Issue #10: PLE replay layer allocation, snapshot/restore order, and cleanup ---
+    {
+        const pleTypes = ['linear_attention', 'linear_attention', 'full_attention',
+                          'linear_attention', 'full_attention', 'full_attention'];
+        const DP = {
+            ...DH,
+            layer_types: pleTypes,
+            ple: { layer: 0, conv_kernel: 4, dilation: 2, embed_dim: 4, ngram_size: 2, heads_per_ngram: 1 },
+        };
+        const pleTensors = {
+            ple_key: marker('ple_key'), ple_norm_key: marker('ple_norm_key'),
+            ple_value: marker('ple_value'), ple_norm_query: marker('ple_norm_query'),
+            ple_norm_conv: marker('ple_norm_conv'), ple_conv: marker('ple_conv'),
+        };
+        const plePiece = (p) => {
+            if (p === 0 || p === N - 1) return pieceFor(p);
+            const b = p - 1;
+            const kind = pleTypes[b];
+            if (kind === 'linear_attention') {
+                const base = hybridPieceFor(1);
+                return b === 0 ? { ...base, ...pleTensors } : base;
+            }
+            return { kind, ...pieceFor(2) };
+        };
+        const pleWeights = (lo, hi) => {
+            const w = { layers: [] };
+            for (let p = Math.max(lo, 1); p < Math.min(hi, N - 1); p++) w.layers.push(plePiece(p));
+            if (lo === 0) w.wte = marker('wte');
+            if (hi === N) { w.norm = marker('norm'); w.lm_head = marker('head'); }
+            return w;
+        };
+
+        const destroyed = new Set();
+        const gpu = makeGpu();
+        const origCreate = gpu.device.createBuffer;
+        gpu.device.createBuffer = (desc) => {
+            const b = origCreate(desc);
+            const origDestroy = b.destroy;
+            b.destroy = () => { destroyed.add(b); origDestroy(); };
+            return b;
+        };
+
+        // Runner holding PLE layer 0: verify allocates pleRing & pleGn in replay slot and counts exact bytes.
+        const r = new Runner(gpu.device, DP, pleWeights(0, 3),
+            { lo: 0, hi: 3, nMax: 16, tMax: 8, slots: 2, sessions: 2, pageTokens: 4, idleMs: 0 });
+        const pleData = (n) => new Float32Array(n * DP.ple.embed_dim);
+        await r.run({ k: 'job', s: 'p1', pos: 0, past: 0, n: 2, ids: [1, 2], drafts: [2], opts: {} },
+                    null, undefined, pleData(2));
+        const slot = r.specLive.get('p1');
+        ok('PLE spec slot layer 0 has pleRing and pleGn', !!slot?.layers[0]?.pleRing && !!slot?.layers[0]?.pleGn);
+        ok('non-PLE linear layer 1 replay omits pleRing', !slot?.layers[1]?.pleRing);
+        eq('PLE spec slot bytes include pleRing and pleGn',
+            slot.bytes, replayLayerBytes(DP, SPEC_COLS, true) + replayLayerBytes(DP, SPEC_COLS, false));
+
+        // Release slot and shrink/grow: verify pleRing and pleGn are destroyed without leaking.
+        const rp0 = slot.layers[0];
+        await r.release('p1');
+        r.growRight();
+        ok('growRight destroyed free PLE replay slot pleRing and pleGn',
+            destroyed.has(rp0.pleRing) && destroyed.has(rp0.pleGn));
+
+        // Direct block() call: verify restorePleSpec runs BEFORE causal_conv1d and snapPleSpec runs on verify.
+        const dispatches = [];
+        const gpu2 = makeGpu();
+        const origEnc = gpu2.device.createCommandEncoder;
+        gpu2.device.createCommandEncoder = (desc) => {
+            const e = origEnc(desc);
+            const origBegin = e.beginComputePass;
+            e.beginComputePass = (pdesc) => {
+                const p = origBegin(pdesc);
+                let lastBufs = null;
+                return {
+                    ...p,
+                    setBindGroup(i, g) { lastBufs = g.__bufs; return p.setBindGroup(i, g); },
+                    dispatchWorkgroups(x, y, z) { dispatches.push({ bufs: lastBufs, x, y, z }); return p.dispatchWorkgroups(x, y, z); },
+                };
+            };
+            return e;
+        };
+        const origBG = gpu2.device.createBindGroup;
+        gpu2.device.createBindGroup = (desc) => {
+            const bg = origBG(desc);
+            bg.__bufs = desc.entries.map((e) => e.resource?.buffer);
+            return bg;
+        };
+
+        const s = M.makeScratch(gpu2.device, DP, 8, 16);
+        const rc = M.makeRecurrentState(gpu2.device, DP, true);
+        const rp = M.makeReplayLayer(gpu2.device, DP, SPEC_COLS, true);
+        const w = pleWeights(0, 3);
+        const cache = { recurrent: [rc, null] };
+
+        // Reject keep=1 + snap=true on same job: restorePleSpec must copy rp.pleRing -> rc.pleRing and
+        // replay rp.pleGn into rc.pleRing BEFORE snapPleSpec copies rc.pleRing -> rp.pleRing and BEFORE ple_conv.
+        dispatches.length = 0;
+        const enc = gpu2.device.createCommandEncoder();
+        K.withPass(enc, (pass) => M.block(gpu2.device, pass, DP, w, 0, cache, s, 2, 0,
+            { replay: [rp], keep: 1, snap: true }));
+        const idxRestoreRing = dispatches.findIndex((d) => d.bufs?.[0] === rp.pleRing && d.bufs?.[1] === rc.pleRing);
+        const idxReplayGn = dispatches.findIndex((d) => d.bufs?.[0] === rc.pleRing && d.bufs?.[1] === rp.pleGn);
+        const idxSnapRing = dispatches.findIndex((d) => d.bufs?.[0] === rc.pleRing && d.bufs?.[1] === rp.pleRing);
+        const idxSnapGn = dispatches.findIndex((d) => d.bufs?.[0] === s.pleGn && d.bufs?.[1] === rp.pleGn);
+        const idxPleConv = dispatches.findIndex((d) => d.bufs?.[1] === w.layers[0].ple_conv);
+        ok('PLE restore runs before replay, snap, and causal_conv1d',
+            idxRestoreRing >= 0 && idxReplayGn > idxRestoreRing && idxSnapRing > idxReplayGn
+            && idxSnapGn > idxSnapRing && idxPleConv > idxSnapGn,
+            `indices: restore=${idxRestoreRing} replay=${idxReplayGn} snap=${idxSnapRing} snapGn=${idxSnapGn} conv=${idxPleConv}`);
+
+        // Missing pleRing on replay layer throws loudly instead of silently corrupting.
+        const badRp = M.makeReplayLayer(gpu2.device, DP, SPEC_COLS, false);
+        let threw = false;
+        try {
+            const enc2 = gpu2.device.createCommandEncoder();
+            K.withPass(enc2, (pass) => M.block(gpu2.device, pass, DP, w, 0, cache, s, 2, 0,
+                { replay: [badRp], snap: true }));
+        } catch (e) { threw = /pleRing/.test(e.message); }
+        ok('pleInject throws when replay layer lacks pleRing', threw);
+    }
+
+    // --- Issue #13: forwardIds exact slice, bounds validation, try/finally unmap, readF32 ---
+    {
+        const gpu = makeGpu();
+        const w = weightsFor(0, N);
+        const cache = M.makeCache(gpu.device, D, 32);
+        // hidden=8, T_max=8 -> T_max*RW = 64 > vocab=33 -> s.readback is oversized (256 B > 132 B).
+        const s = M.makeScratch(gpu.device, D, 8, 32);
+        ok('s.readback is larger than one logits row', s.readback.size > D.vocab * K.F32);
+
+        const got = await G.forwardIds(gpu.device, D, w, cache, s, [1, 2], 0);
+        eq('forwardIds slices exact d.vocab floats from oversized s.readback', got.length, D.vocab);
+
+        // Bounds checks on empty and oversized ids.
+        let emptyErr = null, bigErr = null, genEmptyErr = null;
+        try { await G.forwardIds(gpu.device, D, w, cache, s, [], 0); } catch (e) { emptyErr = e; }
+        try { await G.forwardIds(gpu.device, D, w, cache, s, new Array(9).fill(1), 0); } catch (e) { bigErr = e; }
+        try { await G.generate(gpu.device, D, w, cache, s, []); } catch (e) { genEmptyErr = e; }
+        ok('forwardIds rejects empty ids with RangeError', emptyErr instanceof RangeError);
+        ok('forwardIds rejects ids.length > s.ids capacity with RangeError', bigErr instanceof RangeError);
+        ok('generate rejects empty promptIds with RangeError', genEmptyErr instanceof RangeError);
+
+        // try/finally unmap on forwardIds when getMappedRange throws.
+        let unmapped = 0;
+        const origGet = s.readback.getMappedRange;
+        const origUnmap = s.readback.unmap;
+        s.readback.getMappedRange = () => { throw new Error('boom'); };
+        s.readback.unmap = () => { unmapped++; origUnmap.call(s.readback); };
+        let mapThrew = false;
+        try { await G.forwardIds(gpu.device, D, w, cache, s, [1], 0); } catch { mapThrew = true; }
+        s.readback.getMappedRange = origGet;
+        s.readback.unmap = origUnmap;
+        ok('forwardIds unmaps s.readback in finally on exception', mapThrew && unmapped === 1);
+
+        // readF32: byteLength === 0 and try/finally unmap + destroy on throw.
+        eq('readF32(0) returns empty Float32Array', (await K.readF32(gpu.device, s.x, 0)).length, 0);
+        let rfUnmapped = 0, rfDestroyed = 0;
+        const origBuf = gpu.device.createBuffer;
+        gpu.device.createBuffer = (desc) => {
+            const b = origBuf(desc);
+            b.getMappedRange = () => { throw new Error('readF32 boom'); };
+            b.unmap = () => { rfUnmapped++; };
+            const d0 = b.destroy;
+            b.destroy = () => { rfDestroyed++; d0(); };
+            return b;
+        };
+        let rfThrew = false;
+        try { await K.readF32(gpu.device, s.x, 16); } catch { rfThrew = true; }
+        gpu.device.createBuffer = origBuf;
+        ok('readF32 unmaps and destroys staging buffer in finally on exception',
+            rfThrew && rfUnmapped === 1 && rfDestroyed === 1);
+    }
+
+    // --- Issue #23: causalConv1d hasHist indexing & qsaIndex rot_dim fallback ---
+    {
+        const histSrc = K.causalConv1dSrc(true, 1);
+        const noHistSrc = K.causalConv1dSrc(false, 1);
+        ok('causalConv1dSrc(true) indexes x relative to t, not u.T_past + t',
+            histSrc.includes('let rel = i32(t)') && !histSrc.includes('u.T_past + t'));
+        ok('causalConv1dSrc(false) retains absolute u.T_past + t indexing',
+            noHistSrc.includes('i32(u.T_past + t)'));
+
+        for (const badRot of [undefined, 0, -2, 3, 18]) {
+            let pThrew = false, kThrew = false;
+            try { K.qsaPrepSrc(16, 2, badRot, 1e-6); } catch (e) { pThrew = e instanceof RangeError; }
+            try { K.qsaPoolSrc(16, 4, badRot, 1e-6); } catch (e) { kThrew = e instanceof RangeError; }
+            ok(`qsaPrepSrc/qsaPoolSrc reject invalid ROT=${badRot}`, pThrew && kThrew);
+        }
+
+        // qsaIndex succeeds when d.rot_dim is undefined (falls back to d.head_dim).
+        const gpu = makeGpu();
+        const dqNoRot = {
+            ...D, n_layer: 1, layer_types: ['indexed_attention'],
+            indexer: { nHeads: 1, headDim: 8, budget: 8, ratio: 4, blockTopk: 2 },
+        };
+        delete dqNoRot.rot_dim;
+        const w = { layers: [{
+            kind: 'indexed_attention', ...weightsFor(0, N).layers[0],
+            indexer_qk_proj: marker('ix_proj'), indexer_q_norm: marker('ix_qn'), indexer_k_norm: marker('ix_kn'),
+        }] };
+        const cache = M.makeCache(gpu.device, dqNoRot, 16, 1, 0);
+        const s = M.makeScratch(gpu.device, dqNoRot, 4, 16);
+        const enc = gpu.device.createCommandEncoder();
+        K.withPass(enc, (pass) => M.block(gpu.device, pass, dqNoRot, w, 0, cache, s, 2, 0));
+        ok('qsaIndex runs cleanly when d.rot_dim is undefined', true);
+    }
+
+    // --- Issue #27: Dynamic uniform ring, static bind groups, decode axes, tiled 64x64, buffer retirement ---
+    {
+        const gpu = makeGpu();
+        const dev = gpu.device;
+        const bglSpecs = [];
+        const dynCalls = [];
+        const wgCalls = [];
+        const destroyedBufs = new Set();
+        const origCreate = dev.createBuffer;
+        dev.createBuffer = (desc) => {
+            const b = origCreate(desc);
+            const d0 = b.destroy;
+            b.destroy = () => { destroyedBufs.add(b); d0(); };
+            return b;
+        };
+        dev.createBindGroupLayout = (desc) => { bglSpecs.push(desc); return { desc }; };
+        dev.createPipelineLayout = (desc) => ({ desc });
+        const origEnc = dev.createCommandEncoder;
+        dev.createCommandEncoder = (desc) => {
+            const e = origEnc(desc);
+            const origBegin = e.beginComputePass;
+            e.beginComputePass = (pdesc) => {
+                const p = origBegin(pdesc);
+                return {
+                    ...p,
+                    setBindGroup(i, g, offsets) { dynCalls.push(offsets ?? null); return p.setBindGroup(i, g); },
+                    dispatchWorkgroups(x, y, z) { wgCalls.push([x, y, z]); return p.dispatchWorkgroups(x, y, z); },
+                };
+            };
+            return e;
+        };
+
+        const Q = K.makeStorage(dev, 64 * 4);
+        const KV = K.makeStorage(dev, 4096 * 4);
+        const SC = K.makeStorage(dev, 4096 * 4);
+        const OUT = K.makeStorage(dev, 64 * 4);
+        const BIAS = K.makeStorage(dev, 64 * 4);
+
+        // Step 1 builds bind groups; steps 2..6 with changing T_past/T_act must build ZERO new bind groups!
+        const runDecode = (past) => {
+            const enc = dev.createCommandEncoder();
+            K.withPass(enc, (pass) => {
+                K.storeKV(dev, pass, Q, KV, 1, past, 256, 1, 16, { theta: 1e4, rotDim: 16 });
+                K.rope(dev, pass, Q, 2, 1, 16, past, 1, 0, 1e4, undefined, 16);
+                K.qkScoresGQA(dev, pass, Q, KV, SC, 1, past + 1, 256, 16, 2, 2);
+                K.kBiasScores(dev, pass, Q, BIAS, SC, 1, past + 1, 16, 2, 2, { theta: 1e4, rotDim: 16 });
+                K.causalSoftmax(dev, pass, SC, 1, past + 1, past, 2);
+                K.attnAVGQA(dev, pass, SC, KV, OUT, 1, past + 1, 256, 16, 2, 2);
+            });
+        };
+        runDecode(10);
+        const builtAfter1 = K.counters().bindGroupsBuilt;
+        for (let p = 11; p <= 20; p++) runDecode(p);
+        const builtAfter20 = K.counters().bindGroupsBuilt;
+        eq('bindGroupsBuilt stays static across decode steps with dynamic uniforms',
+            builtAfter20, builtAfter1);
+        ok('dynamic uniform layouts use hasDynamicOffset: true',
+            bglSpecs.some((s) => s.entries.some((e) => e.buffer?.hasDynamicOffset === true)));
+        ok('setBindGroup receives dynamic offset arrays',
+            dynCalls.some((o) => Array.isArray(o) && o.length === 1 && o[0] % 256 === 0));
+
+        // Check decode dispatch geometry: qk_scores(T_new=1, T_act=200) -> (ceil(200/64)=4, 1, 2),
+        // attn_av(T_new=1, D=64, nHeads=4) -> (ceil(64/16)=4, 1, 4).
+        wgCalls.length = 0;
+        const encG = dev.createCommandEncoder();
+        K.withPass(encG, (pass) => {
+            K.qkScoresGQA(dev, pass, Q, KV, SC, 1, 200, 256, 64, 2, 2);
+            K.attnAVGQA(dev, pass, SC, KV, OUT, 1, 200, 256, 64, 4, 2);
+            K.matmulNobias(dev, pass, Q, KV, OUT, 70, 64, 130);
+        });
+        eq('qkScoresGQA decode dispatches (ceil(T_act/64), 1, nHeads)', wgCalls[0], [4, 1, 2]);
+        eq('attnAVGQA dispatches (ceil(D/16), T_new, nHeads)', wgCalls[1], [4, 1, 4]);
+        eq('matmulNobias tiled dispatches (ceil(N/64), ceil(M/64), 1)', wgCalls[2], [3, 2, 1]);
+
+        // RoPE table resize retires and destroys the replaced buffer safely.
+        const tbl1 = K.ropeTable(dev, 8, 10000, 100);
+        const tbl2 = K.ropeTable(dev, 8, 10000, 300);
+        ok('ropeTable returns a new buffer on growth', tbl1 !== tbl2);
+        await new Promise((r) => setTimeout(r, 0));
+        ok('replaced ropeTable buffer is destroyed after work completes', destroyedBufs.has(tbl1));
+
+        // Uniform LRU eviction retires and destroys evicted buffers safely.
+        const firstU = K.uniform(dev, K.u4(999999, 0, 0, 0));
+        const limit = K.cacheStats(dev).uniformLimit;
+        for (let i = 1; i <= limit + 2; i++) K.uniform(dev, K.u4(999999, i, 0, 0));
+        await new Promise((r) => setTimeout(r, 0));
+        ok('evicted uniform buffer is destroyed after work completes', destroyedBufs.has(firstU));
+
+        // Dynamic uniform ring grows cleanly instead of wrapping inside one unsubmitted pass.
+        {
+            const gpuRing = makeGpu();
+            const rDev = gpuRing.device;
+            const ringWrites = new Map();
+            const ringDestroyed = new Set();
+            let ringBufs = [];
+            const origC = rDev.createBuffer;
+            rDev.createBuffer = (desc) => {
+                const b = origC(desc);
+                if (desc.size >= 2048 * 256) ringBufs.push(b);
+                const d0 = b.destroy;
+                b.destroy = () => { ringDestroyed.add(b); d0(); };
+                return b;
+            };
+            rDev.queue.writeBuffer = (buf, off) => {
+                const key = `${ringBufs.indexOf(buf)}:${off}`;
+                ringWrites.set(key, (ringWrites.get(key) ?? 0) + 1);
+            };
+            const sc = K.makeStorage(rDev, 64);
+            const encOver = rDev.createCommandEncoder();
+            // Record 2100 distinct T_past values inside ONE unsubmitted pass (> initial 2048 slots).
+            K.withPass(encOver, (pass) => {
+                for (let step = 0; step < 2100; step++) {
+                    K.causalSoftmax(rDev, pass, sc, 1, step + 1, step, 1);
+                }
+            });
+            const anyOverwrite = [...ringWrites.values()].some((count) => count > 1);
+            ok('dynUniform grows on >2048 unique slots in one pass without overwriting any slot',
+                ringBufs.length === 2 && ringBufs[1].size === ringBufs[0].size * 2 && !anyOverwrite);
+            await new Promise((r) => setTimeout(r, 0));
+            ok('outgrown dynUniform ring buffer is safely retired and destroyed',
+                ringDestroyed.has(ringBufs[0]) && !ringDestroyed.has(ringBufs[1]));
+
+            // If maxBufferSize forbids doubling, dynUniform throws RangeError instead of silently wrapping.
+            const gpuCap = makeGpu();
+            gpuCap.device.limits = { maxBufferSize: 2048 * 256 };
+            const sc2 = K.makeStorage(gpuCap.device, 64);
+            let capErr = null;
+            try {
+                const encCap = gpuCap.device.createCommandEncoder();
+                K.withPass(encCap, (pass) => {
+                    for (let step = 0; step < 2049; step++) {
+                        K.causalSoftmax(gpuCap.device, pass, sc2, 1, step + 1, step, 1);
+                    }
+                });
+            } catch (e) { capErr = e; }
+            ok('dynUniform throws RangeError if growth exceeds maxBufferSize', capErr instanceof RangeError);
+        }
+
+        // gpuprof level 2 forwards dynamic offsets cleanly through setBindGroup.
+        const profOffsets = [];
+        const devProf = {
+            ...dev,
+            features: new Set(),
+            createCommandEncoder: () => ({
+                beginComputePass: () => ({
+                    setPipeline() {},
+                    setBindGroup(_i, _g, offs) { profOffsets.push(offs); },
+                    dispatchWorkgroups() {},
+                    end() {},
+                }),
+                finish: () => ({}),
+            }),
+        };
+        const prof = makeGpuProf(devProf, 2);
+        const pEnc = devProf.createCommandEncoder();
+        K.withPass(pEnc, (pass) => K.causalSoftmax(devProf, pass, SC, 1, 16, 15, 2), 'prof', prof);
+        ok('gpuprof level 2 forwards dynamicOffsets to underlying setBindGroup',
+            profOffsets.length === 1 && Array.isArray(profOffsets[0]) && profOffsets[0].length === 1);
+    }
+
+    // --- Issue #42: checkDims MOE_EXPERTS_MAX, uploadQ8 padding, matmulNobias K%4, copyF32(0), 2D dispatches ---
+    {
+        const badMoe = { ...D, moe: { nExp: K.MOE_EXPERTS_MAX + 1, K: 2, inter: 16 } };
+        ok('checkDims rejects moe.nExp > MOE_EXPERTS_MAX',
+            M.checkDims(badMoe).some((p) => p.includes('MOE') || p.includes('nExp')));
+
+        // Load-time q8 K % 4 check in loader.js checkManifest.
+        const { checkManifest } = await import('../web/model/loader.js');
+        const badQ8Manifest = {
+            hidden: 6, n_layer: 1, n_head: 1, n_kv_head: 1, head_dim: 6, ffn: 8,
+            vocab: 16, n_pos: 32, dtype: 'q8', tied_lm_head: true,
+        };
+        ok('checkManifest rejects q8 tied lm_head with hidden % 4 !== 0 at load time',
+            checkManifest(badQ8Manifest).some((p) => p.includes('q8 tied lm_head')));
+
+        // uploadQ8 pads unaligned byte lengths to a multiple of 4 for writeBuffer.
+        const writeLens = [];
+        const gpu = makeGpu();
+        const origWrite = gpu.device.queue.writeBuffer;
+        gpu.device.queue.writeBuffer = (buf, off, data) => {
+            writeLens.push(data.byteLength);
+            return origWrite(buf, off, data);
+        };
+        const q8Unaligned = K.uploadQ8(gpu.device, new Uint8Array(5), new Float32Array(1), 32);
+        ok('uploadQ8 pads 5-byte data to 8 bytes (multiple of 4)', writeLens[0] === 8);
+
+        // matmulNobias throws RangeError on q8 weights when K % 4 !== 0.
+        let q8Err = null;
+        const encQ8 = gpu.device.createCommandEncoder();
+        try {
+            K.withPass(encQ8, (pass) => K.matmulNobias(gpu.device, pass, q8Unaligned, q8Unaligned, q8Unaligned, 1, 6, 4));
+        } catch (e) { q8Err = e; }
+        ok('matmulNobias throws RangeError on q8 when K % 4 !== 0', q8Err instanceof RangeError);
+
+        // Zero-length ops emit 0 dispatches (no NaN workgroups), and huge N stays <= 65535 per dimension.
+        const wg = [];
+        const origEnc = gpu.device.createCommandEncoder;
+        gpu.device.createCommandEncoder = () => ({
+            beginComputePass: () => ({
+                setPipeline() {}, setBindGroup() {}, end() {},
+                dispatchWorkgroups(x, y, z) { wg.push([x, y, z]); },
+            }),
+            finish: () => ({}),
+        });
+        const buf = K.makeStorage(gpu.device, 64);
+        const encZ = gpu.device.createCommandEncoder();
+        K.withPass(encZ, (pass) => {
+            K.copyF32(gpu.device, pass, buf, buf, 0);
+            K.addInplace(gpu.device, pass, buf, buf, 0);
+            K.roundF16(gpu.device, pass, buf, 0);
+            K.siluMul(gpu.device, pass, buf, buf, buf, 0);
+            K.sigmoidMul(gpu.device, pass, buf, buf, buf, 0);
+            K.zeroF32(gpu.device, pass, buf, 0);
+            K.addBias(gpu.device, pass, buf, buf, 0, 8);
+            K.hcWrite(gpu.device, pass, buf, buf, buf, 0, 8, 4);
+            K.hcExpand(gpu.device, pass, buf, buf, 0, 8, 4);
+            K.rmsnorm(gpu.device, pass, buf, buf, buf, 0, 8);
+        });
+        eq('zero-length ops record 0 dispatches (no NaN workgroups)', wg.length, 0);
+
+        // Huge N = 20_000_000 (78,125 workgroups > 65,535) and rmsnorm T = 70_000 (> 65,535).
+        const encBig = gpu.device.createCommandEncoder();
+        K.withPass(encBig, (pass) => {
+            K.addInplace(gpu.device, pass, buf, buf, 20_000_000);
+            K.roundF16(gpu.device, pass, buf, 20_000_000);
+            K.siluMul(gpu.device, pass, buf, buf, buf, 20_000_000);
+            K.sigmoidMul(gpu.device, pass, buf, buf, buf, 20_000_000);
+            K.zeroF32(gpu.device, pass, buf, 20_000_000);
+            K.addBias(gpu.device, pass, buf, buf, 4000, 5000);
+            K.hcWrite(gpu.device, pass, buf, buf, buf, 1024, 5120, 4);
+            K.hcExpand(gpu.device, pass, buf, buf, 1024, 5120, 4);
+            K.rmsnorm(gpu.device, pass, buf, buf, buf, 70_000, 128);
+        });
+        ok('all large elementwise and rmsnorm dispatches stay within 65,535 workgroups per dimension',
+            wg.length === 9 && wg.every(([x, y, z]) =>
+                Number.isInteger(x) && Number.isInteger(y) && x >= 1 && x <= 65535 && y >= 1 && y <= 65535 && z >= 1));
+    }
+
+    // Bucket 07 fixes: readback unmap on prof.map() failure, mapkick unmap throw,
+    // gpuprof unsigned 64-bit timestamps, attend kBias+sel rejection, rectangular
+    // o_proj in randomWeights/weightBudget, getPipeline entry key & round_f16 rne16.
+    console.log('\n--- bucket 07: readback unmap, mapkick, gpuprof, model & kernels');
+    {
+        const { mapRead } = await import('../web/model/mapkick.js');
+        const { makeGpuProf } = await import('../web/model/gpuprof.js');
+
+        // 1. Runner #pass() unmaps readback when prof?.map() rejects so the next job succeeds.
+        {
+            const gpu = makeGpu();
+            const dTiny = {
+                hidden: 8, n_layer: 1, n_heads: 2, n_kv_heads: 2, head_dim: 4,
+                ffn: 16, vocab: 16, n_pos: 32, group: 1, rms_eps: 1e-5, rope_theta: 10000,
+                tied_lm_head: true,
+            };
+            // Enable timestamp-query on stub device, enforce WebGPU mapped-state invariant
+            // on MAP_READ buffers, and fail the first profiler mapAsync.
+            gpu.device.features = new Set(['timestamp-query']);
+            let failProfOnce = true;
+            const origCreate = gpu.device.createBuffer.bind(gpu.device);
+            gpu.device.createQuerySet = ({ count }) => ({ count, destroy() {} });
+            gpu.device.createBuffer = (desc) => {
+                const buf = origCreate(desc);
+                if (desc.usage & GPUBufferUsage.MAP_READ) {
+                    const isProfMap = desc.size === 4096 * 8;
+                    const origMap = buf.mapAsync.bind(buf);
+                    const origUnmap = buf.unmap.bind(buf);
+                    let mapped = false;
+                    buf.mapAsync = async (...args) => {
+                        if (isProfMap && failProfOnce) {
+                            failProfOnce = false;
+                            throw new Error('prof map failed');
+                        }
+                        if (mapped) throw new Error('buffer is already mapped');
+                        await origMap(...args);
+                        mapped = true;
+                    };
+                    buf.unmap = () => { mapped = false; origUnmap(); };
+                }
+                return buf;
+            };
+            const w = M.randomWeights(gpu.device, dTiny, 7);
+            const r = new Runner(gpu.device, dTiny, w, { lo: 0, hi: 3, have: 3, nMax: 16, tMax: 8, slots: 2, idleMs: 0 });
+            let failed = null;
+            try {
+                await r.run({ k: 'job', s: 's1', pos: 0, past: 0, n: 1, ids: [1], opts: { temp: 0 }, prof: 1 }, null);
+            } catch (e) { failed = e; }
+            ok('Runner #pass rejects when prof.map() fails', /prof map failed/.test(failed?.message ?? ''), failed?.message);
+            // Subsequent job must succeed without "buffer is already mapped" error.
+            const next = await r.run({ k: 'job', s: 's2', pos: 0, past: 0, n: 1, ids: [2], opts: { temp: 0 } }, null);
+            ok('readback buffer was unmapped on prof.map() failure so next job succeeds',
+                typeof next.token === 'number' && Number.isInteger(next.token), JSON.stringify(next));
+        }
+
+        // 2. mapkick: if k.buf.unmap() throws, k.dead is set, k.p is cleared, and mapRead still succeeds.
+        {
+            let kickMaps = 0;
+            const fakeDev = {
+                createBuffer: () => ({
+                    mapAsync: () => { kickMaps++; return Promise.resolve(); },
+                    unmap: () => { throw new Error('kick unmap failed'); },
+                }),
+            };
+            let realMapped = 0;
+            const realBuf = {
+                mapAsync: () => new Promise((res) => setTimeout(() => { realMapped++; res(); }, 10)),
+            };
+            await mapRead(fakeDev, realBuf, 0, 16, true);
+            await mapRead(fakeDev, realBuf, 0, 16, true);
+            ok('mapRead recovers cleanly when kick unmap() throws and disables further kicks',
+                realMapped === 2 && kickMaps === 1, `realMapped=${realMapped}, kickMaps=${kickMaps}`);
+        }
+
+        // 3. gpuprof: unsigned 64-bit timestamps with bit 63 set report positive durations, not 0.
+        {
+            const highTs = (1n << 63n) + 1_000_000n;
+            const endTs = highTs + 2_500_000n; // +2.5 ms
+            const dev = {
+                features: new Set(['timestamp-query']),
+                createQuerySet: ({ count }) => ({ count }),
+                createBuffer: ({ size }) => {
+                    const ab = new ArrayBuffer(size);
+                    return {
+                        _ab: ab,
+                        mapAsync: async () => {},
+                        getMappedRange: (off, len) => ab.slice(off, off + len),
+                        unmap: () => {},
+                    };
+                },
+            };
+            const prof = makeGpuProf(dev, 1);
+            const enc = {
+                beginComputePass: () => ({ end() {} }),
+                resolveQuerySet() {},
+                copyBufferToBuffer(_src, _sOff, dst) {
+                    const u64 = new BigUint64Array(dst._ab);
+                    u64[0] = highTs;
+                    u64[1] = endTs;
+                },
+            };
+            const p = prof.pass(enc, 'test');
+            p.end();
+            prof.finish(enc);
+            await prof.map();
+            const res = prof.collect();
+            ok('gpuprof decodes bit-63 timestamps as unsigned and reports 2.5ms',
+                res.gpuMs === 2.5, `got ${JSON.stringify(res)}`);
+        }
+
+        // 4. model.js: attend() rejects kBias combined with QSA sel.
+        {
+            const gpu = makeGpu();
+            const dQsaBias = {
+                hidden: 8, n_layer: 1, n_heads: 2, n_kv_heads: 2, head_dim: 4,
+                ffn: 16, vocab: 16, n_pos: 32, group: 1, rms_eps: 1e-5, rope_theta: 10000,
+                rot_dim: 4, attnBias: true, layer_types: ['indexed_attention'],
+                indexer: { nHeads: 1, headDim: 4, budget: 4, ratio: 2, blockTopk: 2 },
+            };
+            const w = M.randomWeights(gpu.device, dQsaBias, 11);
+            const L0 = w.layers[0];
+            L0.kind = 'indexed_attention';
+            L0.q_bias = K.makeStorage(gpu.device, 8 * 4);
+            L0.k_bias = K.makeStorage(gpu.device, 8 * 4);
+            L0.v_bias = K.makeStorage(gpu.device, 8 * 4);
+            L0.indexer_qk_proj = K.makeStorage(gpu.device, 8 * 8 * 4);
+            L0.indexer_q_norm = K.makeStorage(gpu.device, 4 * 4);
+            L0.indexer_k_norm = K.makeStorage(gpu.device, 4 * 4);
+            const cache = M.makeCache(gpu.device, dQsaBias, 32);
+            const scratch = M.makeScratch(gpu.device, dQsaBias, 8, 32);
+            let kBiasSelErr = null;
+            const enc = gpu.device.createCommandEncoder();
+            try {
+                // T_past + T_new = 6 > budget + ratio - 1 = 5 so qsaIndex returns non-null sel.
+                K.withPass(enc, (pass) => M.block(gpu.device, pass, dQsaBias, w, 0, cache, scratch, 1, 5));
+            } catch (e) { kBiasSelErr = e; }
+            ok('attend() rejects k_bias combined with QSA sparse selection (sel)',
+                /k_bias.*sel|sparse/i.test(kBiasSelErr?.message ?? ''), kBiasSelErr?.message);
+            ok('checkDims rejects attnBias + indexer at load time',
+                M.checkDims(dQsaBias).some((p) => /attn_bias.*indexed_attention/i.test(p)),
+                JSON.stringify(M.checkDims(dQsaBias)));
+        }
+
+        // 4b. model.js: checkDims handles full_attention + indexed_attention hybrids (hybrid=true, linear=undefined)
+        // and validates uniform linear_attention (hybrid=false, linear set).
+        {
+            const { dimsFromManifest } = await import('../web/model/loader.js');
+            const dIdxHybrid = dimsFromManifest({
+                hidden: 8, n_layer: 2, n_head: 2, n_kv_head: 2, head_dim: 4, ffn: 16, vocab: 16,
+                weight_layout: 'out_in', layer_types: ['full_attention', 'indexed_attention'],
+                indexer: { n_heads: 1, head_dim: 4, budget: 4, ratio: 2 },
+            });
+            eq('checkDims passes on full_attention + indexed_attention hybrid without throwing',
+                M.checkDims(dIdxHybrid), []);
+
+            const dUniformLinBad = dimsFromManifest({
+                hidden: 8, n_layer: 2, n_head: 2, n_kv_head: 2, head_dim: 4, ffn: 16, vocab: 16,
+                weight_layout: 'out_in', layer_types: ['linear_attention', 'linear_attention'],
+                linear_num_key_heads: 2, linear_num_value_heads: 3,
+                linear_key_head_dim: 4, linear_value_head_dim: 4, linear_conv_kernel_dim: 4,
+            });
+            ok('checkDims validates linear.nV % linear.nK on uniform linear_attention',
+                M.checkDims(dUniformLinBad).some((p) => /not divisible/.test(p)),
+                JSON.stringify(M.checkDims(dUniformLinBad)));
+        }
+
+        // 5. model.js: randomWeights() and weightBudget() use n_heads * head_dim for o_proj.
+        {
+            const gpu = makeGpu();
+            const dRect = {
+                hidden: 8, n_layer: 2, n_heads: 4, n_kv_heads: 2, head_dim: 4,
+                ffn: 16, vocab: 32, tied_lm_head: true, bytes: 4,
+            }; // qDim = 16 !== hidden = 8
+            const rw = M.randomWeights(gpu.device, dRect, 3);
+            eq('randomWeights o_proj uses H * (n_heads * head_dim) bytes',
+                rw.layers[0].o_proj.size, dRect.hidden * dRect.n_heads * dRect.head_dim * 4);
+            const wb = M.weightBudget(dRect);
+            const qDim = dRect.n_heads * dRect.head_dim, kvDim = dRect.n_kv_heads * dRect.head_dim;
+            const wantParams = dRect.vocab * dRect.hidden + dRect.hidden
+                + dRect.n_layer * (2 * dRect.hidden + 2 * qDim * dRect.hidden + 2 * kvDim * dRect.hidden + 3 * dRect.ffn * dRect.hidden);
+            eq('weightBudget counts rectangular o_proj width (n_heads * head_dim)', wb.params, wantParams);
+        }
+
+        // 6. kernels.js: getPipeline keys on entry point as well as code; round_f16 reuses rne16.
+        {
+            let created = [];
+            const fakeDev = {
+                createShaderModule: ({ code }) => ({ code }),
+                createComputePipeline: ({ compute: { entryPoint } }) => {
+                    const p = { entryPoint };
+                    created.push(entryPoint);
+                    return p;
+                },
+            };
+            const pA = K.getPipeline(fakeDev, 'fn a() {} fn b() {}', 'a');
+            const pB = K.getPipeline(fakeDev, 'fn a() {} fn b() {}', 'b');
+            const pA2 = K.getPipeline(fakeDev, 'fn a() {} fn b() {}', 'a');
+            ok('getPipeline caches distinct pipelines per entry point on identical WGSL code',
+                pA !== pB && pA === pA2 && created.join(',') === 'a,b', created.join(','));
+            ok('KERNEL.round_f16 delegates to shared rne16() helper',
+                K.KERNEL.round_f16.includes('fn rne16(') && K.KERNEL.round_f16.includes('rne16(a[i])'));
+        }
+
+        // 7. Issue #40: Runner.cuts does not leak on probe misses, expired leases,
+        // malformed headers, cold/busy refusals, or waiting timeouts.
+        {
+            const gpu = makeGpu();
+            const r = new Runner(gpu.device, D, weightsFor(0, 4),
+                { lo: 0, hi: 4, nMax: 32, tMax: 4, slots: 1, sessions: 1,
+                  pageTokens: 4, idleMs: 60_000, waitMs: 0, leaseMs: 15, peerId: 'p' });
+
+            // Probe misses across many unique session IDs must not populate r.cuts.
+            for (let i = 0; i < 50; i++) {
+                eq(`probe miss ${i}`, r.probe({ k: 'probe', s: `miss-${i}`, pos: 0, hashes: ['nope'] }, 4), 0);
+            }
+            eq('Issue #40: probe misses never populate Runner.cuts', r.cuts.size, 0);
+
+            // Malformed headers must fail validation before inserting into r.cuts.
+            for (const bad of [
+                { k: 'job', s: 'bad-n', pos: 0, past: 0, n: 0, ids: [], opts: {} },
+                { k: 'job', s: 'bad-ids', pos: 0, past: 0, n: 2, ids: [1], opts: {} },
+                { k: 'job', s: 'bad-past', pos: 0, past: -1, n: 1, ids: [1], opts: {} },
+                { k: 'job', s: 'cold-s', pos: 0, past: 4, n: 1, ids: [1], opts: {} },
+            ]) {
+                let err = null;
+                try { await r.run(bad, null, 4); } catch (e) { err = e; }
+                ok(`Issue #40: rejected ${bad.s} without adding cut`, err !== null && !r.cuts.has(bad.s));
+            }
+            eq('Issue #40: Runner.cuts stays empty after malformed/cold rejections', r.cuts.size, 0);
+
+            // Admit one active session so its page is indexed and the single session frame is busy.
+            await r.run({ k: 'job', s: 'live-1', pos: 0, past: 0, n: 4, ids: [1, 2, 3, 4],
+                          hash: 'h4', opts: {} }, null, 4);
+            eq('Issue #40: live session has its cut recorded', r.cuts.size, 1);
+
+            // Busy refusal (waitMs: 0) must not leak into r.cuts.
+            let busyErr = null;
+            try {
+                await r.run({ k: 'job', s: 'busy-1', pos: 0, past: 0, n: 1, ids: [1], opts: {} }, null, 4);
+            } catch (e) { busyErr = e; }
+            ok('Issue #40: busy refusal does not leak into Runner.cuts',
+                busyErr?.busy === true && !r.cuts.has('busy-1'));
+
+            // Probe hit creates a lease + cut, and lease expiry sweeps both.
+            eq('Issue #40: probe hit leases the indexed page',
+                r.probe({ k: 'probe', s: 'probe-exp', pos: 0, hashes: ['h4'] }, 4), 1);
+            ok('Issue #40: active probe lease holds its cut', r.cuts.has('probe-exp'));
+            await new Promise((res) => setTimeout(res, 25));
+            // Next probe triggers #sweepLeases() -> cleans up expired lease & cut.
+            r.probe({ k: 'probe', s: 'probe-sweep', pos: 0, hashes: ['other'] }, 4);
+            eq('Issue #40: expired probe lease sweeps its cut from Runner.cuts',
+                r.cuts.has('probe-exp'), false);
+            eq('Issue #40: Runner.cuts holds only the live session', r.cuts.size, 1);
+
+            // Waiting timeout must not leak into r.cuts (even when a probe preceded it).
+            const rWait = new Runner(gpu.device, D, weightsFor(0, 4),
+                { lo: 0, hi: 4, nMax: 32, tMax: 4, slots: 1, sessions: 1,
+                  pageTokens: 4, idleMs: 60_000, waitMs: 20, leaseMs: 60_000, peerId: 'p' });
+            await rWait.run({ k: 'job', s: 'holder', pos: 0, past: 0, n: 4, ids: [1, 2, 3, 4],
+                              hash: 'h4', opts: {} }, null, 4);
+            let waitErr = null;
+            try {
+                await rWait.run({ k: 'job', s: 'waiter', pos: 0, past: 0, n: 1, ids: [1], opts: {} }, null, 4);
+            } catch (e) { waitErr = e; }
+            ok('Issue #40: waiting timeout rejects busy and does not leak into Runner.cuts',
+                waitErr?.busy === true && !rWait.cuts.has('waiter') && rWait.cuts.size === 1);
+        }
+
+        // --- Issue #32: clearRecurrent zeroes every recurrent GPU buffer (S, histQ/K/V, pleRing) ---
+        {
+            const gpu = makeGpu();
+            const cleared = [];
+            let submits = 0;
+            const origEnc = gpu.device.createCommandEncoder.bind(gpu.device);
+            gpu.device.createCommandEncoder = (desc) => {
+                const enc = origEnc(desc);
+                enc.clearBuffer = (buf) => { cleared.push(buf); };
+                return enc;
+            };
+            const origSubmit = gpu.device.queue.submit.bind(gpu.device.queue);
+            gpu.device.queue.submit = (cbs) => { submits++; origSubmit(cbs); };
+
+            const DH = {
+                ...D,
+                n_layer: 2,
+                hybrid: true,
+                layer_types: ['linear_attention', 'full_attention'],
+                linear: { nK: 2, nV: 2, Dk: 4, Dv: 4, K4: 4, keyDim: 8, valueDim: 8, group: 1 },
+                ple: { layer: 0, conv_kernel: 3, dilation: 1, hidden: 8 },
+            };
+            const hybridCache = M.makeCache(gpu.device, DH, 16);
+            M.clearRecurrent(gpu.device, hybridCache);
+            const rc0 = hybridCache.recurrent[0];
+            ok('Issue #32: clearRecurrent clears S, histQ, histK, histV, and pleRing',
+                [rc0.S, rc0.histQ, rc0.histK, rc0.histV, rc0.pleRing].every((b) => cleared.includes(b)));
+            eq('Issue #32: clearRecurrent submits once for hybrid cache', submits, 1);
+
+            // Attention-only cache submits nothing.
+            cleared.length = 0;
+            submits = 0;
+            const attnCache = M.makeCache(gpu.device, D, 16);
+            M.clearRecurrent(gpu.device, attnCache);
+            eq('Issue #32: clearRecurrent is a no-op on non-hybrid cache', [cleared.length, submits], [0, 0]);
+        }
     }
 }
 

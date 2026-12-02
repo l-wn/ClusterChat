@@ -68,8 +68,10 @@ export const isSource = (ref) => schemeOf(ref) !== null;
 // only ever handed pinned references. A URL counts: a published weights
 // directory never changes (signal-server.js).
 export function isPinned(ref) {
+    if (typeof ref !== 'string') return false;
     const scheme = schemeOf(ref);
-    return scheme ? providers.get(scheme).pinned(ref) : typeof ref === 'string';
+    return scheme ? providers.get(scheme).pinned(ref)
+                  : (ref.startsWith('/') && !ref.startsWith('//')) || /^https?:\/\//.test(ref);
 }
 
 export function sourceName(ref) {
@@ -78,13 +80,19 @@ export function sourceName(ref) {
 }
 
 // One open per reference for the life of the page or process. A failure is
-// not remembered: it may have been the network.
+// not remembered: it may have been the network. Callers that pass `{ cache: false }`
+// or non-default transport/auth options bypass the shared cache so server-side
+// opens never leak memory and authenticated/unauthenticated opens never collide.
 const opened = new Map();
-export function openSource(ref) {
+export function openSource(ref, opts) {
     const scheme = schemeOf(ref);
     if (!scheme) throw new Error(`${ref}: not a source reference (a URL is read by the loader itself)`);
+    if (opts?.cache === false || opts?.token !== undefined || opts?.allowedOrigins !== undefined
+        || opts?.fetch !== undefined || opts?.signal !== undefined) {
+        return providers.get(scheme).open(ref, opts);
+    }
     if (!opened.has(ref)) {
-        const p = providers.get(scheme).open(ref);
+        const p = providers.get(scheme).open(ref, opts);
         p.catch(() => { if (opened.get(ref) === p) opened.delete(ref); });
         opened.set(ref, p);
     }

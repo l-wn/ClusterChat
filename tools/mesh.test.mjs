@@ -2654,6 +2654,42 @@ console.log('\na boundary log begun again is never replayed past its end');
     eq('and nothing was fed from them', w.violations, []);
 }
 
+console.log('\na prefix-adopted session never replays zero-filled prefix rows on local repair');
+{
+    // Adopting a prefix starts at past > 0 with no rows [0, past) in the
+    // upstream peer's boundary log. If the downstream peer evicts or fails
+    // within MAX_LOCAL_REPLAY, the upstream peer must not replay a zero-filled
+    // prefix — it must decline local repair so the enqueuer rebuilds cleanly.
+    const prompt = Array.from({ length: T_MAX + 8 }, (_, i) => (i * 29) % 30 + 1);
+    const follow = [7, 8, 9];
+    const ctl = chain([0, N]);
+    await generate(ctl.asker, prompt, 2, { whole: true });
+    const want = await generate(ctl.asker, follow, 3, { whole: true });
+
+    const { w, asker } = chain([0, 4, N], { slots: 2 });
+    const runners = [0, 1].map((id) => w.tabs.get(id).runner.real);
+    await generate(asker, prompt, 2, { whole: true });
+
+    asker.router.newChat();
+    await generate(asker, prompt, 2, { whole: true });
+    const s = asker.router.session;
+    ok('the second chat adopted the prefix on both peers',
+        runners.every((r) => r.counts.adopted > 0));
+    eq('the upstream peer kept no gapped boundary log for the adopted session',
+        runners[0].logs.get(s), undefined);
+
+    // Downstream evicts the session within MAX_LOCAL_REPLAY.
+    await w.tabs.get(1).runner.release(s);
+    w.wire.length = 0;
+    const got = await generate(asker, follow, 3, { whole: true });
+    eq('the next turn matches the control output exactly', got, want);
+    eq('the upstream peer did not attempt a local replay of missing prefix rows',
+        w.tabs.get(0).router.repaired, 0);
+    eq('no replay messages crossed the wire', w.wire.filter((m) => m.replay), []);
+    ok('and the enqueuer rebuilt the session cleanly', asker.repairs >= 1);
+    eq('with no ledger violations', w.violations, []);
+}
+
 // --- The closed decode loop ---
 //
 // The head feeds each token it samples back in, and the enqueuer only receives
@@ -4066,6 +4102,222 @@ console.log(`\nthe soak, closed loop: random meshes, random growth, random kills
     console.log(`        murderous:  ${m.runs} runs, ${m.matched} completed, ${m.refused} refused loudly`);
     ok('and one it could not is refused rather than answered wrongly, looping',
         m.broken.length === 0, `\n        ${m.broken.join('\n        ')}`);
+}
+
+console.log('\nBucket 09: closed-loop adopt recovery, prefix state resets, relay loop bounds, and ack clamping');
+{
+    // Issue #21: closed-loop decode() recovers from a lapsed prefix-adopt lease on initial turn
+    // and during rebuild(), clears noProbe on success, resets shared/reused on short follow-up
+    // turns, and hashes exact T_MAX prompts.
+    const long = Array.from({ length: 3 * T_MAX }, (_, i) => (i * 23 + 3) % (D.vocab - 1) + 1);
+    const { w, asker } = chain([0, N], {}, { leaseMs: 0 });
+    const r = w.tabs.get(0).runner.real;
+
+    const first = await streamed(asker, long, 2, { whole: true });
+    asker.router.newChat();
+    const second = await streamed(asker, long, 2, { whole: true });
+    ok('Issue #21: closed-loop decode() hits lapsed adopt lease', r.counts.adoptRefused > 0);
+    eq('Issue #21: closed-loop decode() recovers from lapsed adopt lease instead of aborting busy',
+        second, first);
+    eq('Issue #21: accept() clears noProbe after successful turn', asker.router.conversation.noProbe, false);
+
+    // Lapsed adopt lease during rebuild() (stored chat with history and no session).
+    const beforeRefused = r.counts.adoptRefused;
+    const stored = makeConversation({ mesh: 'global', history: long.slice(0, 2 * T_MAX) });
+    asker.router.switchTo(stored);
+    const rebuilt = await streamed(asker, long.slice(2 * T_MAX), 2, { whole: true });
+    ok('Issue #21: rebuild() adopt lease lapse is retried without probing',
+        r.counts.adoptRefused > beforeRefused);
+    eq('Issue #21: rebuilt closed-loop reply matches original', rebuilt, first);
+    eq('Issue #21: noProbe cleared after rebuilt turn succeeds', asker.router.conversation.noProbe, false);
+    eq('Issue #21: no ledger violations on lapsed-lease recovery', w.violations, []);
+}
+{
+    // Issue #21: short follow-up turn resets lastShared, and exact T_MAX prompt is hashed.
+    const long = Array.from({ length: 3 * T_MAX }, (_, i) => (i * 19 + 5) % (D.vocab - 1) + 1);
+    const { w, asker } = chain([0, N]);
+    const r = w.tabs.get(0).runner.real;
+
+    await streamed(asker, long, 1, { whole: true });
+    asker.router.newChat();
+    await streamed(asker, long, 1, { whole: true });
+    eq('Issue #21: second chat reports adopted tokens in lastShared', asker.router.lastShared, 2 * T_MAX);
+
+    await streamed(asker, [1, 2, 3, 4], 1);
+    eq('Issue #21: short follow-up turn resets lastShared to 0', asker.router.lastShared, 0);
+
+    // When the head does not close the loop (closedLoop: false), per-token re-sends
+    // must NOT wipe lastShared mid-turn.
+    const wNoLoop = new World();
+    wNoLoop.join(0, 0, N, { closedLoop: false });
+    const aNoLoop = wNoLoop.join(100);
+    await streamed(aNoLoop, long, 3, { whole: true });
+    aNoLoop.router.newChat();
+    await streamed(aNoLoop, long, 3, { whole: true });
+    eq('Issue #21: closedLoop:false token re-sends preserve prompt lastShared',
+        aNoLoop.router.lastShared, 2 * T_MAX);
+    await streamed(aNoLoop, [1, 2, 3, 4], 2);
+    eq('Issue #21: next short turn with closedLoop:false still resets lastShared to 0',
+        aNoLoop.router.lastShared, 0);
+
+    // Exact T_MAX (64-token) prompt at past === 0 must be hashed and indexed.
+    asker.router.newChat();
+    const exact64 = Array.from({ length: T_MAX }, (_, i) => (i * 7 + 2) % (D.vocab - 1) + 1);
+    const beforeIdx = r.counts.indexed;
+    await streamed(asker, exact64, 1, { whole: true });
+    eq('Issue #21: exact T_MAX prompt is hashed and indexed in closed-loop decode()',
+        r.counts.indexed, beforeIdx + 1);
+}
+{
+    // Issue #37: job/probe relay excludes `from` (preventing 2-peer ping-pong) and enforces `ttl`
+    // (bounding 3-peer cycles).
+    const w = new World();
+    const p0 = w.join(0, 0, N);
+    const p1 = w.join(1, 0, N);
+    const asker = w.join(100);
+    // Both holders lose ability to run pos 0 locally while still listed as ready in the roster.
+    p0.runner.holds = () => false;
+    p1.runner.holds = () => false;
+
+    w.wire.length = 0;
+    let err = null;
+    try {
+        await asker.router.submit([1, 2, 3], { temp: 0, topK: 0 });
+    } catch (e) { err = e; }
+    ok('Issue #37: 2-peer ping-pong job terminates with error instead of looping', err !== null);
+    const bouncedJobs = w.wire.filter((m) => m.k === 'job');
+    ok('Issue #37: job never ping-ponged back to sender',
+        bouncedJobs.length <= 10, `jobs on wire: ${bouncedJobs.length}`);
+
+    w.wire.length = 0;
+    p0.router.route({ k: 'probe', s: 'probe-loop', key: 'k', from: asker.id, pos: 0,
+                      hashes: ['aa'], ttl: 6 }, null, null, asker.id);
+    await new Promise((r) => setTimeout(r, 20));
+    const probeMsgs = w.wire.filter((m) => m.k === 'probe');
+    const heldMsgs = w.wire.filter((m) => m.k === 'held' && m.s === 'probe-loop');
+    ok('Issue #37: 2-peer ping-pong probe stops immediately and answers held(0)',
+        probeMsgs.length === 1 && heldMsgs.some((m) => m.chunks === 0),
+        `probes=${probeMsgs.length} held=${JSON.stringify(heldMsgs.map((m) => m.chunks))}`);
+
+    // 3-peer cycle: 0 -> 1 -> 2 -> 0 (each excludes `from`, so ttl bounds the cycle).
+    const w3 = new World({ ackTimeout: 5000, ackCap: 5000 });
+    const q0 = w3.join(0, 0, N);
+    const q1 = w3.join(1, 0, N);
+    const q2 = w3.join(2, 0, N);
+    const a3 = w3.join(100);
+    q0.runner.holds = () => false;
+    q1.runner.holds = () => false;
+    q2.runner.holds = () => false;
+    w3.wire.length = 0;
+    q0.router.route({ k: 'probe', s: 'probe-cycle', key: 'k', from: a3.id, pos: 0,
+                      hashes: ['bb'], ttl: 4 }, null, null, a3.id);
+    await new Promise((r) => setTimeout(r, 20));
+    const cycleProbes = w3.wire.filter((m) => m.k === 'probe');
+    const cycleHeld = w3.wire.filter((m) => m.k === 'held' && m.s === 'probe-cycle');
+    ok('Issue #37: 3-peer probe cycle terminates at ttl exhaustion with held(0)',
+        cycleProbes.length === 3 && cycleHeld.some((m) => m.chunks === 0),
+        `probes=${cycleProbes.length} held=${JSON.stringify(cycleHeld.map((m) => m.chunks))}`);
+
+    w3.wire.length = 0;
+    q0.router.route({ k: 'job', s: 'job-cycle', key: 'k', from: a3.id, pos: 0, past: 0,
+                      n: 1, ids: [1], opts: { temp: 0, topK: 0 }, ttl: 4 }, null, null, a3.id);
+    await new Promise((r) => setTimeout(r, 20));
+    const cycleJobs = w3.wire.filter((m) => m.k === 'job');
+    const cycleErrs = w3.wire.filter((m) => m.k === 'err' && m.s === 'job-cycle');
+    ok('Issue #37: 3-peer job cycle terminates at ttl exhaustion with err',
+        cycleJobs.length === 3 && cycleErrs.length > 0,
+        `jobs=${cycleJobs.length} errs=${cycleErrs.length}`);
+}
+{
+    // Issue #37: unsolicited acks are ignored and negative load values in matching acks are clamped.
+    const w = new World();
+    const p0 = w.join(0, 0, 4);
+    const p1 = w.join(1, 4, N);
+
+    // Unsolicited negative-cost ack must not populate loads.
+    p0.router.route({ k: 'ack', s: 'unsolicited', to: 0, at: 4, past: 0,
+                      w: -1e9, n: -5, p: -1, o: -100, q: -1e9 }, null, null, 1);
+    eq('Issue #37: unsolicited ack does not update loads', p0.router.loads.has(1), false);
+
+    // Matching ack with poisoned negative values must clamp w/n/o/q >= 0 and reject p <= 0.
+    p0.router.acks.set('s-neg|4', { to: 1, past: 0, sentAt: performance.now(), waits: 0, timer: null });
+    p0.router.route({ k: 'ack', s: 's-neg', to: 0, at: 4, past: 0,
+                      w: -1e9, n: -5, p: -2, o: -100, q: -1e9 }, null, null, 1);
+    const clamped = p0.router.loads.get(1);
+    eq('Issue #37: matching ack clamps negative w/n/o/q to 0 and rejects non-positive p',
+        [clamped?.w, clamped?.n, clamped?.p, clamped?.o, clamped?.q],
+        [0, 0, null, 0, 0]);
+}
+{
+    // Issue #40: planned cut validates live exit + TTL and is cleared by drop(s);
+    // per-peer telemetry maps (loads/rtts/rttvars) prune departed peers.
+    const w = new World();
+    const p0 = w.join(0, 0, 5);
+    const p1 = w.join(1, 5, N);   // sole holder of exit 5
+    const p2 = w.join(2, 3, 5);   // live fallback holder covering 3..4 (not 5)
+    void p1; void p2;
+
+    // plan() selects cut 5 via peer 1 and caches it in `planned`.
+    const cut1 = p0.router.plan({ k: 'job', s: 's-plan-live', pos: 0 });
+    eq('Issue #40: initial plan() chooses furthest live exit 5', cut1, 5);
+
+    // Peer 1 departs between probe and job -> plan() must NOT return dead cut 5.
+    w.kill(1);
+    const cut2 = p0.router.plan({ k: 'job', s: 's-plan-live', pos: 0 });
+    eq('Issue #40: plan() invalidates planned cut whose exit peer departed and picks live exit 4',
+        cut2, 4);
+
+    // drop(s) (triggered by free) removes `planned` so a newly joined peer at 5 is chosen immediately.
+    const p3 = w.join(3, 5, N);
+    void p3;
+    p0.router.route({ k: 'free', s: 's-plan-live', to: 0 }, null, null, null);
+    const cut3 = p0.router.plan({ k: 'job', s: 's-plan-live', pos: 0 });
+    eq('Issue #40: drop(s) clears planned cut so plan() picks newly available exit 5', cut3, 5);
+
+    // Telemetry pruning: record acks for peer 2 and peer 3, then have peer 2 depart.
+    p0.router.acks.set('s-p2|4', { to: 2, past: 0, sentAt: performance.now() - 5, waits: 0, timer: null });
+    p0.router.route({ k: 'ack', s: 's-p2', to: 0, at: 4, past: 0, w: 2, n: 1, p: 1, o: 0, q: 0 },
+        null, null, 2);
+    ok('Issue #40: peer 2 recorded in loads/rtts/rttvars while active',
+        p0.router.loads.has(2) && p0.router.rtts.has(2) && p0.router.rttvars.has(2));
+
+    w.kill(2);
+    p0.router.acks.set('s-p3|5', { to: 3, past: 0, sentAt: performance.now() - 5, waits: 0, timer: null });
+    p0.router.route({ k: 'ack', s: 's-p3', to: 0, at: 5, past: 0, w: 1, n: 1, p: 1, o: 0, q: 0 },
+        null, null, 3);
+    ok('Issue #40: departed peer 2 is pruned from loads, rtts, and rttvars',
+        !p0.router.loads.has(2) && !p0.router.rtts.has(2) && !p0.router.rttvars.has(2));
+    ok('Issue #40: active peer 3 remains in loads, rtts, and rttvars',
+        p0.router.loads.has(3) && p0.router.rtts.has(3) && p0.router.rttvars.has(3));
+}
+{
+    // Issue #51: feed() returns false (and emits no err) when immediate forward() send fails,
+    // so runJob() emits tok(fed: false) and the enqueuer re-feeds cleanly without rebuilding.
+    const w = new World();
+    const entry = w.join(0, 0, 4);
+    const head = w.join(1, 4, N);
+    const asker = w.join(100);
+    void entry;
+
+    let droppedOnce = false;
+    const origSend = head.net.send.bind(head.net);
+    head.net.send = (to, h, payload) => {
+        if (!droppedOnce && h.k === 'job' && h.auto && h.pos === 0 && to === 0) {
+            droppedOnce = true;
+            return false;
+        }
+        return origSend(to, h, payload);
+    };
+
+    w.wire.length = 0;
+    const got = await streamed(asker, PROMPT, BUDGET);
+    eq('Issue #51: immediate feed() forward failure still produces exact reference tokens', got, CONTROL);
+    ok('Issue #51: dropped one closed-loop auto-feed send from head to entry', droppedOnce);
+    const errs = w.wire.filter((m) => m.k === 'err');
+    eq('Issue #51: failed feed() emits zero err messages on the wire', errs.length, 0);
+    eq('Issue #51: enqueuer completed turn with zero rebuilds', asker.router.repairs, 0);
+    ok('Issue #51: head emitted tok with fed: false after failed feed()',
+        w.wire.some((m) => m.k === 'tok' && m.fed === false));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

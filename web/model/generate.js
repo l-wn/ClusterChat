@@ -22,6 +22,10 @@ export { penaltyState, sampleFromLogitsRow };
 // row, on the same encoder as the compute.
 export async function forwardIds(device, d, w, cache, s, ids, T_past) {
     const T_new = ids.length;
+    const maxIds = Math.floor(s.ids.size / F32);
+    if (!Number.isInteger(T_new) || T_new < 1 || T_new > maxIds) {
+        throw new RangeError(`forwardIds: ids.length (${T_new}) must be in [1, ${maxIds}]`);
+    }
     device.queue.writeBuffer(s.ids, 0, Float32Array.from(ids));
 
     const enc = device.createCommandEncoder({ label: T_past ? 'decode' : 'prefill' });
@@ -33,10 +37,12 @@ export async function forwardIds(device, d, w, cache, s, ids, T_past) {
     enc.copyBufferToBuffer(s.logits, (T_new - 1) * rowBytes, s.readback, 0, rowBytes);
     device.queue.submit([enc.finish()]);
 
-    await s.readback.mapAsync(GPUMapMode.READ);
-    const row = new Float32Array(s.readback.getMappedRange().slice(0));
-    s.readback.unmap();
-    return row;
+    await s.readback.mapAsync(GPUMapMode.READ, 0, rowBytes);
+    try {
+        return new Float32Array(s.readback.getMappedRange(0, rowBytes).slice(0));
+    } finally {
+        s.readback.unmap();
+    }
 }
 
 // Greedy or sampled generation. The cache must be empty, `s` sized for at
@@ -47,6 +53,9 @@ export async function forwardIds(device, d, w, cache, s, ids, T_past) {
 export async function generate(device, d, w, cache, s, promptIds,
                                { maxNewTokens = 20, eosId = null, onToken,
                                  ngram = 0, ...sampleOpts } = {}) {
+    if (!promptIds?.length) {
+        throw new RangeError('generate: promptIds must be non-empty');
+    }
     if (promptIds.length + maxNewTokens > cache.N_max) {
         throw new Error(`context ${promptIds.length + maxNewTokens} exceeds cache N_max ${cache.N_max}`);
     }

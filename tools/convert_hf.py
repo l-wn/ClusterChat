@@ -282,8 +282,12 @@ def linear_attn_dims(cfg):
 def moe_dims(cfg):
     """The MoE FFN's widths, or None for a dense checkpoint. Spellings per
     Qwen3MoeConfig/Qwen3NextConfig; `n_routed_experts` is the DeepSeek-style
-    alias some configs use."""
-    n_exp = getattr(cfg, "num_experts", None) or getattr(cfg, "n_routed_experts", None)
+    alias some configs use, and transformers 5 writes Qwen3-MoE's count as
+    `num_local_experts` (paired with `moe_intermediate_size`)."""
+    n_exp = (getattr(cfg, "num_experts", None)
+             or getattr(cfg, "n_routed_experts", None)
+             or (getattr(cfg, "num_local_experts", None)
+                 if getattr(cfg, "moe_intermediate_size", None) else None))
     if not n_exp:
         return None
     shared = int(getattr(cfg, "shared_expert_intermediate_size", 0) or 0)
@@ -801,6 +805,65 @@ def qwen4_mtp_tensors(sd, cfg, embed, lm_head, draft_vocab=MTP_DRAFT_VOCAB):
     ]
 
 
+_UNSAFE_SHARD_RE = re.compile(r"[\x00-\x1f\x7f\\?#]")
+_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _validate_shard_path(base_dir, shard):
+    """Validate that a shard path from model.safetensors.index.json is a safe
+    relative path contained inside `base_dir`, and return its resolved path."""
+    if not isinstance(shard, str) or not shard:
+        raise ValueError(f"invalid shard path: {shard!r}")
+    if (_UNSAFE_SHARD_RE.search(shard) or shard.startswith("/") or shard.endswith("/")
+            or _DRIVE_RE.match(shard)):
+        raise ValueError(f"unsafe shard path: {shard!r}")
+    parts = shard.split("/")
+    if any(not seg or seg in (".", "..") for seg in parts):
+        raise ValueError(f"unsafe shard path: {shard!r}")
+    base_abs = os.path.abspath(base_dir)
+    target_abs = os.path.abspath(os.path.join(base_abs, *parts))
+    try:
+        inside = os.path.commonpath([base_abs, target_abs]) == base_abs and target_abs != base_abs
+    except ValueError:
+        inside = False
+    if not inside:
+        raise ValueError(f"shard path escapes checkpoint directory: {shard!r}")
+    # Also ensure no intermediate symlinked directory escapes base_dir
+    # (while still allowing leaf symlinks into the HF Hub cache blobs dir).
+    base_real = os.path.realpath(base_dir)
+    parent_real = os.path.realpath(os.path.dirname(target_abs))
+    try:
+        parent_inside = os.path.commonpath([base_real, parent_real]) == base_real
+    except ValueError:
+        parent_inside = False
+    if not parent_inside:
+        raise ValueError(f"shard directory escapes checkpoint directory: {shard!r}")
+    return target_abs
+
+
+def _is_safe_symlink_delete_target(base_dir, real_target):
+    """Return True if `real_target` is inside `base_dir` itself or, for an HF
+    Hub cache snapshot (`<model_cache>/snapshots/<rev>`), inside its sibling
+    `<model_cache>/blobs` directory."""
+    base_real = os.path.realpath(base_dir)
+    target_real = os.path.realpath(real_target)
+    try:
+        if os.path.commonpath([base_real, target_real]) == base_real and target_real != base_real:
+            return True
+    except ValueError:
+        pass
+    snapshots_dir = os.path.dirname(base_real)
+    if os.path.basename(snapshots_dir) == "snapshots":
+        blobs_dir = os.path.realpath(os.path.join(os.path.dirname(snapshots_dir), "blobs"))
+        if os.path.isdir(blobs_dir):
+            try:
+                if os.path.commonpath([blobs_dir, target_real]) == blobs_dir and target_real != blobs_dir:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
 class Shards:
     """Tensors read one at a time from a checkpoint's safetensors shards, by
     name. Originally for the MTP head; --stream drives the whole conversion
@@ -821,7 +884,16 @@ class Shards:
                      f"safetensors shards from disk; download them first, e.g.\n"
                      f"  huggingface-cli download {model}")
         with open(os.path.join(path, "model.safetensors.index.json")) as f:
-            self.where = json.load(f)["weight_map"]
+            index = json.load(f)
+        weight_map = index.get("weight_map") if isinstance(index, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise ValueError("model.safetensors.index.json: missing or invalid weight_map")
+        self.shard_paths = {}
+        for shard in weight_map.values():
+            if isinstance(shard, str) and shard in self.shard_paths:
+                continue
+            self.shard_paths[shard] = _validate_shard_path(path, shard)
+        self.where = dict(weight_map)
         # A composite VLM checkpoint nests the text stack under
         # model.language_model. (qwen4_exp). The converter addresses tensors
         # by the text backbone's names — the same names AutoModelForCausalLM
@@ -857,7 +929,7 @@ class Shards:
     def _handle(self, key):
         shard = self.where[key]
         if shard not in self.handles:
-            self.handles[shard] = self.open(os.path.join(self.path, shard), framework="pt")
+            self.handles[shard] = self.open(self.shard_paths[shard], framework="pt")
         return self.handles[shard]
 
     def consume(self, key):
@@ -871,13 +943,18 @@ class Shards:
         self.left[shard] -= 1
         if self.left[shard] <= 0:
             self.handles.pop(shard, None)
-            path = os.path.join(self.path, shard)
+            path = self.shard_paths[shard]
             try:
                 # The HF hub cache stores shards as symlinks into its blob
                 # dir; removing only the link would free nothing while
-                # claiming to, so the blob goes first.
+                # claiming to, so the blob goes first — only when the target
+                # resides inside this checkpoint or its HF cache blobs dir.
                 if os.path.islink(path):
-                    os.remove(os.path.realpath(path))
+                    real_target = os.path.realpath(path)
+                    if _is_safe_symlink_delete_target(self.path, real_target):
+                        os.remove(real_target)
+                    else:
+                        print(f"  skipped deleting out-of-tree symlink target for {shard}")
                 os.remove(path)
                 print(f"  freed {shard}")
             except OSError as e:
@@ -895,14 +972,29 @@ def export_mtp(model, out_dir, dtype, draft_vocab, embed=None, lm_head=None):
         return None
     sd = Shards(model)
     qwen4 = "mtp.fc.weight" not in sd and "mtp.fc_embedding.weight" in sd
+    if qwen4:
+        if not (moe_dims(cfg) and hc_dims(cfg) and indexer_dims(cfg)):
+            print("  skipping optional MTP draft head: qwen4 MTP layout requires MoE, hyper-connections, and indexer")
+            return None
+    else:
+        if "mtp.fc.weight" not in sd:
+            print("  no MTP head weights in this checkpoint")
+            return None
+        if "mtp.layers.0.mlp.gate_proj.weight" not in sd:
+            print("  skipping optional MTP draft head: mtp.layers.0 does not use a dense FFN")
+            return None
     if embed is None:
         key = next(k for k in ("model.language_model.embed_tokens.weight",
                                "model.embed_tokens.weight") if k in sd)
         embed = f32(sd[key])
     if lm_head is None:
         lm_head = f32(sd["lm_head.weight"]) if "lm_head.weight" in sd else embed
-    tensors = (qwen4_mtp_tensors if qwen4 else mtp_tensors)(
-        sd, cfg, embed, lm_head, draft_vocab)
+    try:
+        tensors = (qwen4_mtp_tensors if qwen4 else mtp_tensors)(
+            sd, cfg, embed, lm_head, draft_vocab)
+    except (KeyError, ValueError) as e:
+        print(f"  skipping optional MTP draft head: {e}")
+        return None
     raw = {n: float(np.abs(a - 1.0).mean()) for n, a in tensors if n in ("enorm", "hnorm", "mtp_norm")}
     print(f"  MTP norms, mean |w| after +1 minus 1: {raw}")
     print("Packing mtp.bin...")
@@ -973,11 +1065,21 @@ def default_out(model_id):
 
 def rope_settings(cfg):
     """transformers 5 nests RoPE config; older versions had flat attributes."""
-    rope = getattr(cfg, "rope_parameters", None) or getattr(cfg, "rope_scaling", None) or {}
-    if not isinstance(rope, dict):
-        rope = {}
-    theta = rope.get("rope_theta", getattr(cfg, "rope_theta", 10000.0))
-    rope_type = rope.get("rope_type") or rope.get("type") or "default"
+    rp = getattr(cfg, "rope_parameters", None)
+    rs = getattr(cfg, "rope_scaling", None)
+    rp = rp if isinstance(rp, dict) else None
+    rs = rs if isinstance(rs, dict) else None
+    rope = {**(rs or {}), **(rp or {})}
+    theta = (rp.get("rope_theta") if rp and rp.get("rope_theta") is not None
+             else rs.get("rope_theta") if rs and rs.get("rope_theta") is not None
+             else getattr(cfg, "rope_theta", 10000.0))
+    rp_type = (rp.get("rope_type") or rp.get("type")) if rp else None
+    rs_type = (rs.get("rope_type") or rs.get("type")) if rs else None
+    rope_type = (rp_type if rp_type and rp_type != "default"
+                 else rs_type or rp_type or "default")
+    # Older configs keep the rotary fraction at the top level.
+    if rope.get("partial_rotary_factor") is None and getattr(cfg, "partial_rotary_factor", None) is not None:
+        rope["partial_rotary_factor"] = cfg.partial_rotary_factor
     return float(theta), rope_type, rope
 
 
@@ -1078,14 +1180,19 @@ def check_supported(cfg, sd, n_layer, head_dim, layer_types=None):
 
     # --- RoPE ---
     theta, rope_type, rope = rope_settings(cfg)
-    if rope_type == "llama3":
-        missing = [k for k in LLAMA3_ROPE_KEYS if k not in rope]
-        if missing:
-            errs.append(f"rope_type 'llama3' but rope_scaling is missing {missing}")
-    elif rope_type != "default":
-        detail = {k: v for k, v in rope.items() if k != "rope_type"}
-        errs.append(f"rope_type {rope_type!r} {detail}: the rope kernel implements "
-                    f"only the plain form and Llama 3's NTK-aware ('llama3') scaling")
+    for nest_name in ("rope_parameters", "rope_scaling"):
+        nest = getattr(cfg, nest_name, None)
+        if not isinstance(nest, dict):
+            continue
+        nt = nest.get("rope_type") or nest.get("type") or "default"
+        if nt == "llama3":
+            missing = [k for k in LLAMA3_ROPE_KEYS if k not in nest]
+            if missing:
+                errs.append(f"rope_type 'llama3' but {nest_name} is missing {missing}")
+        elif nt != "default":
+            detail = {k: v for k, v in nest.items() if k != "rope_type"}
+            errs.append(f"rope_type {nt!r} {detail}: the rope kernel implements "
+                        f"only the plain form and Llama 3's NTK-aware ('llama3') scaling")
     if not all(getattr(cfg, "no_rope_layers", None) or [1]):
         errs.append("no_rope_layers turns RoPE off in some layers (SmolLM3); "
                     "the kernels rotate in every layer")
@@ -1108,6 +1215,16 @@ def check_supported(cfg, sd, n_layer, head_dim, layer_types=None):
         errs.append(f"hidden_act {act!r}: the MLP kernel is silu(gate)*up")
 
     # --- the per-layer tensor diff ---
+    present_layers = set()
+    for k in sd:
+        m_layer = re.match(r"^model\.layers\.(\d+)\.", k)
+        if m_layer:
+            present_layers.add(int(m_layer.group(1)))
+    extra_layers = sorted(i for i in present_layers if i >= n_layer)
+    if extra_layers:
+        errs.append(f"checkpoint carries layers beyond num_hidden_layers ({n_layer}): "
+                    f"{extra_layers[:8]}" + (" ..." if len(extra_layers) > 8 else ""))
+
     if hybrid:
         nK = getattr(cfg, "linear_num_key_heads", None)
         nV = getattr(cfg, "linear_num_value_heads", None)
@@ -1149,16 +1266,19 @@ def check_supported(cfg, sd, n_layer, head_dim, layer_types=None):
                 errs.append(f"layer {i} ({kind}) carries tensors the forward pass "
                             f"ignores: {sorted(extra)}. Exporting would silently drop them")
     else:
+        if layer_types:
+            if len(layer_types) != n_layer:
+                errs.append(f"layer_types lists {len(layer_types)} layers, num_hidden_layers is {n_layer}")
+            for i, kind in enumerate(layer_types):
+                if kind != "full_attention":
+                    errs.append(f"layer {i} is a {kind!r} layer, which this path does not convert")
         moe_layers = set(moe_layer_set(cfg, n_layer)) if moe else set()
         attn = {s for _, s in BLOCK_TENSORS} - DENSE_FFN_SUFFIXES
         if qk_norm:
             attn |= {"self_attn.q_norm.weight", "self_attn.k_norm.weight"}
         if has_attn_bias(sd, hybrid):
             attn |= {s for _, s in ATTN_BIAS_TENSORS}
-        # A MoE checkpoint can mix routed and dense layers (mlp_only_layers),
-        # so every layer is diffed; a dense one has identical layers and layer
-        # 0 stands for all.
-        for i in (range(n_layer) if moe else [0]):
+        for i in range(n_layer):
             prefix = f"model.layers.{i}."
             present = {k[len(prefix):] for k in sd if k.startswith(prefix)} - SAVED_BUFFER_SUFFIXES
             stacked = f"{prefix}mlp.experts.gate_up_proj" in sd
@@ -1749,10 +1869,15 @@ def main():
                                                       force_f32=force_f32)
         else:
             p = f"model.layers.{i}"
+            base = [(name, key) for name, key in BLOCK_TENSORS
+                    if not is_moe or key not in DENSE_FFN_SUFFIXES]
             tensors = [(name, f32(sd[f"{p}.{key}"]))
-                       for name, key in BLOCK_TENSORS + (ATTN_BIAS_TENSORS if attn_bias else [])]
-            print(f"Packing {filename}...")
-            manifest["files"][filename] = pack_file(out_dir, filename, tensors, args.dtype)
+                       for name, key in base + (ATTN_BIAS_TENSORS if attn_bias else [])]
+            if is_moe:
+                tensors += moe_ffn_tensors(sd, i, cfg, moe, plus_one=False)
+            print(f"Packing {filename}{' (moe)' if is_moe else ''}...")
+            manifest["files"][filename] = pack_file(out_dir, filename, tensors, args.dtype,
+                                                      force_f32=force_f32)
         if is_moe:
             def experts_of(layer):
                 for e in range(moe["n_exp"]):

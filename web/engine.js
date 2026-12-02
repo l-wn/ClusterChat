@@ -11,16 +11,17 @@
 
 import { adapterLabel } from './model/kernels.js';
 import { checkDims, scratchBytes } from './model/model.js';
-import { claimCost, EXPERT_VRAM } from './model/budget.js';
+import { claimCost, claimPositions, EXPERT_VRAM } from './model/budget.js';
 import { autoMode } from './moe-settings.js';
 import { loadManifest, loadBlock, loadEmbed, loadHead, loadMtp, dimsFromManifest,
-         expertsDesc, loadFileInto, activeWeights } from './model/loader.js';
+         expertsDesc, loadFileInto, activeWeights, destroyTensors } from './model/loader.js';
 import { makePle, httpPleReader } from './ple.js';
 import { makeExpertStore, expertHostPlan, defaultExpertRam, UPLOAD_COST } from './model/experts.js';
 import { ingestExperts, OpfsExpertReader, persistStorage, expertFileName,
-         EXPERT_DISK_DIR } from './model/expert-disk.js';
+         expertKey, EXPERT_DISK_DIR } from './model/expert-disk.js';
 import { Runner, KEEP_WARM_MS, COALESCE_WINDOW } from './model/stage.js';
-import { encode, decode, source as tokenizerSource } from './model/tokenizer.js';
+import { encode, createStreamDecoder, source as tokenizerSource } from './model/tokenizer.js';
+import { isSource, openSource } from './model/sources.js';
 import { runAllTests } from './dev/kernels.test.js';
 import { smokeForward } from './dev/smoke.js';
 import { ContextFullError } from './errors.js';
@@ -57,6 +58,26 @@ const lossSettled = (device) => device?.lost
 // Bytes formatted as the VRAM pill shows them (web/peer.js's refresh), so a
 // status note and the pill print the same number the same way.
 const gib = (b) => `${(b / 2 ** 30).toFixed(2)} GiB`;
+
+// Destroy newly uploaded weight buffers from `weights` that are not still
+// referenced on `keep` (e.g., tied wte/lm_head or reused final norm).
+function destroyUnsharedWeights(weights, keep) {
+    if (!weights) return;
+    const kept = new Set();
+    if (keep) {
+        for (const k of ['wte', 'lm_head', 'norm', 'mixer_norm', 'mixer_down', 'mixer_up']) {
+            if (keep[k]) kept.add(keep[k]);
+        }
+    }
+    const drop = (obj) => {
+        if (!obj || typeof obj !== 'object') return;
+        for (const v of Object.values(obj)) {
+            if (v && !kept.has(v)) destroyTensors(v);
+        }
+    };
+    drop(weights);
+    if (weights.experts) drop(weights.experts);
+}
 
 // A prefill chunk's answer, as a profile sample (web/profile.js).
 const keepChunk = (samples, a) => samples.push({ kind: 'prefill', n: a.n, rt: a.rt,
@@ -137,7 +158,8 @@ export class Engine {
     #loadOverride = null;    // test-only replacement for #load
     #openOverride = null;    // test-only replacement for opening a new device in #reload
     #offload = null;         // normalized expert-offload opts (serve's `experts`), null when resident
-    #reader = null;          // the OPFS expert reader (offload mode 'disk')
+    #reader = null;          // the expert disk reader (offload mode 'disk')
+    #expertDisk = null;      // optional non-OPFS disk backend ({ ingestStore, openReader }, cli/expert-disk.js)
     #device = null;          // the device the runner lives on. A loss of any other is ignored
     #serveArgs = null;       // how serve() sized the runner, for a reload after a loss
     #good = null;            // [lo, hi): the holding the last whole pass ran on
@@ -153,13 +175,14 @@ export class Engine {
     // later chat with the same prefix can be handed them (stage.js
     // #indexPages; off with ?share=0).
     constructor({ onEvent = () => {}, mtp = false, warm = true, batch = true,
-                  share = true, pleReader = null } = {}) {
+                  share = true, pleReader = null, expertDisk = null } = {}) {
         this.#onEvent = onEvent;
         this.#mtpWanted = mtp;
         this.#keepWarm = warm;
         this.#batch = batch;
         this.#share = share;
         this.#pleReader = pleReader;
+        this.#expertDisk = expertDisk;
     }
 
     // Test-only: build an Engine around an existing net/router/runner,
@@ -176,16 +199,22 @@ export class Engine {
     static forTest({ net, router, runner = null, dims = null, device = null,
                      vramLimit = Infinity, grow = false, onEvent = () => {},
                      load = null, growRetryMs = GROW_RETRY_MS,
-                     openDevice = null, serveArgs = null } = {}) {
+                     openDevice = null, serveArgs = null,
+                     manifest = null, offload = null, reader = null, ple = null } = {}) {
         const engine = new Engine({ onEvent });
         engine.#loadOverride = load;
         engine.#openOverride = openDevice;
         engine.#serveArgs = serveArgs;
         engine.#growRetryMs = growRetryMs;
         engine.#net = net;
+        if (net && 'onRelease' in net) net.onRelease = (want, got) => engine.#onReclaimLost(want, got);
         engine.#router = router;
         engine.#runner = runner;
+        engine.#manifest = manifest;
         engine.#dims = dims;
+        engine.#offload = offload ? offloadOpts(offload) : null;
+        engine.#reader = reader;
+        engine.#ple = ple;
         engine.#canPrompt = true;
         engine.#role = runner ? 'worker' : 'spectator';
         engine.#vramLimit = vramLimit;
@@ -243,6 +272,7 @@ export class Engine {
             ran: () => this.#router?.ran ?? 0,
             onMessage: (h, payload, raw, from) => this.#router.route(h, payload, raw, from),
             onChange: () => this.#emit('change'),
+            onRelease: (want, got) => this.#onReclaimLost(want, got),
         });
         this.#net = net;
         this.#router = makeRouter({
@@ -293,7 +323,22 @@ export class Engine {
             return false;
         });
 
-        return { manifest, canPrompt: this.#canPrompt };
+        let notice = null, warnings = [], chatTemplate = null;
+        if (isSource(this.#baseUrl)) {
+            try {
+                const src = await openSource(this.#baseUrl);
+                notice = src.notice ?? null;
+                warnings = Array.isArray(src.warnings) ? [...src.warnings] : [];
+                chatTemplate = await src.chat().catch((err) => {
+                    console.warn('could not read source chat template:', err);
+                    return null;
+                });
+            } catch (err) {
+                console.warn('could not read source metadata:', err);
+            }
+        }
+
+        return { manifest, canPrompt: this.#canPrompt, notice, warnings, chatTemplate };
     }
 
     // --- Serving ---
@@ -410,6 +455,7 @@ export class Engine {
             }
             this.#role = 'spectator';
             this.#runner = null;
+            this.#closeReader();
             net.claim(0).catch(() => {});
             return {
                 role: 'spectator', held: null, error: true, code: 'lend-failed', cause: err,
@@ -503,9 +549,9 @@ export class Engine {
         const clamp = (n) => Math.max(0, Math.min(Math.floor(n) || 0, N));
         if (blocks != null) return clamp(blocks);
         if (vram != null) {
-            const { fixed, per } = claimCost(d, { ctx, sessions, slots, snaps, offload: !!off,
-                                                  expertVram: off?.vramBytes ?? null, batch: this.#batch });
-            return clamp((vram - fixed) / per);
+            const cost = claimCost(d, { ctx, sessions, slots, snaps, offload: !!off,
+                                        expertVram: off?.vramBytes ?? null, batch: this.#batch });
+            return claimPositions(cost, vram, N);
         }
         return clamp(floor ?? floorBlocks(d, N));
     }
@@ -525,7 +571,7 @@ export class Engine {
         device.pushErrorScope('out-of-memory');
         device.pushErrorScope('validation');
         const runner = new Runner(device, d, { layers: [] },
-            { lo, hi, have: lo, nMax: ctx, tMax, slots, sessions,
+            { lo, hi, have: lo, nMax: ctx, tMax, chunkTokens: T_MAX, slots, sessions,
               keepWarmMs: this.#keepWarm ? KEEP_WARM_MS : 0,
               share: this.#share, peerId: net.id,
               ...(this.#batch ? {} : { batchRows: 1 }),
@@ -719,6 +765,43 @@ export class Engine {
                 : rightDepth < leftDepth ? 'right'
                 : side;
 
+            let reserved = null;
+            let rightGrown = false;
+            let committed = false;
+            let weights = null;
+            let prevEnd = null;
+            const rollback = async () => {
+                if (committed) {
+                    const undo = () => {
+                        if (dir === 'left') r.undoPrepend(weights, prevEnd);
+                        else r.undoAppend(weights, prevEnd);
+                    };
+                    if (this.#runner === r) await r.schedule(undo);
+                    else undo();
+                    committed = false;
+                    rightGrown = false;
+                    reserved = null;
+                    destroyUnsharedWeights(weights, r.w);
+                    weights = null;
+                    return;
+                }
+                if (weights) {
+                    destroyUnsharedWeights(weights, r.w);
+                    weights = null;
+                }
+                if (reserved) {
+                    const res = reserved;
+                    reserved = null;
+                    if (this.#runner === r) await r.schedule(() => r.cancelGrowLeft(res));
+                    else r.cancelGrowLeft(res);
+                }
+                if (rightGrown) {
+                    rightGrown = false;
+                    if (this.#runner === r) await r.schedule(() => r.cancelGrowRight());
+                    else r.cancelGrowRight();
+                }
+            };
+
             try {
                 // The cost of the position being added: that block's weights
                 // and its KV or recurrent state, or an end's table.
@@ -753,23 +836,64 @@ export class Engine {
                 }
 
                 const p = dir === 'left' ? r.lo - 1 : r.hi;
-                device.pushErrorScope('out-of-memory');
-                device.pushErrorScope('validation');
-                const reserved = dir === 'left' ? r.growLeft() : (r.growRight(), null);
-                const validation = await device.popErrorScope();
-                const oom = await device.popErrorScope();
-                if (oom || validation) {
+                // Serialize buffer reservation and layout mutation through the
+                // runner's queue so error scopes and block indices cannot race
+                // with in-flight passes or async slot allocations.
+                const alloc = await r.schedule(async () => {
+                    if (this.#runner !== r) return { stale: true };
+                    device.pushErrorScope('out-of-memory');
+                    device.pushErrorScope('validation');
+                    let res = null, validation = null, oom = null;
+                    try {
+                        res = dir === 'left' ? r.growLeft() : (r.growRight(), null);
+                    } finally {
+                        validation = await device.popErrorScope();
+                        oom = await device.popErrorScope();
+                    }
+                    if (oom || validation) {
+                        if (dir === 'left') r.cancelGrowLeft(res);
+                        else r.cancelGrowRight();
+                        return { error: oom ?? validation };
+                    }
+                    return { reserved: res };
+                });
+                if (alloc.stale) return;
+                if (alloc.error) {
                     throw new Error(`GPU ran out of memory extending the KV cache for position ` +
-                        `${p} (${(oom ?? validation).message || 'out of memory'})`);
+                        `${p} (${alloc.error.message || 'out of memory'})`);
+                }
+                reserved = alloc.reserved;
+                rightGrown = dir === 'right';
+                if (this.#runner !== r) {
+                    await rollback();
+                    return;
                 }
 
-                const weights = await this.#loadForGrowth(device, d, p, r);
+                weights = await this.#loadForGrowth(device, d, p, r);
 
-                if (this.#runner !== r) return;
-                if (dir === 'left') r.prepend(weights, reserved);
-                else r.append(weights);
+                if (this.#runner !== r) {
+                    await rollback();
+                    return;
+                }
+                const endNames = d.hc ? ['mixer_norm', 'mixer_down', 'mixer_up'] : ['norm'];
+                const didCommit = await r.schedule(() => {
+                    if (this.#runner !== r) return false;
+                    prevEnd = { wte: r.w.wte, lm_head: r.w.lm_head };
+                    for (const n of endNames) prevEnd[n] = r.w[n];
+                    if (dir === 'left') r.prepend(weights, reserved);
+                    else r.append(weights);
+                    reserved = null;
+                    rightGrown = false;
+                    committed = true;
+                    return true;
+                });
+                if (!didCommit) {
+                    await rollback();
+                    return;
+                }
                 await this.#check(r);
                 if (this.#runner !== r) return;
+                committed = false;
 
                 // Announced only once the position is downloaded and warmed up.
                 net.grow(r.lo, r.hi);
@@ -782,7 +906,13 @@ export class Engine {
             } catch (err) {
                 // A lost GPU: #onLost() reloads and starts a new loop.
                 await lossSettled(device);
-                if (this.#runner !== r) return;
+                if (this.#runner !== r) {
+                    if (reserved) { r.cancelGrowLeft(reserved); reserved = null; }
+                    if (rightGrown) { r.cancelGrowRight(); rightGrown = false; }
+                    if (weights && !committed) { destroyUnsharedWeights(weights, r.w); weights = null; }
+                    return;
+                }
+                await rollback();
                 const r2 = this.#runner;
                 this.#emit('status', {
                     code: 'grow-stopped', cause: err,
@@ -800,7 +930,7 @@ export class Engine {
     async #loadMtp(device, d, r) {
         const draft = { ...d, linear: undefined, vocab: d.mtp.draftVocab };
         const needed = r.vramBytes + mtpBytes(d, { nMax: r.nMax, slots: r.slots })
-            + scratchBytes(draft, T_MAX, r.nMax);
+            + scratchBytes(draft, r.tMax, r.nMax);
         if (needed > this.#vramLimit) {
             this.#emit('status', { code: 'mtp', text: `Not loading the MTP draft head: it would take this tab to ` +
                 `${gib(needed)}, past its ${gib(this.#vramLimit)} VRAM limit.` });
@@ -892,41 +1022,106 @@ export class Engine {
         const desc = expertsDesc(manifest, b);
         if (this.#offload.mode === 'ram') {
             const w = store.parkWriter(layer);
-            await loadFileInto(baseUrl, desc.file, (at, bytes) => w.write(at, bytes),
-                               { bytes: desc.size, onBytes: step });
-            w.finish();
+            try {
+                await loadFileInto(baseUrl, desc.file, (at, bytes) => w.write(at, bytes),
+                                   { bytes: desc.size, onBytes: step });
+                w.finish();
+            } catch (err) {
+                w.abort();
+                throw err;
+            }
             return;
         }
-        await persistStorage();
-        // A private window keeps site storage in memory and caps it (Chrome:
-        // ~1 GB, measured 2026-11, while estimate() still reports 10 GiB — so
-        // no precheck can tell); a full disk refuses the same way. Either
-        // ends the ingest with QuotaExceededError, early and cheaply: say
-        // which two things it can be.
         let key;
-        try {
-            ({ key } = await ingestExperts({ baseUrl, manifest,
-                layers: new Map([[b, desc]]),
-                onProgress: ({ done, total }) => step(done, total) }));
-        } catch (err) {
-            if (err?.name !== 'QuotaExceededError' && !/quota/i.test(err?.message ?? '')) throw err;
-            throw Object.assign(new Error(`the browser would not store this model's experts on disk `
-                + `(${(desc.size / 2 ** 30).toFixed(2)} GiB for this block alone). Either the disk is `
-                + `full, or this is a private window, which keeps site storage in memory and caps `
-                + `it near 1 GB. Free some disk space, or open the link in a normal window.`),
-                { cause: err, name: 'QuotaExceededError' });
+        if (this.#expertDisk) {
+            key = expertKey(manifest, baseUrl);
+            const diskStore = this.#expertDisk.ingestStore(key);
+            try {
+                ({ key } = await ingestExperts({ baseUrl, manifest,
+                    layers: new Map([[b, desc]]), store: diskStore,
+                    onProgress: ({ done, total }) => step(done, total) }));
+            } finally {
+                await diskStore.done?.();
+            }
+        } else {
+            if (typeof globalThis.navigator?.storage?.getDirectory !== 'function') {
+                throw new Error('disk expert offload requires browser OPFS or a configured expertDisk backend');
+            }
+            await persistStorage();
+            // A private window keeps site storage in memory and caps it (Chrome:
+            // ~1 GB, measured 2026-11, while estimate() still reports 10 GiB — so
+            // no precheck can tell); a full disk refuses the same way. Either
+            // ends the ingest with QuotaExceededError, early and cheaply: say
+            // which two things it can be.
+            try {
+                ({ key } = await ingestExperts({ baseUrl, manifest,
+                    layers: new Map([[b, desc]]),
+                    onProgress: ({ done, total }) => step(done, total) }));
+            } catch (err) {
+                if (err?.name !== 'QuotaExceededError' && !/quota/i.test(err?.message ?? '')) throw err;
+                throw Object.assign(new Error(`the browser would not store this model's experts on disk `
+                    + `(${(desc.size / 2 ** 30).toFixed(2)} GiB for this block alone). Either the disk is `
+                    + `full, or this is a private window, which keeps site storage in memory and caps `
+                    + `it near 1 GB. Free some disk space, or open the link in a normal window.`),
+                    { cause: err, name: 'QuotaExceededError' });
+            }
         }
+        if (this.#runner?.experts !== store) return;
         if (!this.#reader) {
             // `?expertReaders=` tunes the OPFS read width. Measured neutral on
             // the 30B (the disk tier is not read-parallelism bound: per token
             // the 48 cut round-trips dominate, disk wait is ~40% of them), so
             // the default stays 4; the knob is kept for faster storage.
-            this.#reader = await OpfsExpertReader.open([], {
-                dir: [EXPERT_DISK_DIR, key], workers: this.#offload.readers ?? 4 });
-            store.setDisk({ reader: this.#reader });
+            const reader = this.#expertDisk
+                ? await this.#expertDisk.openReader(key, { workers: this.#offload.readers ?? 4 })
+                : await OpfsExpertReader.open([], {
+                    dir: [EXPERT_DISK_DIR, key], workers: this.#offload.readers ?? 4 });
+            if (this.#runner?.experts !== store) {
+                reader.close();
+                return;
+            }
+            this.#reader = reader;
         }
+        store.setDisk({ reader: this.#reader });
         await this.#reader.openLayer(layer, desc, expertFileName(b));
         store.attach(layer);
+    }
+
+    // The signaling server refused our reclaim on reconnect (granted another
+    // range or none), so Mesh released the claim. Drop the local runner and
+    // GPU device so this tab cleanly becomes a spectator instead of holding
+    // VRAM it is no longer serving.
+    #onReclaimLost(want, got) {
+        if (!this.#runner && this.#role === 'spectator') return;
+        const dev = this.#device;
+        this.#device = null;
+        this.#runner = null;
+        this.#closeReader();
+        this.#good = null;
+        this.#role = 'spectator';
+        const wake = this.#growWake;
+        this.#growWake = null;
+        wake?.();
+        try { dev?.destroy?.(); } catch { /* already gone */ }
+        const L = this.#dims?.n_layer;
+        const was = want && L != null ? describeRange(want[0], want[1], L)
+            : want ? `${want[0]}–${want[1] - 1}` : 'its range';
+        const instead = got && L != null ? describeRange(got[0], got[1], L)
+            : got ? `${got[0]}–${got[1] - 1}` : 'nothing';
+        this.#emit('status', {
+            code: 'reclaim-lost',
+            text: `Stopped lending ${was} after reconnecting (the server offered ${instead}). ` +
+                `This tab is now a spectator.`,
+            error: true, pill: 'not lending',
+        });
+        this.#emit('change');
+    }
+
+    // Close and release the OPFS expert reader workers, if open.
+    #closeReader() {
+        const reader = this.#reader;
+        this.#reader = null;
+        reader?.close();
     }
 
     // What position `p` will add to `r.vramBytes`, from the manifest's file
@@ -1009,6 +1204,7 @@ export class Engine {
             : size(held) > 1 ? [held[0], held[1] - 1] : null;
         this.#device = null;
         this.#runner = null;
+        this.#closeReader();
         this.#good = null;
         this.#role = 'spectator';
         const wake = this.#growWake;
@@ -1069,6 +1265,7 @@ export class Engine {
             this.#device = null;
             device?.destroy();
             this.#runner = null;
+            this.#closeReader();
             this.#role = 'spectator';
             net.release();
             this.#emit('status', {
@@ -1124,6 +1321,7 @@ export class Engine {
     // cuts the reply short rewinds from it. With the loop it can be more than
     // were yielded.
     async *generate(text, opts = {}) {
+        this.#idle('starting another reply');
         this.#generating = true;
         const start = this.#router.ctxLen;
         this.#lastFed = 0;
@@ -1141,7 +1339,7 @@ export class Engine {
 
     // Shared setup: the prompt's ids, the budget, and which limit applies.
     async #prepare(text, { temp, topK, rep, freq, pres, ngram, maxTokens = Infinity, prof = 0,
-                           spec = false }) {
+                           spec = false, allowSpecial = false, parts = null }) {
         this.#stopRequested = false;
         this.#router.resetRepairs();
         // `rep`/`freq`/`pres`/`ngram` are passed through. The router turns
@@ -1152,7 +1350,7 @@ export class Engine {
         const opts = { temp, topK, rep, freq, pres, ngram, prof, spec };
         const samples = [];
         this.#lastProfile = { level: prof, samples };
-        const promptIds = await encode(text);
+        const promptIds = parts ? await encode(parts) : await encode(text, { allowSpecial });
         this.#lastPromptTokens = promptIds.length;
         const ctx = this.ctxMax;
         const room = ctx - this.#router.ctxLen - promptIds.length;
@@ -1176,7 +1374,7 @@ export class Engine {
         const stream = this.#router.decode(promptIds, opts, { budget, onChunk });
         this.#stream = stream;
         if (this.#stopRequested) stream.halt();
-        const genIds = [];
+        const decoder = await createStreamDecoder();
         try {
             let first = true;
             for await (const a of stream) {
@@ -1184,10 +1382,8 @@ export class Engine {
                 first = false;
                 this.#emit('change');
                 if (!a.fed) continue;          // the answer that ended the stream; not in the reply
-                genIds.push(a.token);
-                // Decode the whole run each time: a UTF-8 sequence is often
-                // split across two tokens.
-                yield { text: await decode(genIds), tokenId: a.token, trace: a.trace };
+                const delta = decoder.push(a.token);
+                yield { text: decoder.text, delta, tokenId: a.token, trace: a.trace };
             }
             this.#lastStopReason = stream.reason === 'eos' ? 'eos'
                 : stream.reason === 'stopped' ? 'stopped' : ceiling;
@@ -1213,23 +1409,20 @@ export class Engine {
         let tok = null, eos = false, trace = null;
         const last = Math.floor((promptIds.length - 1) / T_MAX) * T_MAX;
         const onChunk = (a) => { keepChunk(samples, a); this.#emit('change'); };
-        ({ token: tok, eos } = keep('prefill', promptIds.length - last,
-                                    await this.#router.submit(promptIds, opts, { onChunk })));
+        ({ token: tok, eos, trace } = keep('prefill', promptIds.length - last,
+                                           await this.#router.submit(promptIds, opts, { onChunk })));
         this.#emit('change');
         let answered = performance.now();
 
-        const genIds = [];
+        const decoder = await createStreamDecoder();
         this.#lastStopReason = ceiling;
         for (let n = 0; n < budget; n++) {
             if (this.#stopRequested) { this.#lastStopReason = 'stopped'; return; }
             // The head marks an end-of-text token. The budget is checked here.
             if (eos) { this.#lastStopReason = 'eos'; return; }
 
-            genIds.push(tok);
-            // Decode the whole run each time: a UTF-8 sequence is often split
-            // across two tokens.
-            const shown = await decode(genIds);
-            yield { text: shown, tokenId: tok, trace };
+            const delta = decoder.push(tok);
+            yield { text: decoder.text, delta, tokenId: tok, trace };
 
             const prev = samples.at(-1);
             if (prev) prev.overhead = Math.round((performance.now() - answered) * 100) / 100;
@@ -1284,7 +1477,21 @@ export class Engine {
     // End the active chat and start a new one.
     reset() { this.discard(); }
 
-    drop() { this.#net?.stop(); }
+    drop() {
+        const dev = this.#device;
+        this.#device = null;
+        this.#runner = null;
+        this.#role = 'spectator';
+        const wake = this.#growWake;
+        this.#growWake = null;
+        wake?.();
+        this.#closeReader();
+        const ple = this.#ple;
+        this.#ple = null;
+        Promise.resolve(ple?.reader?.close?.()).catch((err) => console.warn('ple reader close:', err));
+        this.#net?.stop();
+        dev?.destroy?.();
+    }
 
     // --- Read-only state, for the caller's rendering ---
 

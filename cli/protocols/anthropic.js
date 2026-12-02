@@ -55,58 +55,65 @@ async function messages(req, res, cluster, body) {
     const id = `msg_${crypto.randomUUID().replaceAll('-', '')}`;
     const model = body.model ?? cluster.info.id;
     const events = cluster.chat(toCore(body, closed(res)));
-    await events.next();        // 'start': failing before it gets a status code
+    const first = await events.next();        // 'start': failing before it gets a status code
+    if (first.done) throw new Error('cluster.chat() ended before yielding start');
 
-    if (!body.stream) {
-        const content = [];
-        let end;
-        for await (const ev of events) {
-            if (ev.type === 'text') {
-                if (content.at(-1)?.type === 'text') content.at(-1).text += ev.text;
-                else content.push({ type: 'text', text: ev.text });
-            } else if (ev.type === 'call') content.push({ type: 'tool_use', id: ev.id, name: ev.name, input: ev.args });
-            else end = ev;
-        }
-        return sendJson(res, 200, { id, type: 'message', role: 'assistant', model, content,
-            stop_reason: STOP[end.stop], stop_sequence: null, usage: usage(end.usage) });
-    }
-
-    const send = startSse(res);
-    const event = (type, data) => send({ type, ...data }, type);
-    const stop = heartbeat(res, 'event: ping\ndata: {"type": "ping"}\n\n');
-    let index = -1, open = null;    // the block being written and its type
-    const close = () => { if (open) event('content_block_stop', { index }); open = null; };
     try {
-        event('message_start', { message: { id, type: 'message', role: 'assistant', model, content: [],
-            stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } });
-        for await (const ev of events) {
-            if (ev.type === 'text') {
-                if (open !== 'text') {
-                    close();
-                    event('content_block_start', { index: ++index, content_block: { type: 'text', text: '' } });
-                    open = 'text';
-                }
-                event('content_block_delta', { index, delta: { type: 'text_delta', text: ev.text } });
-            } else if (ev.type === 'call') {
-                close();
-                event('content_block_start', { index: ++index,
-                    content_block: { type: 'tool_use', id: ev.id, name: ev.name, input: {} } });
-                open = 'tool_use';
-                event('content_block_delta', { index,
-                    delta: { type: 'input_json_delta', partial_json: JSON.stringify(ev.args) } });
-            } else {
-                close();
-                event('message_delta', { delta: { stop_reason: STOP[ev.stop], stop_sequence: null },
-                    usage: usage(ev.usage) });
+        if (!body.stream) {
+            const content = [];
+            let end;
+            for await (const ev of events) {
+                if (ev.type === 'text') {
+                    if (content.at(-1)?.type === 'text') content.at(-1).text += ev.text;
+                    else content.push({ type: 'text', text: ev.text });
+                } else if (ev.type === 'call') content.push({ type: 'tool_use', id: ev.id, name: ev.name, input: ev.args });
+                else end = ev;
             }
+            return sendJson(res, 200, { id, type: 'message', role: 'assistant', model, content,
+                stop_reason: STOP[end.stop], stop_sequence: null, usage: usage(end.usage) });
         }
-        event('message_stop', {});
-    } catch (err) {
-        event('error', { error: errorBody(err) });
+
+        const send = startSse(res);
+        const event = (type, data) => send({ type, ...data }, type);
+        const stop = heartbeat(res, 'event: ping\ndata: {"type": "ping"}\n\n');
+        let index = -1, open = null;    // the block being written and its type
+        const close = () => { if (open) event('content_block_stop', { index }); open = null; };
+        try {
+            event('message_start', { message: { id, type: 'message', role: 'assistant', model, content: [],
+                stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } });
+            for await (const ev of events) {
+                if (ev.type === 'text') {
+                    if (open !== 'text') {
+                        close();
+                        event('content_block_start', { index: ++index, content_block: { type: 'text', text: '' } });
+                        open = 'text';
+                    }
+                    event('content_block_delta', { index, delta: { type: 'text_delta', text: ev.text } });
+                } else if (ev.type === 'call') {
+                    close();
+                    event('content_block_start', { index: ++index,
+                        content_block: { type: 'tool_use', id: ev.id, name: ev.name, input: {} } });
+                    open = 'tool_use';
+                    event('content_block_delta', { index,
+                        delta: { type: 'input_json_delta', partial_json: JSON.stringify(ev.args) } });
+                } else {
+                    close();
+                    event('message_delta', { delta: { stop_reason: STOP[ev.stop], stop_sequence: null },
+                        usage: usage(ev.usage) });
+                }
+            }
+            event('message_stop', {});
+        } catch (err) {
+            if (!res.writableEnded && !res.destroyed) {
+                try { event('error', { error: errorBody(err) }); } catch { /* socket already closed */ }
+            }
+        } finally {
+            stop();
+        }
+        if (!res.writableEnded && !res.destroyed) res.end();
     } finally {
-        stop();
+        await events.return();
     }
-    res.end();
 }
 
 // Claude Code compacts the conversation when it reads "prompt is too long".

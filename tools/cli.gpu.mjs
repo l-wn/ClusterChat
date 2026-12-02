@@ -6,6 +6,7 @@
 //
 //   node tools/tinymodel.mjs && node tools/cli.gpu.mjs
 
+import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { launch } from './harness/cdp.mjs';
@@ -48,7 +49,8 @@ try {
     console.log(`browser: ${JSON.stringify(want)}`);
 
     const port = 19000 + Math.floor(Math.random() * 1000);
-    cli = spawn('node', ['cli/bin.js', 'connect', 'demo', '--server', server, '--port', String(port)],
+    const token = randomBytes(16).toString('base64url');
+    cli = spawn('node', ['cli/bin.js', 'connect', 'demo', '--server', server, '--port', String(port), '--token', token],
         { cwd: ROOT, stdio: ['ignore', 'pipe', 'inherit'] });
     let out = '';
     await new Promise((res, rej) => {
@@ -57,7 +59,8 @@ try {
     });
     console.log(out.split('\n').filter((l) => /joined|serving/.test(l)).join('\n'));
     const api = `http://127.0.0.1:${port}`;
-    const post = (path, body) => fetch(api + path, { method: 'POST', body: JSON.stringify(body) })
+    const headers = { 'content-type': 'application/json', authorization: `Bearer ${token}` };
+    const post = (path, body) => fetch(api + path, { method: 'POST', headers, body: JSON.stringify(body) })
         .then(async (r) => ({ status: r.status, body: path.includes('stream') ? null : await r.text() }));
 
     const user = { role: 'user', content: PROMPTS[0] };
@@ -66,7 +69,7 @@ try {
     const got = aj.choices?.[0]?.message?.content;
     ok('openai: the browser\'s reply', got === want[0], `${a.status} ${JSON.stringify(got ?? aj)}`);
 
-    const res = await fetch(`${api}/v1/messages`, { method: 'POST', body: JSON.stringify({
+    const res = await fetch(`${api}/v1/messages`, { method: 'POST', headers, body: JSON.stringify({
         model: 'claude-x', stream: true, temperature: 0, max_tokens: MAX, messages: [user] }) });
     const text = (await res.text()).split('\n').filter((l) => l.startsWith('data: '))
         .map((l) => JSON.parse(l.slice(6))).filter((e) => e.delta?.type === 'text_delta')

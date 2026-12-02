@@ -7,9 +7,9 @@
 // file is made of.
 
 import { Shards } from './safetensors.js';
-import { describe, textConfig, PLE_HASH } from './ingest.js';
+import { describe, reasons, textConfig, PLE_HASH } from './ingest.js';
 import { fileBytes } from './convert.js';
-import { tokenizerFacts, parseModelRef, httpRepo, reupload, modelRef } from './repo.js';
+import { tokenizerFacts, parseModelRef, httpRepo, reupload, modelRef, hasSafetensors } from './repo.js';
 import { checkConfig } from './config.js';
 import { headline, notChat, familyOf } from './verdict.js';
 
@@ -55,12 +55,17 @@ export async function openModel(repo, { dtype = 'q8', model = repo.id, tokenizer
             'only safetensors checkpoints can be read by range'] };
     }
     const tok = await tokenizerFacts(repo);
+    const table = shards.table();
+    const checked = reasons(config, table, dtype);
+    const earlyErrors = [...checked.errors, ...(tokenizer ? tok.problems : [])];
+    if (earlyErrors.length) return { errors: earlyErrors };
     // A qwen4_exp checkpoint's PLE hash parameters are integer buffers that
-    // go into the manifest: a few hundred bytes, read here. The multipliers
-    // pass 2^53, so they travel as decimal strings.
+    // go into the manifest: a few hundred bytes, read here only after config
+    // and tensor checks pass. The multipliers are 64-bit bigints past 2^53, so
+    // the manifest carries them as decimal strings.
     let buffers = null;
     const pleLayer = textConfig(config).ple_layer_ids?.[0];
-    if (pleLayer) {
+    if (Number.isInteger(pleLayer) && pleLayer >= 1) {
         const p = `model.layers.${pleLayer - 1}.ple.ple_embedding`;
         if (PLE_HASH.every((n) => shards.has(`${p}.${n}`))) {
             const [mult, offsets, sizes] = await Promise.all(PLE_HASH.map((n) => shards.ints(`${p}.${n}`)));
@@ -68,7 +73,7 @@ export async function openModel(repo, { dtype = 'q8', model = repo.id, tokenizer
                         ngram_heads_vocab_sizes: sizes.map(Number) };
         }
     }
-    const out = describe(config, shards.table(), { model, dtype, tok, buffers });
+    const out = describe(config, table, { model, dtype, tok, buffers });
     const errors = [...out.errors, ...(tokenizer ? tok.problems : [])];
     if (errors.length) return { errors };
     const { manifest, files, warnings } = out;
@@ -82,7 +87,8 @@ export async function openModel(repo, { dtype = 'q8', model = repo.id, tokenizer
             const from = range.from ?? 0, to = range.to ?? file.size;
             const out = new Uint8Array(to - from);
             let at = 0;
-            for await (const chunk of stream(name, { from, to })) {
+            const streamOpts = range.keep !== undefined ? { from, to, keep: range.keep } : { from, to };
+            for await (const chunk of stream(name, streamOpts)) {
                 out.set(chunk, at);
                 at += chunk.byteLength;
                 onBytes?.(at, out.byteLength);
@@ -97,10 +103,19 @@ export async function openModel(repo, { dtype = 'q8', model = repo.id, tokenizer
     async function* stream(name, range = {}) {
         const file = need(files, name);
         const from = range.from ?? 0, to = range.to ?? file.size;
-        const held = await cache?.open(cacheKey, name, file.size);
+        let held = null;
+        if (cache) {
+            try { held = await cache.open(cacheKey, name, file.size); }
+            catch { held = null; }
+        }
         if (held) {
-            for (let at = from; at < to; at += CACHE_CHUNK) yield await held.read(at, Math.min(to, at + CACHE_CHUNK));
-            await held.close?.();
+            try {
+                for (let at = from; at < to; at += CACHE_CHUNK) {
+                    yield await held.read(at, Math.min(to, at + CACHE_CHUNK));
+                }
+            } finally {
+                await held.close?.();
+            }
             return;
         }
         // `keep: false`: the caller stores the bytes itself (the OPFS expert
@@ -110,24 +125,51 @@ export async function openModel(repo, { dtype = 'q8', model = repo.id, tokenizer
             yield* fileBytes(shards, file, dtype, { from, to });
             return;
         }
-        const w = await cache.create(cacheKey, name);
+        // Cache persistence is best-effort: OPFS failures (incognito
+        // SecurityError, Safari lacking createWritable, QuotaExceededError)
+        // must fall back cleanly to uncached streaming, never abort loading.
+        let w = null;
+        try {
+            w = await cache.create(cacheKey, name, file.size);
+        } catch {
+            w = null;
+        }
+        if (!w) {
+            yield* fileBytes(shards, file, dtype, { from, to });
+            return;
+        }
         let done = false;
+        let caching = true;
         try {
             for await (const chunk of fileBytes(shards, file, dtype)) {
-                await w.write(chunk);
+                if (caching) {
+                    try {
+                        await w.write(chunk);
+                    } catch {
+                        caching = false;
+                        await w.abort().catch(() => {});
+                    }
+                }
                 yield chunk;
             }
-            await w.close();
-            done = true;
+            if (caching) {
+                try {
+                    await w.close();
+                    done = true;
+                } catch {
+                    caching = false;
+                    await w.abort().catch(() => {});
+                }
+            }
         } finally {
             // An error, or a consumer that stopped early: no partial copy.
-            if (!done) await w.abort().catch(() => {});
+            if (caching && !done) await w.abort().catch(() => {});
         }
     }
 }
 
 function need(files, name) {
-    const file = files[name];
+    const file = Object.hasOwn(files, name) ? files[name] : null;
     if (!file) throw new Error(`${name}: not a file of this checkpoint`);
     return file;
 }
@@ -141,15 +183,16 @@ function need(files, name) {
 // At most three hops, so a chain of copies ends. A copy with no original, or
 // whose original cannot be read, is refused with that reason.
 const HOPS = 3;
-export async function resolveModel(ref, { fetch: fetcher, token } = {}) {
+export async function resolveModel(ref, { fetch: fetcher, token, signal } = {}) {
     const parsed = parseModelRef(ref);
     const dtype = parsed.dtype ?? 'q8';
-    const open = (id, revision) => httpRepo(id, { revision, fetch: fetcher, token });
-    let id = parsed.id, revision = parsed.revision ?? 'main', redirect = null;
+    const open = (id, revision) => httpRepo(id, { revision, fetch: fetcher, token, signal });
+    let id = parsed.id, revision = parsed.revision ?? 'main', redirect = null, prefetched = null;
     for (let hop = 0; ; hop++) {
-        const info = await open(id, revision).info();
-        const repo = httpRepo(id, { revision: info.sha, fetch: fetcher, token, files: info.files });
-        const hasWeights = info.files.some((f) => /^model[\w.-]*\.safetensors$/.test(f));
+        const info = prefetched ?? await open(id, revision).info();
+        prefetched = null;
+        const repo = httpRepo(id, { revision: info.sha, fetch: fetcher, token, signal, files: info.files });
+        const hasWeights = hasSafetensors(info.files);
         const config = hasWeights && info.files.includes('config.json') ? await repo.json('config.json') : null;
         const copy = reupload({ id, files: info.files, tags: info.tags, library: info.library, config });
         if (!copy) return { id, repo, dtype, redirect, info };
@@ -167,10 +210,10 @@ export async function resolveModel(ref, { fetch: fetcher, token } = {}) {
             return err;
         };
         if (hop >= HOPS) throw refuse(`following its originals did not reach a readable model in ${HOPS} steps`);
-        let next = null, closed = null;
+        let next = null, nextInfo = null, closed = null;
         for (const c of copy.candidates) {
             try {
-                await open(c.id, 'main').info();
+                nextInfo = await open(c.id, 'main').info();
                 next = c;
                 break;
             } catch (e) {
@@ -188,6 +231,7 @@ export async function resolveModel(ref, { fetch: fetcher, token } = {}) {
                      why: `${id}: ${copy.why}; loading the original named by ${next.by}` };
         id = next.id;
         revision = 'main';
+        prefetched = nextInfo;
     }
 }
 
@@ -200,7 +244,7 @@ export async function quickCheck(id, { fetch: fetcher, token } = {}) {
     try {
         const info = await httpRepo(id, { fetch: fetcher, token }).info();
         if (info.gated || info.private) return { ok: false, info };
-        if (!info.files.some((f) => /^model[\w.-]*\.safetensors$/.test(f)) || !info.files.includes('config.json'))
+        if (!hasSafetensors(info.files) || !info.files.includes('config.json'))
             return { ok: false, info };
         const config = await httpRepo(id, { revision: info.sha, fetch: fetcher, token, files: info.files }).json('config.json');
         const type = config?.text_config?.model_type ?? config?.model_type;
@@ -220,26 +264,30 @@ export async function quickCheck(id, { fetch: fetcher, token } = {}) {
 const opened = new Map();
 
 export function hfModel(ref, opts = {}) {
+    const open = () => (async () => {
+        const { id, repo, dtype, redirect, info } = await resolveModel(ref, opts);
+        const model = await openModel(repo, { dtype, model: id });
+        // The reference every peer of a mesh should be handed: the
+        // original, at the commit that was opened.
+        Object.assign(model, { redirect, ref: modelRef(id, repo.revision, dtype) });
+        if (model.errors.length) {
+            const err = new Error(`${id} cannot run on these kernels: ${model.errors.join('; ')}`);
+            err.reasons = model.errors;
+            err.permanent = true;
+            // openModel read the config already (repo.json memoizes).
+            const config = await repo.json('config.json').catch(() => null);
+            Object.assign(err, { config, info,
+                verdict: headline({ id, config, reasons: model.errors, files: info.files,
+                                    gated: false }) });
+            throw err;
+        }
+        return model;
+    })();
+    if (opts.cache === false || opts.token !== undefined || opts.fetch !== undefined || opts.signal !== undefined) {
+        return open();
+    }
     if (!opened.has(ref)) {
-        const p = (async () => {
-            const { id, repo, dtype, redirect, info } = await resolveModel(ref, opts);
-            const model = await openModel(repo, { dtype, model: id });
-            // The reference every peer of a mesh should be handed: the
-            // original, at the commit that was opened.
-            Object.assign(model, { redirect, ref: modelRef(id, repo.revision, dtype) });
-            if (model.errors.length) {
-                const err = new Error(`${id} cannot run on these kernels: ${model.errors.join('; ')}`);
-                err.reasons = model.errors;
-                err.permanent = true;
-                // openModel read the config already (repo.json memoizes).
-                const config = await repo.json('config.json').catch(() => null);
-                Object.assign(err, { config, info,
-                    verdict: headline({ id, config, reasons: model.errors, files: info.files,
-                                        gated: false }) });
-                throw err;
-            }
-            return model;
-        })();
+        const p = open();
         // A failure is not remembered: it may have been the network.
         p.catch(() => { if (opened.get(ref) === p) opened.delete(ref); });
         opened.set(ref, p);
@@ -272,8 +320,8 @@ export function asSource(model, { ref, name, notice = null }) {
 export const hfProvider = {
     pinned: (ref) => /^[0-9a-f]{40}$/.test(parseModelRef(ref).revision ?? ''),
     name: (ref) => parseModelRef(ref).id,
-    async open(ref) {
-        const model = await hfModel(ref);
+    async open(ref, opts) {
+        const model = await hfModel(ref, opts);
         return asSource(model, { ref: model.ref, name: model.manifest.model, notice: model.redirect?.why ?? null });
     },
 };

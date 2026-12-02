@@ -545,6 +545,131 @@ console.log('\nplan({ admit: false }): a warm-up never seeds T1');
     ok('the same pass from real traffic is admitted', real.counts.t1Admits > 0);
 }
 
+console.log('\nbuild(): OOM error scope stays balanced on validation and allocation throws');
+{
+    const { device } = world();
+    let depth = 0;
+    device.pushErrorScope = () => { depth++; };
+    device.popErrorScope = async () => { depth--; return null; };
+
+    // Validation throw before pushErrorScope: depth must remain 0.
+    const tiny = storeFor(device, { mode: 'ram', vramBytes: 64, region: false });
+    let threw = false;
+    try { tiny.build({ K: 2 }); } catch { threw = true; }
+    ok('validation throw rejects insufficient VRAM', threw);
+    eq('validation throw never leaks an error scope', depth, 0);
+
+    // Synchronous allocation throw after pushErrorScope: finally still pops the scope.
+    const origCreate = device.createBuffer;
+    let calls = 0;
+    device.createBuffer = (desc) => {
+        if (++calls === 2) throw new Error('boom during alloc');
+        return origCreate(desc);
+    };
+    const broken = storeFor(device, { mode: 'ram', vramBytes: 4 * PER + 4096, region: false });
+    let allocErr = null;
+    try { broken.build({ K: 2 }); } catch (e) { allocErr = e; }
+    device.createBuffer = origCreate;
+    ok('allocation error surfaces', /boom during alloc/.test(allocErr?.message ?? ''));
+    eq('allocation throw still pops the error scope', depth, 0);
+}
+
+console.log('\nprepare() with region: false rejects wide selections cleanly (no null crash)');
+{
+    const { device } = world();
+    let reads = 0;
+    const reader = { read: async (layer, e) => { reads++; return new Uint8Array(REC).fill(e); } };
+    const store = storeFor(device, { mode: 'disk', vramBytes: 2 * PER + 4096, region: false,
+        disk: { reader, t1Bytes: 0, ringSlots: 2 } });
+    store.build({ K: 2 });
+    store.attach(0);
+    let err = null;
+    try { await store.prepare(0, new Uint32Array([0, 1, 2, 3]), 2, 2); }
+    catch (e) { err = e; }
+    ok('prepare throws pool-too-small instead of null-dereferencing region',
+        /too small.*no region/.test(err?.message ?? ''), err?.message);
+    eq('no wasted disk reads before rejecting', reads, 0);
+}
+
+console.log('\nplan() preserves slotOf/expOf consistency if a later miss fails');
+{
+    const { device } = world();
+    const store = storeFor(device, { mode: 'ram', vramBytes: 4 * PER + 4096,
+        ramBytes: 10 * REC * UPLOAD_COST, region: false });
+    store.build({ K: 2 });
+    store.park(0, new Uint8Array(8 * REC));
+    // Seed slots 0 and 1 with experts 0 and 1.
+    store.plan(enc(), 0, new Uint32Array([0, 1]), 1, 2);
+    const p = store.pool.get(0);
+    const snapSlotOf = Array.from(p.slotOf);
+    const snapExpOf = Array.from(p.expOf);
+    const snapSteps = store.counts.steps;
+
+    // 1. Pre-validation failure (expert 99 not parked after valid miss expert 2).
+    let err1 = null;
+    try { store.plan(enc(), 0, new Uint32Array([2, 99]), 1, 2); } catch (e) { err1 = e; }
+    ok('missing expert fails pre-validation', /not parked/.test(err1?.message ?? ''));
+    eq('slotOf untouched after pre-validation failure', Array.from(p.slotOf), snapSlotOf);
+    eq('expOf untouched after pre-validation failure', Array.from(p.expOf), snapExpOf);
+
+    // 2. Mid-loop encoder throw (first miss copies ok, second miss throws in copyBufferToBuffer).
+    let copyCount = 0;
+    const flakyEnc = {
+        copyBufferToBuffer() {
+            if (++copyCount > 3) throw new Error('encoder copy failed');
+        },
+    };
+    let err2 = null;
+    try { store.plan(flakyEnc, 0, new Uint32Array([2, 3]), 1, 2); } catch (e) { err2 = e; }
+    ok('mid-loop encoder throw surfaces', /encoder copy failed/.test(err2?.message ?? ''));
+    eq('slotOf rolled back when discarded encoder threw mid-plan', Array.from(p.slotOf), snapSlotOf);
+    eq('expOf rolled back when discarded encoder threw mid-plan', Array.from(p.expOf), snapExpOf);
+    eq('steps counter rolled back', store.counts.steps, snapSteps);
+}
+
+console.log('\nparkWriter.abort(): destroys upload buffers and restores parkedBytes');
+{
+    const { device } = world();
+    let destroyed = 0;
+    const origCreate = device.createBuffer;
+    device.createBuffer = (desc) => {
+        const b = origCreate(desc);
+        const origDestroy = b.destroy.bind(b);
+        b.destroy = () => { destroyed++; origDestroy(); };
+        return b;
+    };
+    device.limits = { maxBufferSize: 3 * REC };
+    const store = storeFor(device, { mode: 'ram', vramBytes: 4 * PER + 4096,
+        ramBytes: 10 * REC * UPLOAD_COST, region: false });
+    const w = store.parkWriter(0);
+    eq('parkedBytes accounts for allocated segments', store.parkedBytes, 8 * REC);
+    w.write(0, new Uint8Array(REC));
+    w.abort();
+    w.abort(); // idempotent
+    eq('abort destroys all 3 segment buffers once', destroyed, 3);
+    eq('abort restores parkedBytes to 0', store.parkedBytes, 0);
+    ok('layer is not registered as parked after abort', !store.parked.has(0));
+    let postWriteErr = false;
+    try { w.write(0, new Uint8Array(4)); } catch { postWriteErr = true; }
+    ok('write after abort throws', postWriteErr);
+}
+
+console.log('\nExpertT1: small capacities (1..3) still reserve >= 1 and evict in flush()');
+{
+    const { device } = world();
+    for (const cap of [1, 2, 3]) {
+        const t1 = new ExpertT1(device, { bytes: cap * 4096, slotBytes: 4096, reserve: 16 });
+        ok(`cap=${cap} clamps reserve >= 1`, t1.reserve >= 1, `reserve=${t1.reserve}`);
+        for (let k = 0; k < cap; k++) {
+            const s = t1.take(k);
+            t1.commit(s.s, k);
+        }
+        const evicted = t1.flush();
+        ok(`cap=${cap} evicts when full`, evicted >= 1, `evicted=${evicted}`);
+        t1.destroy();
+    }
+}
+
 function slotOf(store, e) {
     return store.pool.get(0).slotOf[e];
 }

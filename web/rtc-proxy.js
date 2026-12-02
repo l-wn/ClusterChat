@@ -17,13 +17,13 @@
 // deliberately too high. Everything else is either mirrored from an event or
 // is per link, not per job, so a round trip costs nothing that matters.
 
-import { LINK_SLOTS } from './serve-protocol.js';
+import { LINK_SLOTS, SLOT_STRIDE } from './serve-protocol.js';
 
 // The main thread's value is written to the shared array as SCTP drains, but
 // between those writes this side has posted bytes the page has not sent yet.
-// They are added in, so the number is never too low: refusing a job early is
-// harmless, while overrunning the buffer makes Chrome close the channel and
-// breaks every session on the link (net.js's send()).
+// With shared memory, each slot stores (bufferedBytes, sentBytes) so only
+// bytes still in flight between the worker and the main thread are added on
+// top of SCTP's reading; without shared memory, `reported + posted` is used.
 class ChannelProxy extends EventTarget {
     constructor(bridge, pcId, chId, label, slot) {
         super();
@@ -33,8 +33,9 @@ class ChannelProxy extends EventTarget {
         this.readyState = 'connecting';
         this.bufferedAmountLowThreshold = 0;
         this.maxMessageSize = null;      // from the page once SCTP is up
-        this.posted = 0;                 // bytes handed over since the last report
-        this.reported = 0;               // the page's last reading
+        this.posted = 0;                 // bytes handed over since last report (non-SAB fallback)
+        this.postedTotal = 0;            // cumulative bytes posted to main thread (mod 2^32)
+        this.reported = 0;               // the page's last reading (non-SAB fallback)
         this.slot = slot;
         this.pcId = pcId;
         this.chId = chId;
@@ -42,8 +43,14 @@ class ChannelProxy extends EventTarget {
     }
 
     get bufferedAmount() {
-        const shared = this.bridge.read(this.slot);
-        return (shared ?? this.reported) + this.posted;
+        const sent = this.bridge.readSent(this.slot);
+        if (sent != null) {
+            // Read `sent` before `buffered` (reverse of rtc-host's write order)
+            // so concurrent updates can briefly overestimate but never undercount.
+            const shared = this.bridge.read(this.slot);
+            return shared + ((this.postedTotal - sent) >>> 0);
+        }
+        return this.reported + this.posted;
     }
 
     send(buf) {
@@ -57,12 +64,14 @@ class ChannelProxy extends EventTarget {
             ? buf.slice(0)
             : buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
         this.posted += copy.byteLength;
+        this.postedTotal = (this.postedTotal + copy.byteLength) >>> 0;
         this.bridge.post({ t: 'rtc', op: 'send', ch: this.chId, buf: copy }, [copy]);
     }
 
     close() {
         if (this.readyState === 'closed') return;
         this.readyState = 'closed';
+        this.bridge.chans.delete(this.chId);
         this.bridge.post({ t: 'rtc', op: 'chclose', ch: this.chId });
         this.dispatchEvent(new Event('close'));
     }
@@ -162,7 +171,8 @@ export function installRtcProxy({ post, buffered = null }) {
         pcs,
         chans,
         nextId: () => ++seq,
-        read: (slot) => (buffered && slot != null ? Atomics.load(buffered, slot) : null),
+        read: (slot) => (buffered && slot != null ? Atomics.load(buffered, slot * SLOT_STRIDE) : null),
+        readSent: (slot) => (buffered && slot != null ? Atomics.load(buffered, slot * SLOT_STRIDE + 1) : null),
 
         // A link gets a slot for its bufferedAmount. The worker allocates,
         // because the worker is what creates links (net.js's #offer/#answer),
@@ -173,7 +183,10 @@ export function installRtcProxy({ post, buffered = null }) {
             const i = used.indexOf(false);
             if (i < 0) return null;
             used[i] = true;
-            if (buffered) Atomics.store(buffered, i, 0);
+            if (buffered) {
+                Atomics.store(buffered, i * SLOT_STRIDE, 0);
+                Atomics.store(buffered, i * SLOT_STRIDE + 1, 0);
+            }
             slots.set(pcId, i);
             return i;
         },
@@ -183,6 +196,9 @@ export function installRtcProxy({ post, buffered = null }) {
             if (slot != null) used[slot] = false;
             slots.delete(pcId);
             pcs.delete(pcId);
+            for (const [chId, ch] of chans) {
+                if (ch.pcId === pcId) chans.delete(chId);
+            }
         },
 
         call(msg) {

@@ -155,7 +155,7 @@ install() {
         exit 1
     fi
     $SUDO apt-get update -q
-    $SUDO apt-get install -yq wget ca-certificates libvulkan1 vulkan-tools python3
+    $SUDO apt-get install -yq curl wget ca-certificates libvulkan1 vulkan-tools python3
     if [ -z "$(chrome_bin)" ]; then
         local deb
         deb=$(mktemp --suffix=.deb)
@@ -197,6 +197,7 @@ check_vulkan() {
 # Percent-encode a string for the userinfo part of a URL, so a password
 # containing : @ / # or spaces is preserved.
 urlencode() {
+    local LC_ALL=C
     local s=$1 out= c i
     for ((i = 0; i < ${#s}; i++)); do
         c=${s:i:1}
@@ -278,7 +279,8 @@ tab_ids() {
     curl -fs "http://127.0.0.1:$PORT/json/list" | grep -o '"id": *"[^"]*"' | cut -d'"' -f4
 }
 open_tab() {
-    curl -fs -X PUT "http://127.0.0.1:$PORT/json/new?$(urlencode "$1")" \
+    printf 'url = "http://127.0.0.1:%s/json/new?%s"\n' "$PORT" "$(urlencode "$1")" \
+        | curl -fs -X PUT -K - \
         | grep -o '"id": *"[^"]*"' | cut -d'"' -f4
 }
 
@@ -360,14 +362,14 @@ start() {
     done
 
     if [ -n "${REMOTE_DRIVEN:-}" ]; then
-        echo "Chrome is running (pid $(cat "$PIDFILE")) on $url"
+        echo "Chrome is running (pid $(cat "$PIDFILE")) on $(url_summary "$url")"
         return
     fi
 
     local host
     host=$(hostname -f 2>/dev/null || hostname 2>/dev/null || echo '<this machine>')
     cat <<EOF
-Chrome is running (pid $(cat "$PIDFILE")) on $url
+Chrome is running (pid $(cat "$PIDFILE")) on $(url_summary "$url")
 It is waiting on the welcome popup. Answer it here:
 
   ./setup-gpu-peer.sh answer           lend as much as the slider allows
@@ -590,6 +592,7 @@ JS = r"""
   const locked = handle.getAttribute('aria-disabled') === 'true';
   if (!act) {
     return { state: 'ready', locked, disabled: !!go.disabled,
+             gb: Number(handle.getAttribute('aria-valuenow')) || 0,
              why: (go.textContent ?? '').trim(),
              line: (document.getElementById('lendOut')?.textContent ?? '').trim() };
   }
@@ -665,7 +668,7 @@ while True:
     if state == 'ready':
         if probe.get('locked'):
             cannot_lend(probe)
-        if probe.get('disabled'):
+        if probe.get('disabled') and (want == 0 or probe.get('gb', 0) > 0):
             waiting('the cluster is full ("%s")' % probe.get('why', ''))
         elif ready_at is None:
             ready_at = time.time() + SETTLE      # let canLend() have its say
@@ -915,7 +918,11 @@ tunnel_cmd() {
 tunnels() {
     local pids=() map=() i
     for i in "${!MACHINES[@]}"; do
-        parse_ssh "${MACHINES[i]}" || continue
+        if [ ${#SINGLE_SSH_ARGS[@]} -gt 0 ]; then
+            parse_ssh "${SINGLE_SSH_ARGS[@]}" || continue
+        else
+            parse_ssh "${MACHINES[i]}" || continue
+        fi
         LOCAL_PORT=$((PORT + i))
         ssh -n -N -L "$LOCAL_PORT:localhost:$PORT" \
             ${SSH_OPTS[@]:+"${SSH_OPTS[@]}"} ${SSH_PORT:+-p "$SSH_PORT"} "$SSH_DEST" &
@@ -1022,9 +1029,11 @@ remote() {
     local spec="$*"
 
     # One ssh command, or a file holding several.
+    SINGLE_SSH_ARGS=()
     if [ $# -eq 1 ] && [ -f "$1" ]; then
         read_machines "$1" || exit 1
     else
+        SINGLE_SSH_ARGS=("$@")
         MACHINES=("$*") LABELS=("")
     fi
     if [ ${#MACHINES[@]} -gt 1 ] && [ "$action" = logs ]; then
@@ -1045,8 +1054,14 @@ remote() {
                 "${LABELS[i]:+${LABELS[i]} · }" "$((i + 1))" "${#MACHINES[@]}"
         fi
         # A dead or mistyped machine must not stop the rest of the list.
-        if parse_ssh "${MACHINES[i]}" && run_action "$action"; then
-            ok=$((ok + 1)); continue
+        if [ ${#SINGLE_SSH_ARGS[@]} -gt 0 ]; then
+            if parse_ssh "${SINGLE_SSH_ARGS[@]}" && run_action "$action"; then
+                ok=$((ok + 1)); continue
+            fi
+        else
+            if parse_ssh "${MACHINES[i]}" && run_action "$action"; then
+                ok=$((ok + 1)); continue
+            fi
         fi
         failed+=("${SSH_DEST:-${MACHINES[i]}}")
     done

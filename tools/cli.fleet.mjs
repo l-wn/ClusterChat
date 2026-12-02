@@ -42,6 +42,7 @@ async function serveMain(args) {
     const { parseTarget, join } = await import('../cli/join.js');
     const { makeCluster } = await import('../cli/core.js');
     const { listen } = await import('../cli/http.js');
+    const { saveBridgeToken, clearBridgeToken } = await import('../cli/config.js');
     const version = JSON.parse(readFileSync(`${ROOT}/cli/package.json`, 'utf8')).version;
 
     const target = parseTarget(args._[0], { server: args.server ?? null });
@@ -103,8 +104,13 @@ async function serveMain(args) {
         }
     } };
 
-    await listen(timed, { port, host: '127.0.0.1', onChat: (r) => { agent = r.agent; return { event() {}, fail() {}, close() {} }; } });
-    console.log(`serving http://127.0.0.1:${port} ${JSON.stringify({ model: info.model, id: info.id, ctx: info.ctx, sessions: engine.net.sessions, gpus: info.gpus, ready: info.ready })}`);
+    const srv = await listen(timed, {
+        port, host: '127.0.0.1',
+        token: args.token ?? (process.env.CLUSTERCHAT_TOKEN || null),
+        onChat: (r) => { agent = r.agent; return { event() {}, fail() {}, close() {} }; },
+    });
+    saveBridgeToken('127.0.0.1', port, srv.token);
+    console.log(`serving http://127.0.0.1:${port} ${JSON.stringify({ model: info.model, id: info.id, ctx: info.ctx, sessions: engine.net.sessions, gpus: info.gpus, ready: info.ready, token: srv.token })}`);
     // For diagnosing links: every 5 s on stderr, this peer's id and, for each
     // GPU peer, its range, whether our link to it is open and the bytes queued
     // on it. TURN hosts once, without credentials.
@@ -119,7 +125,7 @@ async function serveMain(args) {
         const line = `me ${net.id} online ${net.online} connected ${net.connected} · ${peers}`;
         if (line !== lastLine) { console.warn(line); lastLine = line; }
     }, 5000).unref();
-    const leave = () => { engine.drop(); setTimeout(() => process.exit(0), 200); };
+    const leave = () => { clearBridgeToken('127.0.0.1', port); engine.drop(); setTimeout(() => process.exit(0), 200); };
     process.once('SIGINT', leave);
     process.once('SIGTERM', leave);
 }
@@ -183,7 +189,9 @@ export async function startFleet({ target, server = null, n, base = 4750, log, t
         const t0 = Date.now();
         for (const info of infos) {
             while (Date.now() - t0 < linkWaitMs) {
-                const r = await fetch(`${info.url}/clusterchat`).then((x) => x.json()).catch(() => null);
+                const r = await fetch(`${info.url}/clusterchat`, {
+                    headers: info.token ? { authorization: `Bearer ${info.token}` } : {},
+                }).then((x) => x.json()).catch(() => null);
                 if (r?.ready) { info.ready = true; break; }
                 await new Promise((r) => setTimeout(r, 500));
             }

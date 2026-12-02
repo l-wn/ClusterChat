@@ -38,8 +38,8 @@ export async function mapRead(device, buf, offset = 0, size = undefined, kick = 
         // kick fails (device lost, destroyed buffer), stop kicking for good
         // and just await the real map.
         k.p ||= k.buf.mapAsync(GPUMapMode.READ, 0, 16)
-            .then(() => { k.buf.unmap(); k.p = null; },
-                  () => { k.p = null; k.dead = true; });
+            .then(() => { k.buf.unmap(); k.p = null; })
+            .catch(() => { k.p = null; k.dead = true; });
         await Promise.race([m, k.p]);
     }
     return m;

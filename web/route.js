@@ -350,11 +350,29 @@ export function makeRouter({
             return;
         }
 
-        if (h.k === 'job') return forward(h, payload, raw, from);
+        if (h.k === 'job') {
+            if (from != null) {
+                const ttl = (h.ttl ?? (TTL + (net.positions || 0))) - 1;
+                if (ttl <= 0) {
+                    console.warn(`dropped a job for session ${h.s} at ${h.pos}: hop budget spent`);
+                    remember(h.s, h.pos, from);
+                    return fail(h, null);
+                }
+                return forward({ ...h, ttl }, payload, null, from, from);
+            }
+            return forward(h, payload, raw, from);
+        }
         // A peer that cannot run the probe's cursor relays it, exactly as it
         // relays a job it cannot run: it computes nothing, so it adds nothing
         // to `each` and lowers no count.
-        if (h.k === 'probe') return forwardProbe(h);
+        if (h.k === 'probe') {
+            const ttl = (h.ttl ?? (TTL + (net.positions || 0))) - 1;
+            if (ttl <= 0) {
+                console.warn(`dropped a probe for session ${h.s} at ${h.pos}: hop budget spent`);
+                return answerHeld(h, 0, h.each ?? []);
+            }
+            return forwardProbe({ ...h, ttl }, from);
+        }
 
         // An answer can circle when its addressee is in the roster but nobody
         // has an open link to it yet. Answers are ~60 bytes, so repacking with
@@ -381,8 +399,9 @@ export function makeRouter({
     //
     // The pin it leaves is the pin a first job would have left, by the same
     // hops() call, so there is nothing to release when it fails.
-    function forwardProbe(h) {
+    function forwardProbe(h, skip = null) {
         for (const to of hops(h.s, h.pos)) {
+            if (skip != null && to === skip) continue;
             if (!net.send(to, h, null)) continue;
             return pin(h.s, h.pos, to);
         }
@@ -401,8 +420,12 @@ export function makeRouter({
     }
 
     // Separate from route() because runJob() must not go back through iCanRun:
-    // a peer stops early when another holder reaches further.
-    function forward(h, payload, raw = null, from = null) {
+    // a peer stops early when another holder reaches further. Returns true when
+    // the job was sent (or repaired), false when no send succeeded. With
+    // `notify: false`, immediate send failures do not trigger repair() or
+    // fail() — used by feed() so the enqueuer receives `fed: false` instead of
+    // an `err` + rebuild.
+    function forward(h, payload, raw = null, from = null, skip = null, { notify = true } = {}) {
         // Keyed by the cursor the job leaves at (runJob() already moved it), so
         // `upstream` and `routes` share keys and fail() can look it up.
         // Recorded before the send so it is set even when the send fails.
@@ -410,7 +433,8 @@ export function makeRouter({
 
         // Try every candidate. A pinned boundary has at most one (see hops()).
         const key = `${h.s}|${h.pos}`;
-        const cands = hops(h.s, h.pos);
+        const all = hops(h.s, h.pos);
+        const cands = skip != null ? all.filter((id) => id !== skip) : all;
         for (const to of cands) {
             if (!net.send(to, raw ?? h, payload)) continue;
             // `outbound` keeps the latest job, to re-send if this boundary
@@ -418,18 +442,22 @@ export function makeRouter({
             // does neither: it is part of a repair, and counting it would let
             // two peers reset each other's budget indefinitely.
             if (!h.replay) { put(outbound, key, h); fixes.delete(key); armAck(key, h, payload, raw, to); }
-            return pin(h.s, h.pos, to);
+            pin(h.s, h.pos, to);
+            return true;
         }
+
+        if (!notify) return false;
 
         // A hop that is present but backed up refuses the job. The session's
         // caches are intact, and a repair would add a replay to the load.
         const full = cands.find((id) => net.backedUp?.(id));
-        if (full !== undefined) return fail(h, full, true);
+        if (full !== undefined) { fail(h, full, true); return false; }
 
         // Only a pinned boundary is repaired. Unpinned, the loop above already
         // tried every candidate.
-        if (routes.has(key) && repair(h, payload, raw, cands[0] ?? null)) return;
-        return fail(h, cands[0] ?? null);
+        if (routes.has(key) && repair(h, payload, raw, cands[0] ?? skip ?? null)) return true;
+        fail(h, cands[0] ?? null);
+        return false;
     }
 
     // Who this session's cursor may be handed to at `pos`, best first. A pinned
@@ -487,13 +515,43 @@ export function makeRouter({
         }
         const l = loads.get(id);
         const fresh = l && now - l.at < LOAD_TTL_MS;
+        if (l && !fresh) loads.delete(id);
         const a = assigned.get(id);
         const recent = a && now - a.at < ASSIGN_TTL_MS;
+        if (a && !recent) assigned.delete(id);
         return {
             n: (fresh ? l.n : 0) + (recent ? a.n : 0),
             w: (fresh ? l.w : 0) + (recent ? a.w : 0),
             p: fresh ? l.p : null, o: fresh ? l.o : 0, q: fresh ? l.q : 0,
         };
+    }
+
+    // Drop telemetry for peers that have left the roster so long-lived peers
+    // do not accumulate entries keyed by monotonically increasing peer ids.
+    // Gated on roster changes so steady-state per-token acks pay only O(1)
+    // comparisons instead of scanning all maps and calling net.has().
+    let lastPeers = null, lastPeerLen = -1, lastPeerTail = null;
+    function prunePeers() {
+        const peers = net.peers;
+        if (!Array.isArray(peers)) return;
+        const tail = peers.length ? peers[peers.length - 1]?.id : null;
+        if (peers === lastPeers && peers.length === lastPeerLen && tail === lastPeerTail) return;
+        lastPeers = peers;
+        lastPeerLen = peers.length;
+        lastPeerTail = tail;
+        const alive = new Set(peers.map((p) => p.id));
+        for (const map of [loads, assigned, rtts, rttvars]) {
+            for (const id of map.keys()) {
+                if (!alive.has(id)) map.delete(id);
+            }
+        }
+    }
+
+    // Per-peer telemetry maps are capped at ROUTES with LRU eviction.
+    function putPeer(map, key, value) {
+        if (map.has(key)) map.delete(key);
+        else if (map.size >= ROUTES) map.delete(map.keys().next().value);
+        map.set(key, value);
     }
 
     // A peer's busy time per token round if it takes `more` positions in
@@ -508,10 +566,11 @@ export function makeRouter({
     // ASSIGN_TTL_MS, past its next ack: the ack is sent before the job runs,
     // so it does not include the new session yet.
     function assign(id, w) {
+        prunePeers();
         const now = performance.now();
         const a = assigned.get(id);
         const prior = a && now - a.at < ASSIGN_TTL_MS ? a : { n: 0, w: 0 };
-        assigned.set(id, { n: prior.n + 1, w: prior.w + w, at: now });
+        putPeer(assigned, id, { n: prior.n + 1, w: prior.w + w, at: now });
     }
 
     // Every per-boundary map is capped at ROUTES, oldest out first.
@@ -657,6 +716,7 @@ export function makeRouter({
         for (const key of links.keys()) {
             if (key.startsWith(`${s}|`)) links.delete(key);
         }
+        planned.delete(s);
         senders.delete(s);
         heading.delete(s);
         current.delete(s);
@@ -826,18 +886,22 @@ export function makeRouter({
         if (h.k === 'probe') return runProbe(h);
 
         if (h.k === 'ack') {
-            // The receiver's load, which plan() and rankAt() balance on.
-            if (from != null && Number.isFinite(h.w)) {
-                const num = (x, d) => Number.isFinite(x) ? x : d;
-                loads.set(from, { w: h.w, n: num(h.n, 0), p: num(h.p, null), o: num(h.o, 0),
-                                  q: num(h.q, 0), at: performance.now() });
-            }
             const key = `${h.s}|${h.at}`;
             const w = acks.get(key);
             // Ignore an ack from a peer other than the one being waited on
             // (the wait can be re-armed for another peer after a repair), or
             // for an earlier prefill chunk than the one being waited on.
             if (w && w.to === from && (h.past === undefined || h.past === w.past)) {
+                prunePeers();
+                // The receiver's load, which plan() and rankAt() balance on.
+                if (from != null && Number.isFinite(h.w)) {
+                    const nonNeg = (x, d) => (Number.isFinite(x) && x >= 0 ? x : d);
+                    const p = Number.isFinite(h.p) && h.p > 0 ? h.p : null;
+                    putPeer(loads, from, {
+                        w: Math.max(0, h.w), n: nonNeg(h.n, 0), p,
+                        o: nonNeg(h.o, 0), q: nonNeg(h.q, 0), at: performance.now(),
+                    });
+                }
                 // The receiver acks before any GPU work, so this is the hop's
                 // network round trip. It is reported on the next job across
                 // this boundary (runJob), since this job's trace has left.
@@ -845,15 +909,15 @@ export function makeRouter({
                 put(links, key, { ...links.get(key), rtt });
                 const prev = rtts.get(from);
                 if (prev == null) {
-                    rtts.set(from, rtt);
-                    rttvars.set(from, rtt / 2);
+                    putPeer(rtts, from, rtt);
+                    putPeer(rttvars, from, rtt / 2);
                 } else {
                     // Deviation first, against the old mean, as Jacobson/Karels
                     // specifies. `rtts` keeps its 0.8/0.2 weighting: plan() and
                     // rankAt() read it as a cost, and this must not move
                     // routing decisions.
-                    rttvars.set(from, 0.75 * (rttvars.get(from) ?? rtt / 2) + 0.25 * Math.abs(rtt - prev));
-                    rtts.set(from, 0.8 * prev + 0.2 * rtt);
+                    putPeer(rttvars, from, 0.75 * (rttvars.get(from) ?? rtt / 2) + 0.25 * Math.abs(rtt - prev));
+                    putPeer(rtts, from, 0.8 * prev + 0.2 * rtt);
                 }
                 acked(w.waits > 0);
                 clearAck(key);
@@ -1026,9 +1090,21 @@ export function makeRouter({
         const cut = r.cuts?.get(h.s)?.get(pos);
         if (cut !== undefined) return cut;
         // So does a later prefill chunk of a session whose first is still
-        // queued here. It is not counted as another session.
+        // queued here — provided the plan has not expired and its exit still
+        // has a live linked holder.
+        const now = performance.now();
         const prior = planned.get(h.s);
-        if (prior?.pos === pos) return prior.cut;
+        if (prior) {
+            if (now - prior.at >= ASSIGN_TTL_MS) {
+                planned.delete(h.s);
+            } else if (prior.pos === pos) {
+                if (prior.cut <= r.have
+                    && net.next(prior.cut).some((id) => id !== net.id && net.linked(id))) {
+                    return prior.cut;
+                }
+                planned.delete(h.s);
+            }
+        }
 
         // Every position I could stop at and who can pick it up there, e.g.
         // `{ 11: [c], 12: [d], 13: [q, f], 15: [] }`. Walk back from the
@@ -1054,17 +1130,16 @@ export function makeRouter({
         const me = loadOf(net.id);
         const them = ok.map((c) => loadOf(c.who));
         const take = (c) => {
-            planned.set(h.s, { n: c.at - pos, at: performance.now(), pos, cut: c.at });
+            put(planned, h.s, { n: c.at - pos, at: performance.now(), pos, cut: c.at });
             assign(c.who, net.reach(c.who, c.at));
             return c.at;
         };
         // Join the exit the sessions running here from `pos` use, including
         // ones planned and not yet run. Ties go to the further exit.
         const groups = r.groups?.(pos) ?? new Map();
-        for (const x of planned.values()) {
-            if (x.pos === pos && performance.now() - x.at < ASSIGN_TTL_MS) {
-                groups.set(x.cut, (groups.get(x.cut) ?? 0) + 1);
-            }
+        for (const [s, x] of planned) {
+            if (now - x.at >= ASSIGN_TTL_MS) { planned.delete(s); continue; }
+            if (x.pos === pos) groups.set(x.cut, (groups.get(x.cut) ?? 0) + 1);
         }
         // Prefix affinity, as an input to Join rather than a rule beside it, so
         // one place decides where a session goes and it already knows about
@@ -1236,6 +1311,7 @@ export function makeRouter({
                 // spread, so a replay rebuilds caches to the end of the line.
                 // The peer that ran position 0 stamps `entry` for the head.
                 forward({ ...h, pos: r.at,
+                          ...(h.ttl !== undefined && { ttl: undefined }),
                           // ids are dropped at the first hand-off — except
                           // for the MTP head, and below the PLE block, whose
                           // holder recomputes its rows from them.
@@ -1417,8 +1493,12 @@ export function makeRouter({
         if (entry === net.id) {
             runJob(next, null, null);
         } else {
+            const hadPin = routes.has(`${s}|0`);
             pin(s, 0, entry);
-            forward(next, null);
+            if (!forward(next, null, null, null, null, { notify: false })) {
+                if (!hadPin) routes.delete(`${s}|0`);
+                return end();
+            }
         }
         return true;
     }
@@ -1945,8 +2025,8 @@ export function makeRouter({
     }
 
     // A failed rebuild is retried unless it was cancelled or refused for
-    // capacity.
-    const retryable = (e) => !e.busy && !e.cancelled && Array.isArray(e.history);
+    // capacity (except a lapsed adopt lease, which is retried without probing).
+    const retryable = (e) => (!e.busy || e.adopted) && !e.cancelled && Array.isArray(e.history);
 
     // Re-feed the active conversation's whole history under a new session id.
     //
@@ -2003,7 +2083,7 @@ export function makeRouter({
             onChange();
             c.noProbe = false;
         } catch (e) {
-            if (c.shared) c.noProbe = true;
+            if (c.shared) { c.noProbe = true; e.adopted = true; }
             // The chat's history before this turn, for abandon() to restore.
             e.history = ctx.slice(0, ctx.length - ids.length);
             throw e;
@@ -2047,6 +2127,7 @@ export function makeRouter({
             at: performance.now(),
             first: null,          // rebuild()'s wait on the chunk that reopens the loop
             fills: null,          // the prompt's prefill chunks in flight (sendFills())
+            adopted: false,       // the in-flight prompt adopted a prefix lease
             from: 0,              // the history's length at the last send(); an
                                   // `err` below it is late (see deliver())
         };
@@ -2062,7 +2143,7 @@ export function makeRouter({
             return restart(st, ids, c.stale ? 'rewind' : 'resume', null);
         }
         if (c.session == null) newSession(c);
-        send(st, ids, false, { onChunk: st.onChunk });
+        send(st, ids, false, { onChunk: st.onChunk, prompt: true });
     }
 
     // A failed rebuild is retried while the turn's repair budget lasts.
@@ -2070,7 +2151,7 @@ export function makeRouter({
     function restart(st, ids, reason, err) {
         const reopen = (ctx, onChunk) => new Promise((resolve, reject) => {
             st.first = { resolve, reject };
-            send(st, ctx, false, { onChunk, cancellable: true });
+            send(st, ctx, false, { onChunk, cancellable: true, prompt: true });
         });
         settle(st.c, rebuild(ids, st.opts, reason, err, reopen)).catch((e) => {
             if (st.done) return;
@@ -2086,8 +2167,15 @@ export function makeRouter({
     // may feed after it.
     // `rb`: re-sending a token whose verify job was refused (`nospec`), so
     // the peers that ran the verify roll it back.
-    function send(st, ids, rb = false, { onChunk = null, cancellable = false } = {}) {
+    // `prompt`: true when starting or rebuilding a turn's prompt (resets the
+    // per-turn shared-token counters); false for decode token re-sends.
+    function send(st, ids, rb = false, { onChunk = null, cancellable = false, prompt = false } = {}) {
         const c = st.c;
+        if (prompt) {
+            c.shared = 0;
+            c.reused = 0;
+        }
+        st.adopted = false;
         st.s = c.session;
         st.key = c.key;
         st.feeding = ids;
@@ -2119,6 +2207,7 @@ export function makeRouter({
             const skip = adopt * T_MAX;
             c.shared = skip;
             c.reused = 0;
+            st.adopted = skip > 0;
             if (skip === cut) return job(null, adopt);
             const pre = sendFills(c, ids.slice(skip, cut), past + skip, opts,
                                   { onChunk, cancellable, hashes, adopt,
@@ -2129,20 +2218,20 @@ export function makeRouter({
             pre.sent.then(() => (pre.error ? fail(pre.error)
                 : st.fills === pre && !st.done && job(hashes?.[cut / T_MAX] ?? null)), fail);
         };
-        if (!cut) return job();
-        // A continuation turn carries no hashes and cannot adopt, so it takes
-        // the same synchronous path it always did: nothing to await, and an
+        // A continuation turn or sub-chunk prompt carries no hashes and cannot
+        // adopt, so it takes the synchronous path: nothing to await, and an
         // extra turn of the loop here would reorder it against an answer.
-        if (!worthHashing(past, ids)) return chunks(null, 0);
+        if (!worthHashing(past, ids)) return cut ? chunks(null, 0) : job();
         // The stream is registered above, synchronously, so an answer or an
         // `err` that arrives while the probe is out still finds it.
         (async () => {
             const hashes = await promptHashes(ids);
             // st.opts.spec, not opts.spec: that is what the job below will
             // carry, even when this send has speculation off (`nospec`).
-            const adopt = c.noProbe ? 0
+            const adopt = c.noProbe || !cut ? 0
                 : await probePrefix(c, hashes.slice(0, cut / T_MAX), !!st.opts.spec);
             if (st.done || st.s !== c.session) return;
+            if (!cut) return job(hashes[0] ?? null);
             // An adopting prompt carries no hashes: see sendPrompt().
             chunks(adopt ? null : hashes, adopt);
         })().catch((e) => { if (!st.done) failed(st, e); });
@@ -2178,6 +2267,8 @@ export function makeRouter({
         const accepted = toks.slice(0, -1);
         c.history.push(...st.feeding, ...accepted);
         c.parked = false;
+        c.noProbe = false;
+        st.adopted = false;
         st.sent += accepted.length;
         for (const t of accepted) {
             st.queue.push({ token: t, eos: false, fed: true, closed: true, draft: true, trace: [], rt: 0 });
@@ -2238,12 +2329,20 @@ export function makeRouter({
         if (streams.get(st.s) === st) streams.delete(st.s);
         st.early.clear();
 
+        const adopted = st.adopted;
+        st.adopted = false;
         // The chunk reopening the loop failed. rebuild() handles that.
         if (st.first) { st.first.reject(err); st.first = null; return; }
-        // A capacity refusal is thrown to the caller, as in submit(), and the
-        // session is kept. The job was refused, so no loop is running and the
-        // context is still cached.
-        if (err.busy) return finish(st, null, err);
+        // A prompt that adopted a prefix and failed anyway does not probe
+        // again, and rebuilds even on `busy` (a lapsed adopt lease): see submit().
+        if (adopted) {
+            st.c.noProbe = true;
+        } else if (err.busy) {
+            // A capacity refusal is thrown to the caller, as in submit(), and the
+            // session is kept. The job was refused, so no loop is running and the
+            // context is still cached.
+            return finish(st, null, err);
+        }
 
         // Stop everything running under this session. The halt reaches the
         // head this tab knows of. A repair in progress can hand the loop to a

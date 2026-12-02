@@ -8,25 +8,36 @@
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 export const escapeHtml = (s) => s.replace(/[&<>"']/g, (c) => ESC[c]);
 
+function applyEmphasis(s) {
+    return s.replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>')
+        .replace(/__([^_\n]+?)__/g, '<strong>$1</strong>')
+        .replace(/(^|[^*\w])\*([^*\s][^*\n]*?)\*(?![*\w])/g, '$1<em>$2</em>')
+        .replace(/(^|[^_\w])_([^_\s][^_\n]*?)_(?![_\w])/g, '$1<em>$2</em>')
+        .replace(/~~([^~\n]+?)~~/g, '<del>$1</del>');
+}
+
 // Inline markup on one already-escaped line. Code spans are cut out first so
-// nothing inside them is formatted.
+// nothing inside them is formatted; valid links are stashed next so emphasis
+// regexes cannot corrupt characters like __ or ** inside href="...".
 function inline(text) {
     const codes = [];
     let s = text.replace(/`([^`\n]+)`/g, (_, c) => {
         codes.push(c);
         return `\u0000${codes.length - 1}\u0000`;
     });
+    const links = [];
     s = s.replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (m, label, url) => {
-        // `url` is escaped already; &amp; is the only entity a URL needs.
-        const raw = url.replace(/&amp;/g, '&');
+        const cleanUrl = url.replace(/\u0000(\d+)\u0000/g, (_, i) => `\`${codes[i]}\``);
+        // `cleanUrl` is escaped already; &amp; is the only entity a URL needs.
+        const raw = cleanUrl.replace(/&amp;/g, '&');
         if (!/^(https?:|mailto:)/i.test(raw)) return m;
-        return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+        const formattedLabel = applyEmphasis(label)
+            .replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[i]}</code>`);
+        links.push(`<a href="${cleanUrl}" target="_blank" rel="noopener noreferrer">${formattedLabel}</a>`);
+        return `\u0001${links.length - 1}\u0001`;
     });
-    s = s.replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>')
-        .replace(/__([^_\n]+?)__/g, '<strong>$1</strong>')
-        .replace(/(^|[^*\w])\*([^*\s][^*\n]*?)\*(?![*\w])/g, '$1<em>$2</em>')
-        .replace(/(^|[^_\w])_([^_\s][^_\n]*?)_(?![_\w])/g, '$1<em>$2</em>')
-        .replace(/~~([^~\n]+?)~~/g, '<del>$1</del>');
+    s = applyEmphasis(s);
+    s = s.replace(/\u0001(\d+)\u0001/g, (_, i) => links[i]);
     return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[i]}</code>`);
 }
 
@@ -38,13 +49,30 @@ const tableRow = (l) => /^ *\|.*\| *$/.test(l);
 const tableSep = (l) => /^ *\|( *:?-+:? *\|)+ *$/.test(l);
 const cells = (l) => l.trim().replace(/^\||\|$/g, '').split('|').map((c) => inline(c.trim()));
 
-// Markdown to an HTML string.
-export function renderMarkdown(src) {
-    const lines = escapeHtml(String(src ?? '')).replace(/\r\n?/g, '\n').split('\n');
+// Markdown to top-level HTML blocks, each with line/offset bounds and a
+// `stable` flag indicating whether the block is permanently closed (cannot be
+// modified by any future text appended during streaming).
+export function renderMarkdownBlocks(src) {
+    const raw = String(src ?? '');
+    const lineStarts = [0];
+    for (const m of raw.matchAll(/\r\n?|\n/g)) lineStarts.push(m.index + m[0].length);
+    const lines = escapeHtml(raw).replace(/\r\n?/g, '\n').split('\n');
     const out = [];
     let para = [];
-    const flush = () => {
-        if (para.length) out.push(`<p>${para.map(inline).join('<br>')}</p>`);
+    let paraStart = 0;
+    const push = (html, startLine, endLine, selfClosing = false) => {
+        out.push({
+            html,
+            startLine,
+            endLine,
+            startOffset: lineStarts[startLine] ?? raw.length,
+            endOffset: lineStarts[endLine] ?? raw.length,
+            selfClosing,
+            stable: false,
+        });
+    };
+    const flush = (endLine) => {
+        if (para.length) push(`<p>${para.map(inline).join('<br>')}</p>`, paraStart, endLine, false);
         para = [];
     };
 
@@ -53,51 +81,83 @@ export function renderMarkdown(src) {
 
         const f = fence(line);
         if (f) {
-            flush();
+            flush(i);
+            const start = i;
             const lang = f[2].trim().split(/\s/)[0];
             const body = [];
             for (i++; i < lines.length && !new RegExp(`^ {0,3}${f[1]}\\s*$`).test(lines[i]); i++) body.push(lines[i]);
+            const closed = i < lines.length;
             const cls = /^[\w+#-]+$/.test(lang) ? ` class="language-${lang}"` : '';
-            out.push(`<pre><code${cls}>${body.join('\n')}</code></pre>`);
+            push(`<pre><code${cls}>${body.join('\n')}</code></pre>`, start, closed ? i + 1 : lines.length, closed);
             continue;
         }
-        if (!line.trim()) { flush(); continue; }
-        if (isRule(line)) { flush(); out.push('<hr>'); continue; }
+        if (!line.trim()) { flush(i); continue; }
+        if (isRule(line)) { flush(i); push('<hr>', i, i + 1, true); continue; }
 
         const h = heading(line);
-        if (h) { flush(); out.push(`<h${h[1].length}>${inline(h[2])}</h${h[1].length}>`); continue; }
+        if (h) { flush(i); push(`<h${h[1].length}>${inline(h[2])}</h${h[1].length}>`, i, i + 1, true); continue; }
 
         if (/^ {0,3}&gt; ?/.test(line)) {
-            flush();
+            flush(i);
+            const start = i;
             const quote = [];
             for (; i < lines.length && /^ {0,3}&gt; ?/.test(lines[i]); i++) quote.push(lines[i].replace(/^ {0,3}&gt; ?/, ''));
             i--;
-            out.push(`<blockquote>${renderMarkdownEscaped(quote)}</blockquote>`);
+            push(`<blockquote>${renderMarkdownEscaped(quote)}</blockquote>`, start, i + 1, false);
             continue;
         }
 
         if (tableRow(line) && i + 1 < lines.length && tableSep(lines[i + 1])) {
-            flush();
+            flush(i);
+            const start = i;
             const head = cells(line);
             const rows = [];
             for (i += 2; i < lines.length && tableRow(lines[i]); i++) rows.push(cells(lines[i]));
             i--;
-            out.push(`<table><thead><tr>${head.map((c) => `<th>${c}</th>`).join('')}</tr></thead><tbody>` +
-                rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`).join('') + '</tbody></table>');
+            push(`<table><thead><tr>${head.map((c) => `<th>${c}</th>`).join('')}</tr></thead><tbody>` +
+                rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`).join('') + '</tbody></table>',
+                start, i + 1, false);
             continue;
         }
 
         const b = bullet(line);
         if (b) {
-            flush();
-            i = list(lines, i, out);
+            flush(i);
+            const start = i;
+            const listOut = [];
+            i = list(lines, i, listOut);
+            for (const html of listOut) push(html, start, i + 1, false);
             continue;
         }
 
+        if (!para.length) paraStart = i;
         para.push(line.trim());
     }
-    flush();
-    return out.join('');
+    flush(lines.length);
+
+    // A line strictly before the final EOF line is terminated by a newline and
+    // can never be altered by appending more characters. A block is permanently
+    // closed once either (a) it is self-closing (heading, rule, closed fence)
+    // and newline-terminated, (b) a newline-terminated blank line follows it,
+    // or (c) a newline-terminated self-closing block follows it.
+    let lastTerminatedBlank = -1;
+    for (let i = lines.length - 2; i >= 0; i--) {
+        if (!lines[i].trim()) { lastTerminatedBlank = i; break; }
+    }
+    let hasTerminatedSelfClosingAfter = false;
+    for (let k = out.length - 1; k >= 0; k--) {
+        const b = out[k];
+        const selfDone = b.selfClosing && b.endLine < lines.length;
+        b.stable = selfDone || lastTerminatedBlank >= b.endLine || hasTerminatedSelfClosingAfter;
+        if (selfDone) hasTerminatedSelfClosingAfter = true;
+    }
+
+    return out;
+}
+
+// Markdown to an HTML string.
+export function renderMarkdown(src) {
+    return renderMarkdownBlocks(src).map((b) => b.html).join('');
 }
 
 // Lines that are already escaped (a blockquote's body).

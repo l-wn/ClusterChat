@@ -10,10 +10,10 @@ export default {
     // The config is long, so connect's screen shows how to write it:
     // `setup opencode --write` merges it into ./opencode.json (bin.js).
     brief: ({ run }) => run('setup opencode --write'),
-    setup: (url, info) => JSON.stringify(config(url, info), null, 2),
+    setup: (url, info, token = null) => JSON.stringify(config(url, info, token), null, 2),
 };
 
-function config(url, info) {
+function config(url, info, token = null) {
     return {
         $schema: 'https://opencode.ai/config.json',
         model: `clusterchat/${info.id}`,
@@ -21,7 +21,7 @@ function config(url, info) {
             clusterchat: {
                 npm: '@ai-sdk/openai-compatible',
                 name: 'ClusterChat',
-                options: { baseURL: `${url}/v1` },
+                options: { baseURL: `${url}/v1`, ...(token ? { apiKey: token } : {}) },
                 models: { [info.id]: { name: info.model, limit: { context: info.ctx, output: Math.min(4096, Math.floor(info.ctx / 4)) } } },
             },
         },
@@ -33,8 +33,8 @@ function config(url, info) {
 // in it. The cluster becomes the default model only if the file names none.
 // Returns { json, created, setModel }, or null when the text is not plain
 // JSON (opencode also reads JSONC), which is then left for a person to edit.
-export function mergeConfig(text, url, info) {
-    const fresh = config(url, info);
+export function mergeConfig(text, url, info, token = null) {
+    const fresh = config(url, info, token);
     if (text == null) return { json: fresh, created: true, setModel: true };
     let cur;
     try { cur = JSON.parse(text); } catch { return null; }
@@ -46,4 +46,4 @@ export function mergeConfig(text, url, info) {
     return { json, created: false, setModel };
 }
 
-export const providerSnippet = (url, info) => JSON.stringify({ clusterchat: config(url, info).provider.clusterchat }, null, 2);
+export const providerSnippet = (url, info, token = null) => JSON.stringify({ clusterchat: config(url, info, token).provider.clusterchat }, null, 2);

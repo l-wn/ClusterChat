@@ -15,8 +15,10 @@
 // checkpoints hand boundary rows rowWidth() wide, position-0 jobs carry
 // `plePrev` and keep their ids through the PLE block's holder (route.js) —
 // rows a version-3 peer would mis-split, and jobs it would strip the ids
-// from before the PLE block could hash them.
-export const PROTOCOL = 4;
+// from before the PLE block could hash them. 5: attn_av_gqa uses a 16-way
+// cooperative reduction whose summation order differs from version 4, and
+// PLE checkpoints replay rc.pleRing on speculative rejection.
+export const PROTOCOL = 5;
 
 // --- The position line ---
 
@@ -62,9 +64,10 @@ export const MAX_CTX = CONTEXTS.at(-1);
 // a length in CONTEXTS and to the model's `nPos`, so it is always one the
 // rope table and every peer agree on.
 export function runnerCtx(asked, mesh, nPos = Infinity) {
+    const maxPos = nPos > 0 ? nPos : Infinity;
     const want = Math.floor(asked ?? mesh ?? DEFAULT_CTX);
-    const cap = Math.min(Number.isFinite(want) ? want : DEFAULT_CTX, nPos > 0 ? nPos : Infinity);
-    return CONTEXTS.filter((n) => n <= cap).at(-1) ?? Math.min(CONTEXTS[0], nPos);
+    const cap = Math.min(Number.isFinite(want) ? want : DEFAULT_CTX, maxPos);
+    return CONTEXTS.filter((n) => n <= cap).at(-1) ?? Math.min(CONTEXTS[0], maxPos);
 }
 
 // Full-context KV caches a runner's page pool is sized for at the default
@@ -249,6 +252,10 @@ export const costDims = (m) => ({
     hc: m.hc ? { count: m.hc.count, lowrank: m.hc.lowrank } : undefined,
     // The PLE section, for pleRingBytes() on its one layer.
     ple: m.ple,
+    // Qwen2 projection biases, for formulaWeightBytes().
+    attn_bias: m.attn_bias ?? m.attnBias,
+    // The MTP draft head, for mtpBytes().
+    mtp: m.mtp,
     // For endBytes(): the embedding and LM head tables.
     vocab:        m.vocab,
     tied_lm_head: m.tied_lm_head,
@@ -424,10 +431,11 @@ export const SPEC_COLS = 8;
 // (model.js makeReplayLayer): the recurrent state and conv rings as they were
 // before a verify job, and that job's per-token inputs, enough to re-run its
 // first k tokens after a rejection.
-export function replayLayerBytes(d, cols = SPEC_COLS) {
+export function replayLayerBytes(d, cols = SPEC_COLS, ple = false) {
     if (!d.linear) return 0;
     const { nV, keyDim, valueDim } = d.linear;
-    return recurrentStateBytes(d) + cols * (keyDim * 2 + valueDim + nV * 2) * 4;
+    const base = recurrentStateBytes(d) + cols * (keyDim * 2 + valueDim + nV * 2) * 4;
+    return ple && d.ple ? base + pleRingBytes(d) + cols * rowWidth(d) * 4 : base;
 }
 
 // Everything one held block costs on the GPU: its weights, plus its share of
@@ -448,10 +456,11 @@ export function blockBytes(d, { nMax = DEFAULT_CTX, slots = SLOTS, sessions = SE
     // both a position-addressed cache and per-session state.
     const stateBytes = (k, i = null) => {
         if (k === 'linear_attention') {
-            // The PLE layer's conv ring rides on its recurrent state.
-            const ring = i != null && d.ple?.layer === i ? pleRingBytes(d) : 0;
+            // The PLE layer's conv ring rides on its recurrent state and its replay slot.
+            const ple = i != null && d.ple?.layer === i;
+            const ring = ple ? pleRingBytes(d) : 0;
             return (recurrentStateBytes(d) + ring) * (sessions + snaps)
-                + replayLayerBytes(d) * spec;
+                + replayLayerBytes(d, SPEC_COLS, ple) * spec;
         }
         const kv = kvRowBytes(d) * nMax * 2 * slots;
         if (k === 'indexed_attention')
@@ -566,12 +575,13 @@ export function endBytes(d, end) {
 // claims it: without its experts file, plus K slots of expert cache (the
 // share engine.js #capacity reserves per block). Dense models are unchanged.
 export function positionBytes(manifest, { nMax, sessions, snaps, offload = false } = {}) {
-    if (!storedBytes(manifest)) return null;
-    const d = { ...costDims(manifest), n_pos: manifest.n_pos };
-    const opts = { nMax, ...(sessions && { sessions }), ...(snaps && { snaps }) };
-    const slots = offload && d.moe ? expertCacheBytes(d, 1) * d.moe.K / d.moe.nExp : 0;
-    const block = (i) => (slots && d.moe.layers.has(i)
-        ? offloadBlockBytes(d, { ...opts, index: i }) + slots : blockBytes(d, { ...opts, index: i }));
+    const d = costDims(manifest);
+    if (!d.stored) return null;
+    d.n_pos = manifest.n_pos;
+    const opts = { nMax, ...(sessions && { sessions, slots: poolSlots(sessions) }), ...(snaps && { snaps }) };
+    const cachePer = offload && d.moe ? expertCacheBytes(d, 1) * d.moe.K / d.moe.nExp : 0;
+    const block = (i) => (cachePer && d.moe.layers.has(i)
+        ? offloadBlockBytes(d, { ...opts, index: i }) + cachePer : blockBytes(d, { ...opts, index: i }));
     return [endBytes(d, 'embed'),
         ...Array.from({ length: d.n_layer }, (_, i) => block(i)),
         endBytes(d, 'head') + mtpBytes(d, opts)];
@@ -599,6 +609,16 @@ export const DEFAULT_BYTES = 1.5 * 2 ** 30;
 // How many blocks fit in `bytes`, rounded down. 0 when one block does not fit.
 export function budgetBlocks(d, L, bytes = DEFAULT_BYTES, opts) {
     return Math.min(L, Math.floor(bytes / blockBytes(d, opts)));
+}
+
+// How many of `N` positions fit in `vram` bytes given a budget.js claimCost()
+// result. Caps at `N - 1` when `vram` covers `fixed + N * per` but falls short
+// of the whole-model price `cost.whole` (both end tables on an untied model).
+// Lives here so serve-client.js (main thread) and engine.js (worker) share one
+// rule without pulling the model layer onto the main thread.
+export function claimPositions(cost, vram, N) {
+    const n = Math.max(0, Math.min(Math.floor((vram - cost.fixed) / cost.per) || 0, N));
+    return n === N && cost.whole != null && vram < cost.whole ? Math.max(0, N - 1) : n;
 }
 
 // The minimum range in blocks, rounded up. At least one: if every block of a
@@ -646,8 +666,11 @@ export function depths(peers, L) {
     const diff = new Int32Array(L + 1);
     for (const p of peers) {
         if (!holding(p)) continue;
-        diff[Math.max(0, p.lo)]++;
-        diff[Math.min(L, p.hi)]--;
+        const lo = Math.min(L, Math.max(0, Math.floor(p.lo)));
+        const hi = Math.min(L, Math.max(0, Math.floor(p.hi)));
+        if (hi <= lo) continue;
+        diff[lo]++;
+        diff[hi]--;
     }
     const d = new Int32Array(L);
     let run = 0;

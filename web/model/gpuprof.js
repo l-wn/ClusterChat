@@ -98,7 +98,7 @@ export function makeGpuProf(device, level) {
                 return {
                     prof: self,
                     setPipeline: (p) => real.setPipeline(p),
-                    setBindGroup: (i, g) => real.setBindGroup(i, g),
+                    setBindGroup: (i, g, ...r) => real.setBindGroup(i, g, ...r),
                     dispatchWorkgroups: (x, y, z) => real.dispatchWorkgroups(x, y, z),
                     end: () => real.end(),
                 };
@@ -114,7 +114,7 @@ export function makeGpuProf(device, level) {
                     cur = encoder.beginComputePass({ label, timestampWrites: writes() });
                     cur.setPipeline(p);
                 },
-                setBindGroup(i, g) { cur.setBindGroup(i, g); },
+                setBindGroup(i, g, ...r) { cur.setBindGroup(i, g, ...r); },
                 dispatchWorkgroups(x, y, z) { cur.dispatchWorkgroups(x, y, z); cur.end(); cur = null; },
                 end() { cur?.end(); cur = null; },
             };
@@ -138,10 +138,10 @@ export function makeGpuProf(device, level) {
         },
 
         collect() {
-            const t = new BigInt64Array(used);
+            const t = new BigUint64Array(used);
             for (let c = 0; c < chunks.length; c++) {
                 const n = Math.min(QUERIES, used - c * QUERIES);
-                t.set(new BigInt64Array(chunks[c].map.getMappedRange(0, n * 8).slice(0)), c * QUERIES);
+                t.set(new BigUint64Array(chunks[c].map.getMappedRange(0, n * 8).slice(0)), c * QUERIES);
                 chunks[c].map.unmap();
             }
             const pool = pools.get(device);

@@ -31,8 +31,8 @@ const eq = (name, got, want) => ok(name, JSON.stringify(got) === JSON.stringify(
 globalThis.location = { origin: 'http://localhost:8000' };
 globalThis.WebSocket = class { addEventListener() {} send() {} close() {} readyState = 1; };
 
-const { Mesh, hasTurn, pack, unpack, fragment, reassemble, wireLimit,
-        FRAG_HEAD, WIRE_DEFAULT, MAX_MESSAGE, bucket,
+const { Mesh, hasTurn, relayOnlySdp, pack, unpack, fragment, reassemble, wireLimit,
+        FRAG_HEAD, WIRE_DEFAULT, MAX_MESSAGE, MIN_FRAG_BODY, MAX_FRAGMENTS, bucket,
         SEND_HIGH_WATER, SEND_CEILING } = await import('../web/net.js');
 
 // --- Framing and fragmentation ---
@@ -627,7 +627,10 @@ console.log('\nMesh.ready: retries a failed or hung first connect, never gives u
         const reclaim = m.ws.sent.find((x) => x.type === 'capacity');
         eq('and reclaims the blocks it already holds', reclaim,
             { type: 'capacity', cap: 9, lo: 0, hi: 9 });
-        ok('re-announcing readiness too',
+        ok('does not re-announce readiness before assign confirms the reclaim',
+            !m.ws.sent.some((x) => x.type === 'ready'));
+        m.ws.emit('message', { data: JSON.stringify({ type: 'assign', lo: 0, hi: 9 }) });
+        ok('re-announcing readiness once assign confirms it',
             m.ws.sent.some((x) => x.type === 'ready'));
         ok('online again', m.online === true);
         m.stop();
@@ -850,6 +853,7 @@ console.log('\nMesh.ready: retries a failed or hung first connect, never gives u
         const p = m.claim(10);
         m.ws.emit('message', { data: JSON.stringify({ type: 'assign', lo: 5, hi: 15 }) });
         await p;
+        m.announceReady();
 
         // Unlike claim(), grow() awaits nothing. The server accepts a widening
         // request from a ready peer and sends no reply.
@@ -1013,10 +1017,12 @@ console.log('\nMesh.ready: retries a failed or hung first connect, never gives u
             m.ws.emit('close', { code: 1006 });
             await new Promise((r) => setTimeout(r, 1200));
             ok('it reconnects', m.ws !== first);
-            m.links.get(1).ch.readyState = 'connecting';
             m.ws.emit('message', { data: JSON.stringify({ ...TEN, id: 99, peers }) });
+            eq('stale links from before the reconnect are closed and cleared', m.links.size, 0);
             eq('it claims its range back at once', m.ws.sent.filter((x) => x.type === 'capacity').length, 1);
+            m.ws.emit('message', { data: JSON.stringify({ type: 'assign', lo: 3, hi: 6 }) });
             eq('but re-announces nothing until the link to the hub is open again', told(m), []);
+            m.links.set(1, { pc: {}, ch: { readyState: 'connecting' } });
             linkOpens(m, 1, peers);
             eq('and then the holding and readiness, as before', told(m), ['have 4', 'ready']);
             m.stop();
@@ -1042,6 +1048,7 @@ console.log('\nMesh.ready: retries a failed or hung first connect, never gives u
             m.ws.emit('message', { data: JSON.stringify({ ...TEN, id: 99, peers: [] }) });
             eq('it claims the grown range back',
                 m.ws.sent.find((x) => x.type === 'capacity'), { type: 'capacity', cap: 10, lo: 0, hi: 10 });
+            m.ws.emit('message', { data: JSON.stringify({ type: 'assign', lo: 0, hi: 10 }) });
             eq('and re-states all of it as held', told(m), ['have 10', 'ready']);
             m.stop();
         }
@@ -1383,7 +1390,26 @@ console.log('\nsignal-server: have, the holding inside the claim');
     eq('and shrinking a full range changes nothing',
         k.msgs.filter((m) => m.type === 'roster').length, 0);
 
-    g.close(); h.close(); k.close();
+    // Non-integer `have` values must be ignored so they cannot corrupt `depths()`
+    // or promote a fractional `hi`/`cap` via `shrink`.
+    const f = connect();
+    const wf = await f.next((m) => m.type === 'welcome');
+    f.send({ type: 'capacity', cap: 10, lo: 0, hi: 10 });
+    await f.next(isAssign);
+    f.msgs.length = 0;
+    for (const badHave of [5.5, '5.5', null, true, NaN, Infinity]) {
+        f.send({ type: 'have', have: badHave });
+    }
+    f.send({ type: 'shrink' });
+    await new Promise((r) => setTimeout(r, 200));
+    eq('non-integer have values are ignored and cannot shrink to a fraction',
+        f.msgs.filter((m) => m.type === 'roster').length, 0);
+    f.send({ type: 'have', have: 4 });
+    const fis = (m) => m.peers.find((p) => p.id === wf.id);
+    eq('a subsequent integer have still works cleanly',
+        fis(await f.next((m) => m.type === 'roster' && fis(m)?.have === 4)).have, 4);
+
+    g.close(); h.close(); k.close(); f.close();
 }
 
 console.log('\nsignal-server: grow, a claim widening in either direction');
@@ -1853,6 +1879,16 @@ console.log('\nsignal-server: people chatting');
     const t = (await openRoom(newSecret())).joinToken;
     const priv = connect(t);
     eq('a private mesh has no limit on people', (await priv.next((m) => m.type === 'welcome')).maxPeople, null);
+    const enteredPriv = await enter(priv);
+    eq('entering a private mesh succeeds and reports an accurate people count',
+        [enteredPriv.ok, enteredPriv.people, enteredPriv.maxPeople], [true, 1, null]);
+    ok('chatting in a private mesh works', (await ask(priv)).ok === true);
+    priv.send({ type: 'chat-end' });
+    // Wait past PEOPLE_IDLE_MS (400 ms): private rooms must never emit idle evictions.
+    await sleep(600);
+    eq('a private mesh never sends idle eviction notices',
+        priv.msgs.filter((m) => m.type === 'idle').length, 0);
+    eq('and keeps the peer counted after idleMs elapses', (await enter(priv)).people, 1);
     for (const p of [b, c, d, e, priv]) p.close();
     await sleep(150);
 }
@@ -1971,6 +2007,48 @@ console.log('\nsignal-server: the model a private cluster runs');
     eq('a model the server does not offer is refused', await unknown.closed, 4003);
     const odd = connect((await openRoom(newSecret())).joinToken, { model: { id: 'test-small' } });
     eq('and so is a model that is not a string', await odd.closed, 4003);
+    await sleep(150);
+}
+
+console.log('\nsignal-server: crash-vector hardening');
+{
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    // 1. Oversized frame (> 64 KiB maxPayload) must not crash the server.
+    {
+        const ws = new WS('ws://localhost:8099');
+        const code = await new Promise((resolve) => {
+            ws.on('open', () => ws.send('x'.repeat(70 * 1024)));
+            ws.on('error', () => {});
+            ws.on('close', (c) => resolve(c));
+        });
+        ok('an oversized frame closes the client without crashing the server', code === 1009 || code === 1006, String(code));
+    }
+
+    // 2. Oversized non-integer protocol version must not throw RangeError on ws.close().
+    {
+        const ws = new WS('ws://localhost:8099');
+        const res = await new Promise((resolve) => {
+            ws.on('open', () => ws.send(JSON.stringify({ type: 'join', v: 'x'.repeat(200), room: null })));
+            ws.on('error', () => {});
+            ws.on('close', (code, reason) => resolve({ code, reason: reason.toString('utf8') }));
+        });
+        ok('an oversized protocol version closes cleanly with <= 123-byte reason',
+            res.code === 4001 && Buffer.byteLength(res.reason, 'utf8') <= 123 && res.reason.includes('invalid'),
+            JSON.stringify(res));
+    }
+
+    // 3. Malformed model refs matching isModelRef must be refused cleanly, not throw.
+    for (const badModel of ['hf:bad', 'raw:http://[']) {
+        const p = connect((await openRoom(newSecret())).joinToken, { model: badModel });
+        eq(`malformed model ref "${badModel}" closes with CLOSE_MODEL`, await p.closed, 4003);
+    }
+
+    // Confirm the server is still healthy after all three attack vectors.
+    const probe = connect((await openRoom(newSecret())).joinToken);
+    const wp = await probe.next((m) => m.type === 'welcome');
+    ok('server stays alive and serves new joins after malformed frames', wp.private === true);
+    probe.close();
     await sleep(150);
 }
 
@@ -2359,6 +2437,652 @@ console.log('\na private link with no model runs the checkpoint the server runs'
             /is not the checkpoint this server runs/.test(out), '');
     } finally {
         proc.kill('SIGKILL');
+    }
+}
+
+console.log('\nsignal-server: remote manifest timeout and Cloudflare TURN refresh deduplication');
+{
+    const { spawn } = await import('node:child_process');
+    const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { pathToFileURL } = await import('node:url');
+
+    const dir = mkdtempSync(join(tmpdir(), 'clusterchat-cf-'));
+    const preload = join(dir, 'fetch-stub.mjs');
+    // Stub fetch before signal-server.js imports: verifies AbortSignal on both
+    // remote manifest.json and Cloudflare TURN calls, and delays TURN minting
+    // so concurrent joins prove single-flight deduplication.
+    writeFileSync(preload, `
+        let turnCalls = 0;
+        let manifestSignal = false;
+        let turnSignal = false;
+        globalThis.fetch = async (url, init = {}) => {
+            const s = String(url);
+            if (s.endsWith('/manifest.json')) {
+                manifestSignal = init.signal instanceof AbortSignal;
+                return {
+                    ok: true, status: 200,
+                    json: async () => ({ model: 'remote-test', n_layer: 4, hidden: 256, n_head: 4,
+                        n_kv_head: 2, head_dim: 64, ffn: 512, vocab: 1000, n_pos: 4096, dtype: 'f16' }),
+                };
+            }
+            if (s.includes('rtc.live.cloudflare.com')) {
+                turnCalls++;
+                turnSignal = init.signal instanceof AbortSignal;
+                console.log('TEST_STATS ' + JSON.stringify({ turnCalls, manifestSignal, turnSignal }));
+                await new Promise((r) => setTimeout(r, 120));
+                return {
+                    ok: true, status: 200,
+                    json: async () => ({ iceServers: [{ urls: 'turn:cf.example:3478', username: 'u', credential: 'p' }] }),
+                };
+            }
+            return { ok: false, status: 404, text: async () => '' };
+        };
+    `);
+
+    const port = 8102;
+    const env = { ...process.env, PORT: String(port), WEIGHTS_URL: 'https://weights.test/m',
+                  TURN_KEY_ID: 'k1', TURN_API_TOKEN: 't1', MIN_BLOCKS: '1' };
+    delete env.TURN_SECRET;
+    delete env.TURN_URLS;
+    delete env.N_LAYER;
+    delete env.MANIFEST;
+    delete env.CHECKPOINT;
+    const proc = spawn('node', ['--import', pathToFileURL(preload).href, 'signal-server.js'], {
+        cwd: new URL('..', import.meta.url).pathname,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    proc.stdout.on('data', (d) => { out += d; });
+    proc.stderr.on('data', (d) => { out += d; });
+    try {
+        for (let i = 0; i < 100 && !/signaling on/.test(out); i++) {
+            await new Promise((r) => setTimeout(r, 50));
+        }
+        const joinOnce = () => new Promise((resolve, reject) => {
+            const ws = new WS(`ws://localhost:${port}`);
+            const t = setTimeout(() => { ws.close(); reject(new Error('no welcome')); }, 3000);
+            ws.on('open', () => ws.send(JSON.stringify({ type: 'join', v: PROTOCOL, room: null })));
+            ws.on('message', (d) => {
+                const m = JSON.parse(d);
+                if (m.type !== 'welcome') return;
+                clearTimeout(t); ws.close(); resolve(m);
+            });
+            ws.on('error', reject);
+        });
+        const welcomes = await Promise.all(Array.from({ length: 5 }, joinOnce));
+        const statsLines = out.split('\n').filter((l) => l.startsWith('TEST_STATS '))
+            .map((l) => JSON.parse(l.slice('TEST_STATS '.length)));
+        const last = statsLines.at(-1);
+        eq('all 5 concurrent joins receive the minted Cloudflare TURN server',
+            welcomes.every((w) => w.ice.some((s) => s.urls === 'turn:cf.example:3478')), true);
+        eq('concurrent joins coalesce into a single Cloudflare TURN API request',
+            statsLines.length, 1);
+        ok('readManifest() passes an AbortSignal timeout to fetch()', last?.manifestSignal === true, JSON.stringify(last));
+        ok('iceServers() passes an AbortSignal timeout to fetch()', last?.turnSignal === true, JSON.stringify(last));
+    } finally {
+        proc.kill('SIGKILL');
+        rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+console.log('\nsignal-server: aborted slow brought-model joins do not leak rooms or exhaust MAX_ROOMS');
+{
+    const { spawn } = await import('node:child_process');
+    const { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
+    const http = await import('node:http');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { buildFixtures } = await import('./hf-fixture.mjs');
+    const { openModelRef } = await import('../signal-models.js');
+
+    const dir = mkdtempSync(join(tmpdir(), 'clusterchat-orphan-'));
+    const dirs = buildFixtures(join(dir, 'weights'));
+    writeFileSync(join(dirs.llama, 'tokenizer.json'), JSON.stringify({
+        model: { type: 'BPE', vocab: { a: 0 }, merges: [] }, pre_tokenizer: { type: 'ByteLevel' },
+    }));
+    mkdirSync(join(dir, 'weights', 'global'), { recursive: true });
+    writeFileSync(join(dir, 'weights', 'global', 'manifest.json'), JSON.stringify({
+        model: 'test-global', n_layer: 4, hidden: 256, n_head: 4, n_kv_head: 2,
+        head_dim: 64, ffn: 512, vocab: 1000, n_pos: 4096, dtype: 'f16',
+    }));
+    writeFileSync(join(dir, 'checkpoint.json'), JSON.stringify({ url: '/weights/global' }));
+
+    const localSrc = await openModelRef('raw:/weights/llama:q8', { root: dir });
+    const fp = /@([0-9a-f]{16}):q8$/.exec(localSrc.ref)[1];
+
+    // Serve the checkpoint over HTTP with a 250ms delay on config.json so clients
+    // can close cleanly while `await modelFor(m.model)` is still in flight.
+    let releaseConfig;
+    const configRequested = new Promise((resolve) => { releaseConfig = resolve; });
+    const srv = http.createServer((req, res) => {
+        const rel = (req.url ?? '').replace(/^\/m\//, '');
+        const file = join(dirs.llama, rel);
+        let data;
+        try { data = readFileSync(file); } catch { res.writeHead(404); res.end(); return; }
+        const respond = () => {
+            const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '');
+            if (range) {
+                const from = Number(range[1]), to = Math.min(Number(range[2]), data.byteLength - 1);
+                res.writeHead(206, {
+                    'content-range': `bytes ${from}-${to}/${data.byteLength}`,
+                    'content-length': to - from + 1,
+                });
+                res.end(data.subarray(from, to + 1));
+                return;
+            }
+            res.writeHead(200, { 'content-length': data.byteLength });
+            res.end(data);
+        };
+        if (rel === 'config.json') {
+            releaseConfig();
+            setTimeout(respond, 250);
+        } else {
+            respond();
+        }
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const stubPort = srv.address().port;
+    const slowRef = `raw:http://127.0.0.1:${stubPort}/m@${fp}:q8`;
+
+    const port = 8103;
+    const env = {
+        ...process.env,
+        PORT: String(port),
+        CHECKPOINT: join(dir, 'checkpoint.json'),
+        MAX_ROOMS: '2',
+        MODEL_SOURCES: 'raw',
+        MODEL_ORIGINS: `http://127.0.0.1:${stubPort}`,
+    };
+    delete env.WEIGHTS_URL;
+    delete env.N_LAYER;
+    delete env.MANIFEST;
+    const proc = spawn('node', ['signal-server.js'], {
+        cwd: new URL('..', import.meta.url).pathname,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    proc.stdout.on('data', (d) => { out += d; });
+    proc.stderr.on('data', (d) => { out += d; });
+    try {
+        for (let i = 0; i < 100 && !/signaling on/.test(out); i++) {
+            await new Promise((r) => setTimeout(r, 50));
+        }
+
+        // Open 3 private joins (> MAX_ROOMS=2) against the slow brought model,
+        // wait until the server starts fetching config.json, then close all 3
+        // sockets before the fetch completes.
+        const sockets = [];
+        for (let i = 0; i < 3; i++) {
+            const token = (await openRoom(newSecret(), { model: slowRef })).joinToken;
+            const ws = new WS(`ws://localhost:${port}`);
+            ws.on('error', () => {});
+            await new Promise((resolve) => ws.on('open', resolve));
+            ws.send(JSON.stringify({ type: 'join', v: PROTOCOL, room: token, model: slowRef }));
+            sockets.push(ws);
+        }
+        await configRequested;
+        await Promise.all(sockets.map((ws) => new Promise((resolve) => {
+            ws.on('close', resolve);
+            ws.terminate();
+        })));
+        // Let the delayed config.json response and BROUGHT.get() finish settling.
+        await new Promise((r) => setTimeout(r, 450));
+
+        // On unfixed code, the aborted joins permanently leaked MAX_ROOMS=2 empty
+        // rooms, causing this fresh private join to fail with CLOSE_FULL (4002).
+        const freshToken = (await openRoom(newSecret())).joinToken;
+        const result = await new Promise((resolve) => {
+            const ws = new WS(`ws://localhost:${port}`);
+            const t = setTimeout(() => { ws.close(); resolve({ timeout: true }); }, 3000);
+            ws.on('open', () => ws.send(JSON.stringify({ type: 'join', v: PROTOCOL, room: freshToken })));
+            ws.on('message', (d) => {
+                const m = JSON.parse(d);
+                if (m.type !== 'welcome') return;
+                clearTimeout(t); ws.close(); resolve({ welcome: m });
+            });
+            ws.on('close', (code) => { clearTimeout(t); resolve({ code }); });
+            ws.on('error', () => {});
+        });
+        ok('fresh private join succeeds after aborted slow brought-model joins',
+            result.welcome?.private === true, JSON.stringify(result));
+        eq('aborted joins never opened any leaked room',
+            out.split('\n').filter((l) => l.includes('opened, model')).length, 1);
+    } finally {
+        proc.kill('SIGKILL');
+        await new Promise((r) => srv.close(r));
+        rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+console.log('\nsignal-server: listen conflict exits non-zero');
+{
+    const { spawn } = await import('node:child_process');
+    const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+    const net = await import('node:net');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+
+    const dir = mkdtempSync(join(tmpdir(), 'clusterchat-bind-'));
+    mkdirSync(join(dir, 'weights', 'global'), { recursive: true });
+    writeFileSync(join(dir, 'weights', 'global', 'manifest.json'), JSON.stringify({
+        model: 'test-global', n_layer: 4, hidden: 256, n_head: 4, n_kv_head: 2,
+        head_dim: 64, ffn: 512, vocab: 1000, n_pos: 4096, dtype: 'f16',
+    }));
+    writeFileSync(join(dir, 'checkpoint.json'), JSON.stringify({ url: '/weights/global' }));
+
+    const blocker = net.createServer();
+    await new Promise((r) => blocker.listen(0, '127.0.0.1', r));
+    const takenPort = blocker.address().port;
+    const env = { ...process.env, HOST: '127.0.0.1', PORT: String(takenPort), CHECKPOINT: join(dir, 'checkpoint.json') };
+    delete env.WEIGHTS_URL;
+    delete env.N_LAYER;
+    delete env.MANIFEST;
+    try {
+        const proc = spawn('node', ['signal-server.js'], {
+            cwd: new URL('..', import.meta.url).pathname,
+            env,
+            stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let errOut = '';
+        proc.stderr.on('data', (d) => { errOut += d; });
+        const exitCode = await new Promise((resolve) => {
+            const t = setTimeout(() => { proc.kill('SIGKILL'); resolve('timeout'); }, 5000);
+            proc.on('exit', (code) => { clearTimeout(t); resolve(code); });
+        });
+        eq('port conflict at boot exits with code 1', exitCode, 1);
+        ok('port conflict logs EADDRINUSE to stderr', /EADDRINUSE/.test(errOut), errOut.trim());
+    } finally {
+        await new Promise((r) => blocker.close(r));
+        rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+console.log('\nBucket 09: fragment hardening, reconnect, lifecycle, send safety, and SDP scrubbing');
+{
+    // Issue #19: fragment reassembly validation & per-frame rate bucket
+    const makeFrag = (id, i, count, bodyBytes) => {
+        const b = new ArrayBuffer(FRAG_HEAD + bodyBytes);
+        const dv = new DataView(b);
+        dv.setUint32(0, 0xFFFFFFFF, true);
+        dv.setUint32(4, id, true);
+        dv.setUint32(8, i, true);
+        dv.setUint32(12, count, true);
+        return b;
+    };
+    for (const [name, fn] of [
+        ['count === 0 is rejected', () => reassemble({}, makeFrag(1, 0, 0, MIN_FRAG_BODY))],
+        ['count > MAX_FRAGMENTS is rejected', () => reassemble({}, makeFrag(1, 0, MAX_FRAGMENTS + 1, MIN_FRAG_BODY))],
+        ['zero-byte fragment is rejected', () => reassemble({}, makeFrag(1, 0, 2, 0))],
+        ['undersized non-final fragment is rejected', () => reassemble({}, makeFrag(1, 0, 2, MIN_FRAG_BODY - 1))],
+        ['mismatched count on i > 0 is rejected', () => {
+            const st = {};
+            reassemble(st, makeFrag(2, 0, 3, MIN_FRAG_BODY));
+            reassemble(st, makeFrag(2, 1, 4, MIN_FRAG_BODY));
+        }],
+    ]) {
+        let threw = false;
+        try { fn(); } catch { threw = true; }
+        ok(`Issue #19: ${name}`, threw);
+    }
+    {
+        // A small final fragment (1 byte) is valid when the preceding fragment meets MIN_FRAG_BODY.
+        const st = {};
+        eq('Issue #19: non-final >= MIN_FRAG_BODY buffers', reassemble(st, makeFrag(3, 0, 2, MIN_FRAG_BODY)), null);
+        const done = reassemble(st, makeFrag(3, 1, 2, 1));
+        eq('Issue #19: short final fragment completes cleanly', done?.byteLength, MIN_FRAG_BODY + 1);
+    }
+    {
+        // Per-frame rate bucket stops incomplete fragment floods before reassemble().
+        const chans = [];
+        const prevWS = globalThis.WebSocket;
+        const prevPC = globalThis.RTCPeerConnection;
+        class StubWS extends EventTarget {
+            constructor() { super(); this.readyState = 1; this.sent = []; }
+            send(d) { this.sent.push(JSON.parse(d)); }
+            close() { this.readyState = 3; }
+            deliver(m) { this.dispatchEvent(Object.assign(new Event('message'), { data: JSON.stringify(m) })); }
+        }
+        class StubPC extends EventTarget {
+            constructor() { super(); this.iceGatheringState = 'complete'; this.connectionState = 'new'; }
+            createDataChannel() {
+                const ch = Object.assign(new EventTarget(), { readyState: 'open', send() {} });
+                chans.push(ch);
+                return ch;
+            }
+            async createOffer() { return { type: 'offer', sdp: 'v=0' }; }
+            async setLocalDescription(d) { this.localDescription = d; }
+            close() { this.connectionState = 'closed'; }
+        }
+        globalThis.WebSocket = StubWS;
+        globalThis.RTCPeerConnection = StubPC;
+        const m = new Mesh({ rate: { bytes: [1e9, 1e9], frames: [10, 4], msgs: [1e9, 1e9] } });
+        m.ws.deliver({ type: 'welcome', id: 1, blocks: 30, positions: 32, minBlocks: 10,
+                       peers: [{ id: 1, lo: null, hi: null, ready: false },
+                               { id: 2, lo: 0, hi: 32, have: 32, ready: true }] });
+        await m.ready;
+        for (let i = 0; i < 20; i++) {
+            chans[0].dispatchEvent(Object.assign(new Event('message'), { data: makeFrag(10, i, 100, MIN_FRAG_BODY) }));
+        }
+        ok('Issue #19: frame rate bucket drops fragment floods before reassemble',
+            m.links.get(2).dropped >= 15, `dropped=${m.links.get(2).dropped}`);
+        m.stop();
+        globalThis.WebSocket = prevWS;
+        globalThis.RTCPeerConnection = prevPC;
+    }
+
+    // Issue #50: relayOnlySdp scrubs \n-delimited SDPs, raddr/rport (IPv4 & IPv6), and c=IN lines
+    {
+        const raw = [
+            'v=0',
+            'c=IN IP4 192.168.1.42',
+            'c=IN IP6 2001:db8::99',
+            'a=candidate:1 1 udp 100 192.168.1.42 50000 typ host',
+            'a=candidate:2 1 udp 200 198.51.100.5 3478 typ relay raddr 203.0.113.7 rport 54321 generation 0',
+            'a=candidate:3 1 udp 200 2001:db8:1::1 3478 typ relay raddr 2001:db8::99 rport 54322',
+            'a=end-of-candidates',
+        ].join('\n');
+        const out = relayOnlySdp(raw);
+        ok('Issue #50: relayOnlySdp drops host candidates even with LF line endings',
+            !/typ host|192\.168\.1\.42/.test(out), out);
+        ok('Issue #50: relayOnlySdp scrubs IPv4/IPv6 raddr and rport on relay candidates',
+            !/203\.0\.113\.7|54321|2001:db8::99|54322/.test(out)
+                && out.includes('198.51.100.5 3478 typ relay raddr 0.0.0.0 rport 0')
+                && out.includes('2001:db8:1::1 3478 typ relay raddr :: rport 0'), out);
+        ok('Issue #50: relayOnlySdp zeroes c=IN IP4 and IP6 connection addresses',
+            out.includes('c=IN IP4 0.0.0.0') && out.includes('c=IN IP6 ::'), out);
+    }
+
+    // Issue #50: Mesh.send accounts for buf.byteLength, syncs backedUp(), and catches ch.send() throws
+    {
+        const job = [{ k: 'job', s: 's1', pos: 10, past: 0, n: 64 }, new Float32Array(64 * 64)];
+        const m = mesh(P(0, 0, 10), thirds, { links: [1] });
+        const sent = [];
+        const ch = { readyState: 'open', bufferedAmount: SEND_HIGH_WATER - 100,
+                     send: (p) => sent.push(p) };
+        m.links.set(1, { pc: {}, ch });
+        eq('Issue #50: send refuses a message when bufferedAmount + byteLength exceeds mark',
+            [m.send(1, ...job), sent.length], [false, 0]);
+        eq('Issue #50: backedUp() reports true after headroom refusal so forward() refuses busy instead of repairing',
+            m.backedUp(1), true);
+        ch.bufferedAmount = SEND_HIGH_WATER - 200;
+        eq('Issue #50: backedUp() clears once the buffer drains below the refused level',
+            m.backedUp(1), false);
+
+        m.links.set(1, { id: 1, pc: {}, ch: { readyState: 'open', bufferedAmount: 0,
+                                              send() { throw new Error('SCTP send queue full'); } } });
+        eq('Issue #50: send catches ch.send() throw and returns false', m.send(1, ...job), false);
+        eq('Issue #50: and marks the link dead (not backedUp)', [m.alive(1), m.backedUp(1)], [false, false]);
+    }
+
+    // Issues #20 and #38: reconnect teardown + mismatch release, stop() cancels reconnect timer &
+    // removes pagehide, pruned #offer/#answer guard, releaseTail flushes have, grow gated on ready.
+    {
+        const prevWS = globalThis.WebSocket;
+        const prevPC = globalThis.RTCPeerConnection;
+        const prevAdd = globalThis.addEventListener;
+        const prevRem = globalThis.removeEventListener;
+        const pagehideListeners = new Set();
+        globalThis.addEventListener = (t, fn) => { if (t === 'pagehide') pagehideListeners.add(fn); };
+        globalThis.removeEventListener = (t, fn) => { if (t === 'pagehide') pagehideListeners.delete(fn); };
+
+        class LifeWS extends EventTarget {
+            static all = [];
+            constructor() { super(); this.readyState = 1; this.sent = []; LifeWS.all.push(this); }
+            send(d) { this.sent.push(JSON.parse(d)); }
+            close(code = 1000) {
+                if (this.readyState === 3) return;
+                this.readyState = 3;
+                this.dispatchEvent(Object.assign(new Event('close'), { code }));
+            }
+            deliver(m) { this.dispatchEvent(Object.assign(new Event('message'), { data: JSON.stringify(m) })); }
+        }
+        let gatherResolvers = [];
+        class SlowPC extends EventTarget {
+            static all = [];
+            constructor() {
+                super();
+                this.iceGatheringState = 'gathering';
+                this.connectionState = 'new';
+                this.closed = false;
+                SlowPC.all.push(this);
+            }
+            createDataChannel() { return Object.assign(new EventTarget(), { readyState: 'connecting' }); }
+            async createOffer() { return { type: 'offer', sdp: 'v=0' }; }
+            async createAnswer() { return { type: 'answer', sdp: 'v=0' }; }
+            async setLocalDescription(d) {
+                this.localDescription = d;
+                gatherResolvers.push(() => {
+                    this.iceGatheringState = 'complete';
+                    this.dispatchEvent(new Event('icegatheringstatechange'));
+                });
+            }
+            async setRemoteDescription() {}
+            close() { this.closed = true; this.connectionState = 'closed'; this.localDescription = null; }
+        }
+        globalThis.WebSocket = LifeWS;
+        globalThis.RTCPeerConnection = SlowPC;
+
+        // 1. Issue #38: stop() cancels pending reconnect timer, closes links, and removes pagehide.
+        const beforeWs = LifeWS.all.length;
+        const mStop = new Mesh({});
+        const ws1 = LifeWS.all.at(-1);
+        ws1.deliver({ type: 'welcome', id: 1, blocks: 30, positions: 32, minBlocks: 10,
+                      peers: [{ id: 1, lo: null, hi: null, ready: false },
+                              { id: 2, lo: 0, hi: 32, have: 32, ready: true }] });
+        await mStop.ready;
+        const pcBeforeStop = mStop.links.get(2)?.pc;
+        ws1.close(1006); // starts 1s reconnect timer
+        mStop.stop();
+        eq('Issue #38: stop() closes and clears links', [pcBeforeStop?.closed, mStop.links.size], [true, 0]);
+        eq('Issue #38: stop() removes its pagehide listener', pagehideListeners.size, 0);
+        await new Promise((r) => setTimeout(r, 1200));
+        eq('Issue #38: stop() cancels the pending reconnect timer', LifeWS.all.length, beforeWs + 1);
+
+        // 2. Issue #38: #offer() and #answer() pruned mid-gather send no stale SDP and do not reject.
+        gatherResolvers = [];
+        const mRace = new Mesh({});
+        const wsR = LifeWS.all.at(-1);
+        wsR.deliver({ type: 'welcome', id: 5, blocks: 30, positions: 32, minBlocks: 10,
+                      peers: [{ id: 5, lo: null, hi: null, ready: false },
+                              { id: 9, lo: 0, hi: 32, have: 32, ready: true }] });
+        await mRace.ready;
+        // Offer to peer 9 is now awaiting ICE gather; also trigger an incoming offer from peer 2.
+        wsR.deliver({ type: 'offer', from: 2, sdp: { type: 'offer', sdp: 'v=0' } });
+        await new Promise((r) => setTimeout(r, 20));
+        // Stop/prune while both #offer(9) and #answer(2) are still gathering ICE.
+        mRace.stop();
+        for (const res of gatherResolvers) res();
+        await new Promise((r) => setTimeout(r, 20));
+        eq('Issue #38: pruned #offer/#answer send no stale signaling SDPs',
+            wsR.sent.filter((x) => x.type === 'signal').length, 0);
+
+        // 3. Issue #20: rejoin closes stale links even when peer ID stays in roster, and releases
+        //    (invoking onRelease) if the server assigns a different range than held in VRAM.
+        let released = null;
+        const mRe = new Mesh({ onRelease: (want, got) => { released = { want, got }; } });
+        const wsRe1 = LifeWS.all.at(-1);
+        wsRe1.deliver({ type: 'welcome', id: 1, blocks: 8, positions: 10, minBlocks: 1,
+                        peers: [{ id: 1, lo: null, hi: null, ready: false },
+                                { id: 2, lo: 0, hi: 5, have: 5, ready: true }] });
+        await mRe.ready;
+        const pClaim = mRe.claim(5);
+        wsRe1.deliver({ type: 'assign', lo: 5, hi: 10 });
+        await pClaim;
+        mRe.announceHave(10);
+        mRe.announceReady();
+        const stalePc = mRe.links.get(2)?.pc;
+        wsRe1.close(1006);
+        await new Promise((r) => setTimeout(r, 1150));
+        const wsRe2 = LifeWS.all.at(-1);
+        wsRe2.deliver({ type: 'welcome', id: 11, blocks: 8, positions: 10, minBlocks: 1,
+                        peers: [{ id: 11, lo: null, hi: null, ready: false },
+                                { id: 2, lo: 0, hi: 5, have: 5, ready: true }] });
+        ok('Issue #20: rejoin closes stale RTCPeerConnection for peers still in roster', stalePc?.closed === true);
+        ok('Issue #20: rejoin does not flush have/ready before assign',
+            !wsRe2.sent.some((x) => x.type === 'have' || x.type === 'ready'));
+        // Server falls back to a different range [0, 5) instead of [5, 10).
+        wsRe2.deliver({ type: 'assign', lo: 0, hi: 5 });
+        eq('Issue #20: mismatched reclaim assign releases the range instead of announcing ready',
+            [mRe.range, wsRe2.sent.some((x) => x.type === 'release'),
+             wsRe2.sent.some((x) => x.type === 'ready'), released],
+            [null, true, false, { want: [5, 10], got: [0, 5] }]);
+        mRe.stop();
+
+        // 3b. Issue #20/#38: releaseTail() and grow() called during the reclaim window
+        //     (between welcome and assign) are preserved and applied once assign confirms.
+        {
+            const mTail = new Mesh({});
+            const wsT1 = LifeWS.all.at(-1);
+            wsT1.deliver({ type: 'welcome', id: 1, blocks: 8, positions: 10, minBlocks: 1, peers: [] });
+            await mTail.ready;
+            const pT = mTail.claim(5);
+            wsT1.deliver({ type: 'assign', lo: 5, hi: 10 });
+            await pT;
+            mTail.announceHave(7);
+            mTail.announceReady();
+            wsT1.close(1006);
+            await new Promise((r) => setTimeout(r, 1150));
+            const wsT2 = LifeWS.all.at(-1);
+            wsT2.deliver({ type: 'welcome', id: 2, blocks: 8, positions: 10, minBlocks: 1, peers: [] });
+            // Call releaseTail(7) before assign arrives (this.range is null during reclaim).
+            mTail.releaseTail(7);
+            wsT2.deliver({ type: 'assign', lo: 5, hi: 10 });
+            eq('Issue #20/#38: releaseTail() during reclaim window preserves lo and shrinks on assign',
+                mTail.range, [5, 7]);
+            eq('Issue #20/#38: releaseTail() during reclaim flushes have then shrink then ready',
+                wsT2.sent.filter((x) => ['have', 'shrink', 'ready'].includes(x.type)),
+                [{ type: 'have', have: 7 }, { type: 'shrink' }, { type: 'ready' }]);
+            mTail.stop();
+        }
+        {
+            const mGrow = new Mesh({});
+            const wsG1 = LifeWS.all.at(-1);
+            wsG1.deliver({ type: 'welcome', id: 1, blocks: 8, positions: 10, minBlocks: 1, peers: [] });
+            await mGrow.ready;
+            const pG = mGrow.claim(5);
+            wsG1.deliver({ type: 'assign', lo: 5, hi: 10 });
+            await pG;
+            mGrow.announceHave(10);
+            mGrow.announceReady();
+            wsG1.close(1006);
+            await new Promise((r) => setTimeout(r, 1150));
+            const wsG2 = LifeWS.all.at(-1);
+            wsG2.deliver({ type: 'welcome', id: 2, blocks: 8, positions: 10, minBlocks: 1, peers: [] });
+            // Call grow(4, 10) before assign arrives.
+            mGrow.grow(4, 10);
+            wsG2.deliver({ type: 'assign', lo: 5, hi: 10 });
+            eq('Issue #20/#38: grow() during reclaim window is not overwritten by assign',
+                mGrow.range, [4, 10]);
+            eq('Issue #20/#38: grow() during reclaim is sent after ready',
+                wsG2.sent.filter((x) => ['ready', 'grow'].includes(x.type)),
+                [{ type: 'ready' }, { type: 'grow', lo: 4, hi: 10 }]);
+            mGrow.stop();
+        }
+
+        // 4. Issue #38: releaseTail() flushes held `have` before `shrink`; grow() is gated until ready.
+        const mSync = new Mesh({ linkWait: 60_000 });
+        const wsS = LifeWS.all.at(-1);
+        const peers = [{ id: 99, lo: null, hi: null, ready: false },
+                       { id: 1, lo: 0, hi: 3, have: 3, ready: true }];
+        wsS.deliver({ type: 'welcome', id: 99, blocks: 8, positions: 10, minBlocks: 1, peers });
+        await mSync.ready;
+        const pS = mSync.claim(7);
+        wsS.deliver({ type: 'assign', lo: 3, hi: 10 });
+        await pS;
+        mSync.links.set(1, { pc: { close() {} }, ch: { readyState: 'connecting' } });
+        mSync.announceHave(6);
+        mSync.announceReady();
+        eq('Issue #38: have/ready held while link to peer 1 is connecting',
+            wsS.sent.filter((x) => x.type === 'have' || x.type === 'ready').length, 0);
+        mSync.releaseTail(6);
+        const tailTypes = wsS.sent.filter((x) => x.type === 'have' || x.type === 'shrink');
+        eq('Issue #38: releaseTail flushes have before shrink',
+            tailTypes, [{ type: 'have', have: 6 }, { type: 'shrink' }]);
+        // Now grow() while `ready` is still held: must not send `grow` until `ready` goes out.
+        mSync.grow(3, 7);
+        eq('Issue #38: grow() before ready is deferred',
+            wsS.sent.filter((x) => x.type === 'grow').length, 0);
+        mSync.links.get(1).ch.readyState = 'open';
+        wsS.deliver({ type: 'roster', peers });
+        const afterOpen = wsS.sent.filter((x) => x.type === 'ready' || x.type === 'grow');
+        eq('Issue #38: deferred grow flushes immediately after ready',
+            afterOpen, [{ type: 'ready' }, { type: 'grow', lo: 3, hi: 7 }]);
+        mSync.stop();
+
+        globalThis.WebSocket = prevWS;
+        globalThis.RTCPeerConnection = prevPC;
+        globalThis.addEventListener = prevAdd;
+        globalThis.removeEventListener = prevRem;
+    }
+
+    // --- Issue #53: signal-room.js cap sanitization, grow unfilled-gap guard, and signal-server.js env parsing ---
+    console.log('\nIssue #53: signal-room cap sanitization, grow gap guard, and signal-server blank env vars');
+    {
+        const { Room } = await import('../signal-room.js');
+        const makeWs = () => ({ readyState: 1, sent: [], send(s) { this.sent.push(JSON.parse(s)); }, close() {} });
+        const room = new Room({ positions: 10, head: 9, minBlocks: 2, log: () => {} });
+
+        const ws1 = makeWs();
+        const id1 = 1;
+        room.add(id1, ws1);
+        for (const [label, badCap, wantCap] of [
+            ['negative cap clamps to 0', -5, 0],
+            ['Infinity cap clamps to 0', Infinity, 0],
+            ['NaN cap clamps to 0', 'abc', 0],
+            ['float cap floors to integer', 3.9, 3],
+            ['oversized cap clamps to positions', 999, 10],
+        ]) {
+            room.handle(id1, { type: 'capacity', cap: badCap });
+            eq(`signal-room ${label}`, room.peers.get(id1).cap, wantCap);
+        }
+
+        // Grow must be rejected if a ready peer still has an unfilled gap (me.have < me.hi).
+        const ws2 = makeWs();
+        const id2 = 2;
+        room.add(id2, ws2);
+        room.handle(id2, { type: 'capacity', cap: 4, lo: 0, hi: 4 });
+        room.handle(id2, { type: 'have', have: 2 });
+        room.handle(id2, { type: 'ready' });
+        eq('peer 2 is ready with unfilled gap (have=2 < hi=4)',
+            [room.peers.get(id2).ready, room.peers.get(id2).have, room.peers.get(id2).hi], [true, 2, 4]);
+        room.handle(id2, { type: 'grow', lo: 0, hi: 5 });
+        eq('grow rejected while peer still has unfilled gap (have < hi)',
+            [room.peers.get(id2).have, room.peers.get(id2).hi], [2, 4]);
+        // Once have === hi, grow is accepted.
+        room.handle(id2, { type: 'have', have: 4 });
+        room.handle(id2, { type: 'grow', lo: 0, hi: 5 });
+        eq('grow accepted once have === hi',
+            [room.peers.get(id2).have, room.peers.get(id2).hi], [5, 5]);
+        room.remove(id1);
+        room.remove(id2);
+
+        // Spawn signal-server.js briefly with N_LAYER="" and MAX_PEOPLE="" to confirm blank envs don't corrupt defaults.
+        const { spawn } = await import('node:child_process');
+        const srv = spawn(process.execPath, ['signal-server.js'], {
+            env: { ...process.env, PORT: '0', N_LAYER: '', MAX_PEOPLE: '' },
+            stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let srvOut = '';
+        await new Promise((resolve) => {
+            const onData = (d) => {
+                srvOut += d.toString();
+                if (/listening on|ready/i.test(srvOut) || srvOut.includes('blocks')) resolve();
+            };
+            srv.stdout.on('data', onData);
+            srv.stderr.on('data', onData);
+            setTimeout(resolve, 1500);
+        });
+        srv.kill('SIGTERM');
+        await new Promise((resolve) => srv.once('exit', resolve));
+        ok('signal-server with N_LAYER="" does not start with 0 blocks',
+            !/\b0 blocks\b/.test(srvOut) && !/\bpositions\s*=\s*2\b/.test(srvOut), srvOut.trim());
+        const srvSrc = (await import('node:fs')).readFileSync('signal-server.js', 'utf8');
+        ok('signal-server treats empty MAX_PEOPLE="" as default 16 (not Infinity)',
+            srvSrc.includes("!process.env.MAX_PEOPLE?.trim() ? 16 : limit(process.env.MAX_PEOPLE)"));
     }
 }
 
