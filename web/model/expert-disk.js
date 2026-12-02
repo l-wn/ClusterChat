@@ -587,11 +587,9 @@ export async function ingestExperts({ baseUrl, manifest, layers,
     return { key, wroteBytes: wrote, skippedBytes: skipped };
 }
 
-// Best-effort durability: ask the browser not to evict the origin's storage.
-// Never gates anything (see the header).
-export async function persistStorage() {
-    try { return await navigator.storage.persist(); } catch { return false; }
-}
+// Best-effort durability: re-exported from web/hf/opfs-cache.js so every OPFS
+// store shares one implementation without duplication.
+export { persistStorage } from '../hf/opfs-cache.js';
 
 // Delete one checkpoint's expert copy.
 export async function removeExperts(key) {

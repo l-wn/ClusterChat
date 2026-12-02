@@ -181,7 +181,7 @@ console.log('\na GPU out of memory still ends growth');
 // A GPU that allocates without complaint but loses its device when one pass
 // runs more than `fits` positions, as D3D12 does on a shared-memory GPU. Each
 // device it opens behaves the same way. `lose()` loses the current device.
-function lossy({ fits, vramLimit = Infinity, minBlocks = 1 }) {
+function lossy({ fits, vramLimit = Infinity, minBlocks = 1, gpuLabel = 'NVIDIA · Ampere', ceilingHeadroom }) {
     const net = new Mesh({});
     net.ready.catch(() => {});
     Object.assign(net, {
@@ -195,11 +195,13 @@ function lossy({ fits, vramLimit = Infinity, minBlocks = 1 }) {
     const release = net.release.bind(net);
     net.release = () => { released.push(true); release(); };
 
-    let engine = null, lose = null, opened = 0;
+    let engine = null, lose = null, opened = 0, devicesDestroyed = 0;
     const open = () => {
         opened++;
         const { device } = makeGpu();
         device.lost = new Promise((resolve) => { lose = resolve; });
+        const origDestroy = device.destroy?.bind(device);
+        device.destroy = () => { devicesDestroyed++; origDestroy?.(); };
         const submit = device.queue.submit;
         device.queue.submit = (cmds) => {
             const r = engine?.runner;
@@ -217,27 +219,34 @@ function lossy({ fits, vramLimit = Infinity, minBlocks = 1 }) {
     const events = [];
     engine = Engine.forTest({
         net, router: null, runner, dims: D, device, vramLimit, grow: true,
+        gpuLabel, ...(ceilingHeadroom !== undefined && { ceilingHeadroom }),
         load: async (p) => pieceFor(p), openDevice: async () => open(),
         serveArgs: { sessions: undefined, slots: SLOTS, ctx: N_MAX, autoGrow: true },
         onEvent: (type, detail) => events.push({ type, detail }),
     });
     const codes = () => events.filter((e) => e.type === 'status').map((e) => e.detail.code);
     const grown = () => events.filter((e) => e.type === 'grow').map((e) => [e.detail.lo, e.detail.hi]);
-    return { engine, events, codes, grown, claims, released, lose: (i) => lose(i), opened: () => opened };
+    return { engine, events, codes, grown, claims, released, lose: (i) => lose(i),
+             opened: () => opened, devicesDestroyed: () => devicesDestroyed };
 }
 
-console.log('\na GPU that loses its device past what one pass can run rolls back and stops');
+console.log('\na GPU that loses its device past what one pass can run rolls back with headroom and stops');
 {
-    const { engine, codes, grown, claims, released, opened } = lossy({ fits: 4 });
+    const { engine, events, codes, grown, claims, released, opened, devicesDestroyed } = lossy({ fits: 4 });
     await new Promise((resolve) => setTimeout(resolve, 300));
     const r = engine.runner;
-    ok('it holds the most positions a pass ran on', r && r.have - r.lo === 4,
+    ok('it reloads with 15% headroom below the 4-position cliff (3 positions)', r && r.have - r.lo === 3,
         r ? `holds ${r.lo}-${r.have}` : 'no runner');
     ok('the step that failed was never announced', grown().every(([lo, hi]) => hi - lo <= 4),
         JSON.stringify(grown()));
-    ok('it gave the holding back, then claimed the good one on a new device',
-        released.length === 1 && claims.length === 1 && claims[0][1] - claims[0][0] === 4
-        && opened() === 2, `released ${released.length}, claims ${JSON.stringify(claims)}, opened ${opened()}`);
+    ok('it gave the holding back, destroyed the old device, and claimed the trimmed range on a new device',
+        released.length === 1 && devicesDestroyed() === 1 && claims.length === 1 && claims[0][1] - claims[0][0] === 3
+        && opened() === 2,
+        `released ${released.length}, destroyed ${devicesDestroyed()}, claims ${JSON.stringify(claims)}, opened ${opened()}`);
+    ok('emits ceiling-learned once with safeBytes < lastGoodBytes',
+        events.filter((e) => e.type === 'ceiling-learned').length === 1
+        && events.find((e) => e.type === 'ceiling-learned').detail.safeBytes
+           < events.find((e) => e.type === 'ceiling-learned').detail.lastGoodBytes);
     ok('the reload is reported, then lending again, then the ceiling',
         JSON.stringify(codes().filter((c) => /gpu|ceiling/.test(c)))
         === JSON.stringify(['gpu-recovering', 'gpu-recovered', 'ceiling']), JSON.stringify(codes()));
@@ -594,6 +603,145 @@ console.log('\nfailed reclaim after reconnect transitions Engine to spectator an
     ok('destroys GPU device', destroyed === true);
     ok('emits reclaim-lost status event', events.some((e) => e.type === 'status' && e.detail.code === 'reclaim-lost'));
     engine.drop();
+}
+
+console.log('\ngrowth parks at coverage (r >= 1) and wakes when a peer leaves');
+{
+    const net = new Mesh({});
+    net.ready.catch(() => {});
+    Object.assign(net, {
+        id: 0, blocks: L, positions: N, minBlocks: 1, range: [2, 4],
+        peers: [
+            { id: 0, lo: 2, hi: 4, have: 4, ready: true },
+            { id: 1, lo: 0, hi: 2, have: 2, ready: true },
+            { id: 2, lo: 4, hi: N, have: N, ready: true },
+        ],
+    });
+    net.send = () => false;
+    net.grow = (lo, hi) => {
+        net.range = [lo, hi];
+        net.peers[0].lo = lo;
+        net.peers[0].hi = hi;
+        net.peers[0].have = hi;
+    };
+
+    const { device } = makeGpu();
+    const runner = new Runner(device, D, weightsFor(2, 4),
+        { lo: 2, hi: 4, have: 4, nMax: N_MAX, tMax: 8, slots: SLOTS, idleMs: 0 });
+    runner.lastJobAt = -60000;
+
+    const events = [];
+    const engine = Engine.forTest({
+        net, router: null, runner, dims: D, device, vramLimit: Infinity, grow: true,
+        load: async (p) => pieceFor(p),
+        onEvent: (type, detail) => events.push({ type, detail }),
+    });
+    await settle();
+    const statusCodes = () => events.filter((e) => e.type === 'status').map((e) => e.detail.code);
+    ok('parks with code=covered when mesh is already covered (r=1)',
+        statusCodes().includes('covered') && runner.lo === 2 && runner.hi === 4,
+        JSON.stringify({ codes: statusCodes(), range: [runner.lo, runner.hi] }));
+
+    // Peer 2 leaves -> hole at [4, N) opens -> net.onChange wakes #growClaim.
+    net.peers = net.peers.filter((p) => p.id !== 2);
+    net.onChange();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    ok('emits covered-open and grows to fill the hole once a peer leaves',
+        statusCodes().includes('covered-open') && runner.hi === N,
+        JSON.stringify({ codes: statusCodes(), range: [runner.lo, runner.hi] }));
+    ok('parks again once the hole is covered',
+        statusCodes().filter((c) => c === 'covered').length === 2, JSON.stringify(statusCodes()));
+    engine.drop();
+}
+
+console.log('\nbyte ceiling stops growth and second degraded loss does not poison learned ceiling');
+{
+    // 1. Pre-seeded ceilingBytes stops growth even with vramLimit = Infinity.
+    const net = new Mesh({});
+    net.ready.catch(() => {});
+    Object.assign(net, {
+        id: 0, blocks: L, positions: N, minBlocks: 1, range: [2, 4],
+        peers: [{ id: 0, lo: 2, hi: 4, have: 4, ready: true }],
+    });
+    net.send = () => false;
+    const { device } = makeGpu();
+    const runner = new Runner(device, D, weightsFor(2, 4),
+        { lo: 2, hi: 4, have: 4, nMax: N_MAX, tMax: 8, slots: SLOTS, idleMs: 0 });
+    runner.lastJobAt = -60000;
+    const ev1 = [];
+    const e1 = Engine.forTest({
+        net, router: null, runner, dims: D, device, vramLimit: Infinity,
+        ceilingBytes: runner.vramBytes, grow: true,
+        load: async (p) => pieceFor(p),
+        onEvent: (type, detail) => ev1.push({ type, detail }),
+    });
+    await settle();
+    ok('persisted ceilingBytes stops growth with code=ceiling',
+        ev1.some((e) => e.type === 'status' && e.detail.code === 'ceiling')
+        && runner.lo === 2 && runner.hi === 4, JSON.stringify(ev1));
+    e1.drop();
+
+    // 2. Second degraded loss stops lending (MAX_LOSSES = 2 -> 1 reload max) and
+    //    does not emit a second ceiling-learned.
+    const c2 = lossy({ fits: 99, vramLimit: 1 });
+    await settle();
+    c2.lose({ reason: 'unknown', message: 'MakeResident failed' });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const learnedAfterFirst = c2.events.filter((e) => e.type === 'ceiling-learned').length;
+    c2.lose({ reason: 'unknown', message: 'MakeResident failed again' });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const learnedAfterSecond = c2.events.filter((e) => e.type === 'ceiling-learned').length;
+    ok('only first clean-device loss emits ceiling-learned and second loss stops lending (MAX_LOSSES=2)',
+        learnedAfterFirst === 1 && learnedAfterSecond === 1
+        && c2.codes().includes('gpu-lost') && c2.engine.role === 'spectator',
+        `afterFirst=${learnedAfterFirst}, afterSecond=${learnedAfterSecond}, codes=${JSON.stringify(c2.codes())}`);
+    c2.engine.drop();
+
+    // 3. Stray non-OOM loss outside #check() (e.g. sleep/resume) does NOT teach a ceiling.
+    const c3 = lossy({ fits: 99, vramLimit: 1 });
+    await settle();
+    c3.lose({ reason: 'unknown', message: 'GPU reset after system sleep' });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    ok('stray sleep/driver loss outside #check does not emit ceiling-learned or cap ceilingBytes',
+        c3.events.filter((e) => e.type === 'ceiling-learned').length === 0
+        && c3.engine.ceilingBytes === Infinity,
+        `learned=${c3.events.filter((e) => e.type === 'ceiling-learned').length}, cap=${c3.engine.ceilingBytes}`);
+    c3.engine.drop();
+
+    // 4. Parked at VRAM limit -> cluster becomes covered -> hole opens: must NOT emit covered-open
+    //    (prevents stuck download bar when peer still cannot grow past vramLimit).
+    {
+        const net4 = new Mesh({});
+        net4.ready.catch(() => {});
+        Object.assign(net4, {
+            id: 0, blocks: L, positions: N, minBlocks: 1, range: [2, 4],
+            peers: [{ id: 0, lo: 2, hi: 4, have: 4, ready: true }],
+        });
+        net4.send = () => false;
+        const g4 = makeGpu();
+        const r4 = new Runner(g4.device, D, weightsFor(2, 4),
+            { lo: 2, hi: 4, have: 4, nMax: N_MAX, tMax: 8, slots: SLOTS, idleMs: 0 });
+        r4.lastJobAt = -60000;
+        const ev4 = [];
+        const e4 = Engine.forTest({
+            net: net4, router: null, runner: r4, dims: D, device: g4.device,
+            vramLimit: 1, grow: true, load: async (p) => pieceFor(p),
+            onEvent: (type, detail) => ev4.push({ type, detail }),
+        });
+        await settle();
+        // Cluster becomes covered, then hole opens while vramLimit is still 1.
+        net4.peers.push({ id: 1, lo: 0, hi: 2, have: 2, ready: true },
+                        { id: 2, lo: 4, hi: N, have: N, ready: true });
+        net4.onChange();
+        await settle();
+        net4.peers = net4.peers.filter((p) => p.id !== 2);
+        net4.onChange();
+        await settle();
+        const codes4 = ev4.filter((e) => e.type === 'status').map((e) => e.detail.code);
+        ok('waking from covered while still at vramLimit does not emit covered-open (no stuck download bar)',
+            !codes4.includes('covered-open'), JSON.stringify(codes4));
+        e4.drop();
+    }
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

@@ -717,6 +717,24 @@ console.log('\nIssues #11, #39, #51: Real serve-host + EngineClient integration'
             eq('Issue #53: Engine.drop() does not emit spurious gpu-lost status', lostEvents, 0);
         }
 
+        // Ceilings forwarding, snapshot fields, and OPFS cacheUsage/clearCache bridge commands.
+        {
+            const { cmd } = stubWorker();
+            const c = new EngineClient({ wire: 'bc' });
+            const ceilings = { 'nvidia · ampere': { safeBytes: 8 * 2 ** 30, at: Date.now() } };
+            await c.connect({});
+            await c.serve({ ceilings });
+            eq('serve() forwards persisted ceilings map to worker',
+                cmd('serve').ceilings?.['nvidia · ampere']?.safeBytes, 8 * 2 ** 30);
+            c.snap = { ...c.snap, ceilingBytes: 8 * 2 ** 30, gpuKey: 'nvidia · ampere' };
+            eq('ceilingBytes mirrors in EngineClient snapshot', c.ceilingBytes, 8 * 2 ** 30);
+            eq('gpuKey mirrors in EngineClient snapshot', c.gpuKey, 'nvidia · ampere');
+            await c.cacheUsage();
+            eq('cacheUsage() sends cacheUsage command', Boolean(cmd('cacheUsage')), true);
+            await c.clearCache();
+            eq('clearCache() sends clearCache command', Boolean(cmd('clearCache')), true);
+        }
+
         client.drop();
     } finally {
         globalThis.WebSocket = prevWS;

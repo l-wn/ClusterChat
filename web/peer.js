@@ -28,6 +28,8 @@ import { readInvite, inviteModel, inviteExperts, inviteExpertVram, openRoom, inv
 import { saveChoice } from './welcome.js';
 import { lendSlider, limitGb, MAX_GB, DEFAULT_GB } from './lend.js';
 import { PROBLEMS, classify, report, ContextFullError } from './errors.js';
+import { createCeilingStore } from './gpu-ceiling.js';
+import { persistStorage } from './hf/opfs-cache.js';
 import { openHistory, idbBackend, memoryBackend, newRecord, groupByDay, ConflictError } from './history.js';
 
 // The turn wrapper and the regex that cuts a runaway reply, from the
@@ -37,6 +39,7 @@ let CHAT = 'transcript';
 let TURN_RE = stopRe(CHAT);
 
 let engine = null;
+const ceilingStore = createCeilingStore();
 const state = { busy: false };
 
 // This tab's invite secret, or null in the global mesh. Kept only to build the
@@ -184,6 +187,14 @@ function handleEngineEvent(type, detail) {
         case 'grow':
             refresh();
             break;
+        case 'ceiling-learned': {
+            const rec = ceilingStore.record(detail.gpuKey, detail);
+            if (rec) {
+                console.info(`Learned GPU ceiling for ${detail.gpuKey}: `
+                    + `${(rec.safeBytes / 2 ** 30).toFixed(2)} GiB (${detail.reason})`);
+            }
+            break;
+        }
         case 'progress':
             // Background growth reports through here too, on the same bar: the
             // line is kept after the first claim is filled, so it runs from
@@ -207,6 +218,14 @@ function handleEngineEvent(type, detail) {
                     showDownload(false);
                     break;
                 case 'limit-room':
+                    console.info(detail.text);
+                    showDownload(true);
+                    break;
+                case 'covered':
+                    console.info(detail.text);
+                    showDownload(false);
+                    break;
+                case 'covered-open':
                     console.info(detail.text);
                     showDownload(true);
                     break;
@@ -902,6 +921,7 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
     // and neither shows up in a reply's token counts, since a served chunk is
     // still a chunk the session asked for. Nothing in the page reads this.
     window.ccRunner = () => engine?.runner ?? null;
+    window.ccResetCeiling = (key = null) => (key ? ceilingStore.clear(key) : ceilingStore.clearAll());
 
     let manifest, notice = null, warnings = [], chatTemplate = null;
     try {
@@ -1017,13 +1037,16 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
     }
     lending = true;
     lendingSince = Date.now();
+    // StorageManager.persist() is [Exposed=Window] in the Storage spec, so it
+    // must be requested on the main thread (not inside serve-worker.js).
+    persistStorage();
     downloadWhat('Downloading');
     ui.dlDetail.textContent = 'your share of the model';
 
     applyVramLimit();
     // Not awaited. serve() reports its own failures; the catch is for bugs.
     engine.serve({ blocks: blocksParam(), vram: vramParam(), at, slowMs: slowMs(),
-                   experts: expertsParam() })
+                   experts: expertsParam(), ceilings: ceilingStore.all() })
         .then(({ note: msg, code, cause, grows }) => {
             // serve() resolves once the first claim is filled, but a tab that
             // grows keeps downloading a piece at a time for a good while after

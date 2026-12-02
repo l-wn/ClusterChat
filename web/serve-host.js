@@ -31,6 +31,7 @@ import { packError } from './serve-protocol.js';
 import { setToken } from './hf/repo.js';
 import { setCache } from './hf/source.js';
 import { opfsCache } from './hf/opfs-cache.js';
+import { setWeightCache } from './model/weight-cache.js';
 
 // What the Runner tells the page about itself. `engine.runner` is a live object
 // holding GPUBuffers, Maps and session frames, so only these numbers cross —
@@ -148,6 +149,8 @@ function snapshot(engine, convIds, cache) {
         vramBytes: engine.vramBytes,
         expertHostBytes: engine.expertHostBytes,
         vramLimit: engine.vramLimit,
+        ceilingBytes: engine.ceilingBytes,
+        gpuKey: engine.gpuKey,
         blocksPerSec: engine.blocksPerSec,
         lastStopReason: engine.lastStopReason,
         lastPromptTokens: engine.lastPromptTokens,
@@ -194,6 +197,7 @@ export function install(post) {
     let engine = null;
     let rtc = null;
     let lag = null;
+    let weightCache = null;
     // Conversations live here; the page holds opaque ids for them. The page
     // mints the ids, so its newConversation() can stay synchronous — it builds
     // one while rendering (web/peer.js's attach()). Messages are ordered, so
@@ -323,7 +327,13 @@ export function install(post) {
         // repositories, and whether to keep converted files (sources.js).
         async connect({ invite, relayOnly, chats, sessions, snaps, ctx, server, source }) {
             if (source?.token !== undefined) setToken(source.token);
-            if (source?.cache) setCache(opfsCache(source.cacheBytes ? { budget: source.cacheBytes } : {}));
+            if (source?.cache) {
+                // One shared OPFS cache governs both HF/raw sources and native
+                // hosted weight directories under a single LRU budget.
+                weightCache = opfsCache(source.cacheBytes ? { budget: source.cacheBytes } : {});
+                setCache(weightCache);
+                setWeightCache(weightCache);
+            }
             const room = await openRoom(invite?.secret ?? null,
                 { model: invite?.model ?? null, overrideToken: invite?.overrideToken ?? null });
             const platform = {
@@ -353,6 +363,16 @@ export function install(post) {
         setVramLimit({ bytes }) {
             engine.setVramLimit(bytes ?? Infinity);
             return { vramBytes: engine.vramBytes };
+        },
+
+        async cacheUsage() {
+            return weightCache ? await weightCache.usage() : null;
+        },
+
+        async clearCache() {
+            if (!weightCache) return null;
+            await weightCache.clear();
+            return weightCache.usage();
         },
 
         stop() { engine.stop(); return null; },

@@ -16,6 +16,7 @@
 
 import { F32, makeStorage, makeReadback, readF32, gatherEmbedNoPos, rmsnorm, matmulNobias,
          withPass, counters, copyF32, topkRows, topkPairs, roundF16, GEMV_ROWS_MAX } from './kernels.js';
+import { destroyTensors } from './loader.js';
 import { blockSegs, blockAttnSegs, blockRound, moeFfnRoute, moeFfnExperts,
          makeSegScratch, makeCache, makeScratch, makeRecurrentState, recurrentStateBytes,
          makeQsaState, qsaStateBytes, embedExpand, endNorm,
@@ -97,7 +98,7 @@ function makeWarmKernel(device) {
         { binding: 0, resource: { buffer: buf } },
         { binding: 1, resource: { buffer: iters } },
     ] });
-    const k = { pipe, bind, bytes: 32, lost: false };
+    const k = { pipe, bind, buf, iters, bytes: 32, lost: false };
     // On a lost device a round completes at once, so the lanes stop.
     device.lost?.then(() => { k.lost = true; });
     return k;
@@ -340,6 +341,86 @@ export class Runner {
         if (this.warmKernel) bytes += this.warmKernel.bytes;
         if (this.selReadback) bytes += this.selReadback.size;
         return bytes + (this.mtpBytes ?? 0) + (this.experts?.bytes.vram ?? 0);
+    }
+
+    // Explicitly destroy every GPU buffer owned by this Runner so VRAM is
+    // reclaimed promptly on device loss, reclaim loss, or teardown instead of
+    // waiting for GC. Idempotent and safe to call on an already-lost device.
+    destroy() {
+        if (this.destroyed) return;
+        this.destroyed = true;
+        if (this.warmKernel) this.warmKernel.lost = true;
+
+        const seen = new Set();
+        const drop = (buf) => {
+            if (!buf || typeof buf.destroy !== 'function' || seen.has(buf)) return;
+            seen.add(buf);
+            try { destroyTensors(buf); } catch { /* already destroyed or device lost */ }
+        };
+        const dropObj = (obj) => {
+            if (!obj || typeof obj !== 'object') return;
+            for (const v of Object.values(obj)) {
+                if (Array.isArray(v)) {
+                    for (const item of v) {
+                        if (typeof item?.destroy === 'function') drop(item);
+                        else dropObj(item);
+                    }
+                } else if (typeof v?.destroy === 'function') {
+                    drop(v);
+                }
+            }
+        };
+
+        // Weights (ends + every block + resident experts).
+        if (this.w) {
+            for (const [k, v] of Object.entries(this.w)) {
+                if (k === 'layers' && Array.isArray(v)) {
+                    for (const layer of v) {
+                        if (!layer) continue;
+                        if (layer.experts) dropObj(layer.experts);
+                        dropObj(layer);
+                    }
+                } else {
+                    drop(v);
+                }
+            }
+        }
+        // KV pool, session frames, scratch, segment scratch, token ids.
+        dropObj(this.pool);
+        for (const frame of [...this.free, ...this.live.values()]) {
+            if (!frame) continue;
+            drop(frame.pageTable);
+            drop(frame.mtpH);
+            for (const rc of frame.recurrent ?? []) dropObj(rc);
+            for (const qs of frame.qsa ?? []) dropObj(qs);
+        }
+        dropObj(this.scratch);
+        dropObj(this.seg);
+        drop(this.ids);
+
+        // Warm-up cache, speculative replay slots, shared-prefix snapshots,
+        // readbacks, sampling buffers, keep-warm kernel, MTP head, expert store.
+        try { this.#dropWarm(); } catch { /* ignore */ }
+        for (const slot of [...this.specFree, ...this.specLive.values()]) {
+            for (const rp of slot?.layers ?? []) {
+                if (rp) try { destroyReplayLayer(rp); } catch { /* ignore */ }
+            }
+        }
+        for (const snap of this.snaps.values()) {
+            for (const rc of snap?.layers ?? []) dropObj(rc);
+        }
+        this.snaps.clear();
+        drop(this.specReadback);
+        drop(this.selReadback);
+        dropObj(this.topk);
+        dropObj(this.warmKernel);
+        dropObj(this.mtp);
+        drop(this.mtpK);
+        drop(this.mtpV);
+        dropObj(this.mtpScratch);
+        drop(this.mtpReadback);
+        drop(this.mtpBatchIds);
+        try { this.experts?.destroy?.(); } catch { /* ignore */ }
     }
 
     // --- The MTP draft head ---

@@ -31,7 +31,7 @@ import { OFFLOAD_DEFAULT_BYTES, claimPositions } from './split.js';
 // yet", which is what the page showed before connect() resolved anyway.
 const EMPTY = {
     net: null, role: 'spectator', canPrompt: null, dims: null, ctxLen: 0, ctxMax: 0,
-    ran: 0, vramBytes: 0, expertHostBytes: 0, vramLimit: Infinity, blocksPerSec: null, lastStopReason: null,
+    ran: 0, vramBytes: 0, expertHostBytes: 0, vramLimit: Infinity, ceilingBytes: Infinity, gpuKey: null, blocksPerSec: null, lastStopReason: null,
     lastPromptTokens: 0, lastFed: 0, lastShared: 0, lastProfile: null, hybrid: false, meshTag: null,
     manifest: null, conversation: null, history: new Uint32Array(0), runner: null,
     congestion: null, share: null, capacity: null, offloadCost: null, claimCost: null,
@@ -257,6 +257,9 @@ export class EngineClient {
         return r?.vramBytes ?? 0;
     }
 
+    cacheUsage() { return this.call('cacheUsage'); }
+    clearCache() { return this.call('clearCache'); }
+
     // Fire and forget: the worker's generate() polls the flag this sets, and
     // with the closed loop the tokens already fed still arrive.
     stop() { if (this.#worker) this.call('stop').catch(() => {}); }
@@ -417,6 +420,8 @@ export class EngineClient {
     get vramBytes() { return this.snap.vramBytes; }
     get expertHostBytes() { return this.snap.expertHostBytes ?? 0; }
     get vramLimit() { return this.snap.vramLimit; }
+    get ceilingBytes() { return this.snap.ceilingBytes ?? Infinity; }
+    get gpuKey() { return this.snap.gpuKey ?? null; }
     get blocksPerSec() { return this.snap.blocksPerSec; }
     get lastStopReason() { return this.snap.lastStopReason; }
     get lastPromptTokens() { return this.snap.lastPromptTokens; }

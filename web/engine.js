@@ -10,6 +10,7 @@
 // One Engine is one mesh identity and one active generation at a time.
 
 import { adapterLabel } from './model/kernels.js';
+import { gpuFingerprint, safeCeilingBytes, trimRangeToCeiling, CEILING_HEADROOM } from './gpu-ceiling.js';
 import { checkDims, scratchBytes } from './model/model.js';
 import { claimCost, claimPositions, EXPERT_VRAM } from './model/budget.js';
 import { autoMode } from './moe-settings.js';
@@ -45,9 +46,14 @@ const GROW_PROGRESS_MS = 250;
 // of memory or a permanent failure (a 4xx) ends growth.
 const GROW_RETRY_MS = [15_000, 300_000];
 
-// GPU losses a tab recovers from by reloading a smaller holding. After this
-// many it stops lending until the page is reloaded.
-const MAX_LOSSES = 3;
+// Total GPU losses allowed before stopping lending (1 recovery reload on loss
+// #1; stop on loss #2) so repeated driver resets do not trigger Chrome's
+// WebGPU origin blocklist.
+const MAX_LOSSES = 2;
+
+// Error messages on a WebGPU device loss that point to memory exhaustion even
+// outside an active #check() pass (as opposed to sleep/resume or driver resets).
+const OOM_LOSS_RE = /out of memory|OUT_OF_DEVICE_MEMORY|OutOfMemory|MakeResident|memory|alloc/i;
 
 // A pass on a lost device can fail before or after `device.lost` resolves.
 // Wait a moment for it, so #onLost() handles a failure that a loss caused.
@@ -142,6 +148,8 @@ export class Engine {
     #vramLimit = Infinity;
     #growWake = null;        // resolve() of the promise a paused #growClaim() awaits
     #growPausedUnder = null; // the limit the pause note was emitted for; null while growing
+    #growPausedReason = null;// 'limit' | 'covered' | null
+    #targetDepth = 1;        // minimum mesh coverage depth growth aims for before parking
     #mtpTried = null;        // the runner the MTP head was last tried on
     #mtpWanted = false;      // load the MTP head at the head (constructor option)
     #keepWarm = true;        // run the keep-warm kernel while serving (constructor option)
@@ -153,6 +161,7 @@ export class Engine {
     #stream = null;          // the reply being streamed, if any
     #lastProfile = null;     // { level, samples }: one sample per job of the last generate()
     #gpuLabel = null;        // this tab's adapter name, reported on a profiled hop
+    #gpuKey = null;          // normalized fingerprint for persisting learned VRAM ceilings
     #onEvent;
     #growRetryMs = GROW_RETRY_MS;
     #loadOverride = null;    // test-only replacement for #load
@@ -163,7 +172,10 @@ export class Engine {
     #device = null;          // the device the runner lives on. A loss of any other is ignored
     #serveArgs = null;       // how serve() sized the runner, for a reload after a loss
     #good = null;            // [lo, hi): the holding the last whole pass ran on
+    #goodBytes = 0;          // Runner.vramBytes when #good passed
     #ceiling = Infinity;     // the most positions this GPU ran in one pass before a loss
+    #ceilingBytes = Infinity;// learned safe byte cap (persisted across reloads)
+    #ceilingHeadroom = CEILING_HEADROOM;
     #losses = 0;             // GPU losses so far
     #share = true;           // content-address pages (see the constructor)
     #gpu = null;             // navigator.gpu, or the platform's (connect's `platform.gpu`)
@@ -175,7 +187,8 @@ export class Engine {
     // later chat with the same prefix can be handed them (stage.js
     // #indexPages; off with ?share=0).
     constructor({ onEvent = () => {}, mtp = false, warm = true, batch = true,
-                  share = true, pleReader = null, expertDisk = null } = {}) {
+                  share = true, pleReader = null, expertDisk = null,
+                  targetDepth = 1, ceilingHeadroom = CEILING_HEADROOM } = {}) {
         this.#onEvent = onEvent;
         this.#mtpWanted = mtp;
         this.#keepWarm = warm;
@@ -183,6 +196,8 @@ export class Engine {
         this.#share = share;
         this.#pleReader = pleReader;
         this.#expertDisk = expertDisk;
+        this.#targetDepth = Math.max(1, targetDepth);
+        this.#ceilingHeadroom = ceilingHeadroom;
     }
 
     // Test-only: build an Engine around an existing net/router/runner,
@@ -200,14 +215,20 @@ export class Engine {
                      vramLimit = Infinity, grow = false, onEvent = () => {},
                      load = null, growRetryMs = GROW_RETRY_MS,
                      openDevice = null, serveArgs = null,
-                     manifest = null, offload = null, reader = null, ple = null } = {}) {
-        const engine = new Engine({ onEvent });
+                     manifest = null, offload = null, reader = null, ple = null,
+                     targetDepth = 1, ceilingBytes = Infinity,
+                     ceilingHeadroom = CEILING_HEADROOM, gpuLabel = null } = {}) {
+        const engine = new Engine({ onEvent, targetDepth, ceilingHeadroom });
         engine.#loadOverride = load;
         engine.#openOverride = openDevice;
         engine.#serveArgs = serveArgs;
         engine.#growRetryMs = growRetryMs;
         engine.#net = net;
         if (net && 'onRelease' in net) net.onRelease = (want, got) => engine.#onReclaimLost(want, got);
+        if (net && typeof net === 'object') {
+            const prevChange = net.onChange;
+            net.onChange = () => { engine.#wakeGrowth(); prevChange?.(); };
+        }
         engine.#router = router;
         engine.#runner = runner;
         engine.#manifest = manifest;
@@ -218,8 +239,14 @@ export class Engine {
         engine.#canPrompt = true;
         engine.#role = runner ? 'worker' : 'spectator';
         engine.#vramLimit = vramLimit;
+        engine.#ceilingBytes = ceilingBytes;
+        engine.#gpuLabel = gpuLabel;
+        engine.#gpuKey = gpuFingerprint(gpuLabel);
         if (device) engine.#adopt(device);
-        if (runner) engine.#good = [runner.lo, runner.have];
+        if (runner) {
+            engine.#good = [runner.lo, runner.have];
+            engine.#goodBytes = runner.vramBytes;
+        }
         if (grow) engine.#growClaim(device, dims).catch((err) => console.error('growClaim:', err));
         return engine;
     }
@@ -271,7 +298,7 @@ export class Engine {
             relayOnly,
             ran: () => this.#router?.ran ?? 0,
             onMessage: (h, payload, raw, from) => this.#router.route(h, payload, raw, from),
-            onChange: () => this.#emit('change'),
+            onChange: () => { this.#wakeGrowth(); this.#emit('change'); },
             onRelease: (want, got) => this.#onReclaimLost(want, got),
         });
         this.#net = net;
@@ -353,7 +380,8 @@ export class Engine {
     async serve({ blocks = null, vram = null, at = null, slowMs = 0, floor = null,
                   sessions = undefined, ctx = undefined, pageTokens = undefined,
                   snapEvery = undefined, snapSlots = undefined,
-                  waitMs = undefined, experts = undefined } = {}) {
+                  waitMs = undefined, experts = undefined,
+                  ceilings = null, ceilingBytes = null } = {}) {
         const { net, manifest, baseUrl } = this;
         // Chats kept in memory and the context window: the caller's numbers
         // (the dev harness), else the mesh's from the welcome. Read once: a
@@ -385,6 +413,10 @@ export class Engine {
 
             this.#emit('progress', { text: 'checking this GPU…' });
             const device = await this.#openDevice();
+            const persisted = ceilingBytes ?? (this.#gpuKey ? ceilings?.[this.#gpuKey]?.safeBytes : null) ?? Infinity;
+            if (Number.isFinite(persisted) && persisted > 0) {
+                this.#ceilingBytes = Math.min(this.#ceilingBytes, persisted);
+            }
             await this.#selfCheck(device);
 
             this.#emit('progress', { text: 'asking for a range of blocks…' });
@@ -392,11 +424,29 @@ export class Engine {
             // ?blocks= its first claim must already be its whole budget: the
             // page's VRAM limit, else OFFLOAD_DEFAULT_BYTES. Without this it
             // claimed the minimum, one block, and stayed there.
-            const budget = vram ?? (this.#offload && blocks == null
+            const effectiveMax = Math.min(this.#vramLimit, this.#ceilingBytes);
+            let budget = vram ?? (this.#offload && blocks == null
                 ? (Number.isFinite(this.#vramLimit) ? this.#vramLimit : OFFLOAD_DEFAULT_BYTES) : undefined);
-            const cap = at ? at[1] - at[0]
+            if (budget != null && Number.isFinite(this.#ceilingBytes)) {
+                budget = Math.min(budget, this.#ceilingBytes);
+            }
+            let cap = at ? at[1] - at[0]
                 : this.#capacity(d, net, { blocks, vram: budget, floor, sessions, slots,
                                            snaps: snapSlots, ctx: this.ctxMax });
+            // Clamp normal auto-growing floor claims by both the user's VRAM
+            // limit and any persisted GPU ceiling so a cap below the network
+            // floor refuses cleanly instead of claiming the floor and crashing.
+            if (!at && blocks == null && vram == null && Number.isFinite(effectiveMax)) {
+                const maxCap = this.#capacity(d, net, { vram: effectiveMax, sessions, slots,
+                                                        snaps: snapSlots, ctx: this.ctxMax });
+                cap = Math.min(cap, maxCap);
+                if (cap < Math.max(1, net.minBlocks || 1)) {
+                    const why = this.#ceilingBytes <= this.#vramLimit
+                        ? `this GPU's learned ${gib(this.#ceilingBytes)} ceiling`
+                        : `the ${gib(this.#vramLimit)} VRAM limit`;
+                    throw new Error(`${why} is below the cluster's ${net.minBlocks}-position minimum`);
+                }
+            }
             const range = await net.claim(cap, at);
             if (!range) {
                 throw new Error(`this tab offered ${cap} blocks and the network's minimum is ` +
@@ -467,6 +517,12 @@ export class Engine {
         }
     }
 
+    #wakeGrowth() {
+        const wake = this.#growWake;
+        this.#growWake = null;
+        wake?.();
+    }
+
     // The limit background growth pauses under. #growClaim() re-reads it on
     // every step, so a lower limit takes effect at the next one; a higher one
     // also wakes a loop parked at the limit, which grows on from the holding
@@ -474,9 +530,7 @@ export class Engine {
     // wake, so its holding stays fixed.
     setVramLimit(bytes) {
         this.#vramLimit = bytes;
-        const wake = this.#growWake;
-        this.#growWake = null;
-        wake?.();
+        this.#wakeGrowth();
     }
 
     get manifest() { return this.#manifest; }
@@ -694,7 +748,10 @@ export class Engine {
     // announced, and tells #onLost() which step to undo.
     async #check(r) {
         const warm = await r.warmup(r.lo, r.have);
-        if (this.#runner === r) this.#good = [r.lo, r.have];
+        if (this.#runner === r) {
+            this.#good = [r.lo, r.have];
+            this.#goodBytes = r.vramBytes;
+        }
         return warm;
     }
 
@@ -743,11 +800,31 @@ export class Engine {
             if (r.hi - r.lo >= this.#ceiling) {
                 this.#emit('status', {
                     code: 'ceiling',
+                    ceilingBytes: this.#ceilingBytes,
                     text: `Stopped growing at ${describeRange(r.lo, r.have, L)}: this GPU lost ` +
                         `its device running more than ${this.#ceiling} positions at once.`,
                 });
                 return;
             }
+
+            // Stop growing once the mesh already covers every position to the
+            // target redundancy depth (default 1), and park so a departing peer
+            // wakes the loop to fill the gap.
+            const cov = net.coverage;
+            const minD = cov?.r ?? (cov?.depths?.length ? Math.min(...cov.depths) : 0);
+            if (minD >= this.#targetDepth) {
+                if (this.#growPausedReason !== 'covered') {
+                    this.#growPausedReason = 'covered';
+                    this.#emit('status', {
+                        code: 'covered',
+                        text: `Paused growing at ${describeRange(r.lo, r.have, L)}: ` +
+                            `the cluster already covers the whole model.`,
+                    });
+                }
+                await new Promise((resolve) => { this.#growWake = resolve; });
+                continue;
+            }
+            const wokeFromCovered = this.#growPausedReason === 'covered';
 
             const idle = performance.now() - r.lastJobAt;
             if (idle < GROWTH_QUIET_MS) {
@@ -807,11 +884,22 @@ export class Engine {
                 // and its KV or recurrent state, or an end's table.
                 const next = dir === 'left' ? r.lo - 1 : r.hi;
                 const needed = r.vramBytes + this.#cost(d, r, next);
+                if (needed > this.#ceilingBytes) {
+                    this.#emit('status', {
+                        code: 'ceiling',
+                        ceilingBytes: this.#ceilingBytes,
+                        text: `Stopped growing at ${describeRange(r.lo, r.have, L)}: the next ` +
+                            `position would take this tab to ${gib(needed)}, past this GPU's ` +
+                            `learned ${gib(this.#ceilingBytes)} ceiling.`,
+                    });
+                    return;
+                }
                 if (needed > this.#vramLimit) {
                     // The loop parks until setVramLimit() wakes it, so a
                     // raised limit grows on from what is already in VRAM. One
                     // note per limit value, so a visitor trying several values
                     // gets one note each rather than one per step.
+                    this.#growPausedReason = 'limit';
                     if (this.#growPausedUnder !== this.#vramLimit) {
                         this.#growPausedUnder = this.#vramLimit;
                         this.#emit('status', {
@@ -828,9 +916,21 @@ export class Engine {
                 }
                 if (this.#growPausedUnder !== null) {
                     this.#growPausedUnder = null;
+                    if (this.#growPausedReason === 'limit') this.#growPausedReason = null;
                     this.#emit('status', {
                         code: 'limit-room',
                         text: `The VRAM limit has room again: growing on from ` +
+                            `${describeRange(r.lo, r.have, L)}.`,
+                    });
+                }
+                // Emit covered-open only once we know the next step also fits
+                // under #ceilingBytes and #vramLimit, so the download bar never
+                // gets stuck open on a peer already parked at its VRAM limit.
+                if (wokeFromCovered) {
+                    this.#growPausedReason = null;
+                    this.#emit('status', {
+                        code: 'covered-open',
+                        text: `The cluster needs more coverage: resuming growth from ` +
                             `${describeRange(r.lo, r.have, L)}.`,
                     });
                 }
@@ -914,6 +1014,18 @@ export class Engine {
                 }
                 await rollback();
                 const r2 = this.#runner;
+                if (/ran out of memory/i.test(err?.message ?? '') && this.#losses === 0 && this.#goodBytes > 0) {
+                    const safeBytes = safeCeilingBytes(this.#goodBytes, this.#ceilingHeadroom);
+                    this.#ceilingBytes = Math.min(this.#ceilingBytes, safeBytes);
+                    this.#emit('ceiling-learned', {
+                        gpuKey: this.#gpuKey,
+                        gpuLabel: this.#gpuLabel,
+                        lastGoodBytes: this.#goodBytes,
+                        failedBytes: r2 ? r2.vramBytes + this.#cost(d, r2, dir === 'left' ? r2.lo - 1 : r2.hi) : 0,
+                        safeBytes,
+                        reason: 'oom',
+                    });
+                }
                 this.#emit('status', {
                     code: 'grow-stopped', cause: err,
                     text: `Stopped growing at ${describeRange(r2.lo, r2.have, L)} (${err.message}). ` +
@@ -931,9 +1043,10 @@ export class Engine {
         const draft = { ...d, linear: undefined, vocab: d.mtp.draftVocab };
         const needed = r.vramBytes + mtpBytes(d, { nMax: r.nMax, slots: r.slots })
             + scratchBytes(draft, r.tMax, r.nMax);
-        if (needed > this.#vramLimit) {
+        const cap = Math.min(this.#vramLimit, this.#ceilingBytes);
+        if (needed > cap) {
             this.#emit('status', { code: 'mtp', text: `Not loading the MTP draft head: it would take this tab to ` +
-                `${gib(needed)}, past its ${gib(this.#vramLimit)} VRAM limit.` });
+                `${gib(needed)}, past its ${gib(cap)} VRAM limit.` });
             return;
         }
         try {
@@ -1094,14 +1207,15 @@ export class Engine {
     #onReclaimLost(want, got) {
         if (!this.#runner && this.#role === 'spectator') return;
         const dev = this.#device;
+        const runner = this.#runner;
         this.#device = null;
         this.#runner = null;
         this.#closeReader();
         this.#good = null;
+        this.#goodBytes = 0;
         this.#role = 'spectator';
-        const wake = this.#growWake;
-        this.#growWake = null;
-        wake?.();
+        this.#wakeGrowth();
+        try { runner?.destroy?.(); } catch { /* already gone */ }
         try { dev?.destroy?.(); } catch { /* already gone */ }
         const L = this.#dims?.n_layer;
         const was = want && L != null ? describeRange(want[0], want[1], L)
@@ -1122,6 +1236,16 @@ export class Engine {
         const reader = this.#reader;
         this.#reader = null;
         reader?.close();
+    }
+
+    // Cost of one position `p` within a range starting at `lo` (counting a tied
+    // embedding/head table only once).
+    #posCost(d, r, p, lo) {
+        const tied = d.tied_lm_head !== false;
+        if (p === 0) return endBytes(d, 'embed');
+        if (p === positions(d.n_layer) - 1) return tied && lo === 0 ? 0 : endBytes(d, 'head');
+        return blockBytes(d, { nMax: r.nMax, slots: r.slots, sessions: r.sessions,
+                               snaps: r.snapSlots, index: p - 1 });
     }
 
     // What position `p` will add to `r.vramBytes`, from the manifest's file
@@ -1145,6 +1269,7 @@ export class Engine {
 
         const gpu = await adapterLabel(adapter);
         this.#gpuLabel = gpu;
+        this.#gpuKey = gpuFingerprint(gpu);
         console.log(`WebGPU adapter: ${gpu}  (maxBufferSize `
             + `${(adapter.limits.maxBufferSize / 2 ** 20).toFixed(0)} MiB)`);
         this.#emit('progress', { text: `GPU: ${gpu}` });
@@ -1196,28 +1321,69 @@ export class Engine {
     #onLost(device, info) {
         if (info.reason === 'destroyed' || device !== this.#device) return;
         const r = this.#runner;
+        const d = this.#dims;
         const held = r && r.have > r.lo ? [r.lo, r.have] : null;
         const size = (x) => (x ? x[1] - x[0] : 0);
         const good = this.#good;
-        const target = !held ? null
+        const lastGoodBytes = this.#goodBytes;
+        const failedBytes = r?.vramBytes ?? 0;
+        let fixedBytes = 0;
+        if (r && d && held) {
+            let heldPosBytes = 0;
+            for (let p = held[0]; p < held[1]; p++) heldPosBytes += this.#posCost(d, r, p, held[0]);
+            fixedBytes = Math.max(0, failedBytes - heldPosBytes);
+        }
+
+        let target = !held ? null
             : size(good) < size(held) ? good
             : size(held) > 1 ? [held[0], held[1] - 1] : null;
         this.#device = null;
         this.#runner = null;
         this.#closeReader();
         this.#good = null;
+        this.#goodBytes = 0;
         this.#role = 'spectator';
-        const wake = this.#growWake;
-        this.#growWake = null;
-        wake?.();
+        this.#wakeGrowth();
+        try { r?.destroy?.(); } catch { /* already gone */ }
+        try { device?.destroy?.(); } catch { /* already gone */ }
         this.#net?.release();
         this.#losses++;
+
+        // Only teach a persisted ceiling when the loss actually looks like
+        // memory exhaustion: either it happened while checking a newly added
+        // position (`size(good) < size(held)`) or the driver message names a
+        // memory/residency failure. Stray sleep/resume or driver resets on a
+        // steady-state holding recover without permanently capping the GPU.
+        // Also only record on the first clean-device loss in this session so
+        // degraded retries cannot poison the cap.
+        const minBlocks = Math.max(1, this.#net?.minBlocks || 1);
+        const diedDuringCheck = held != null && size(good) < size(held);
+        const oomLikeLoss = diedDuringCheck || OOM_LOSS_RE.test(String(info?.message ?? ''));
+        if (this.#losses === 1 && oomLikeLoss && lastGoodBytes > 0) {
+            const safeBytes = safeCeilingBytes(lastGoodBytes, this.#ceilingHeadroom);
+            this.#ceilingBytes = Math.min(this.#ceilingBytes, safeBytes);
+            this.#emit('ceiling-learned', {
+                gpuKey: this.#gpuKey,
+                gpuLabel: this.#gpuLabel,
+                lastGoodBytes,
+                failedBytes,
+                safeBytes,
+                reason: 'device-lost',
+            });
+        }
+        if (target && Number.isFinite(this.#ceilingBytes) && d && r) {
+            target = trimRangeToCeiling(target, this.#ceilingBytes, {
+                minBlocks,
+                fixedBytes,
+                costOf: (p, lo) => this.#posCost(d, r, p, lo),
+            });
+        }
         this.#emit('change');
 
-        const L = this.#dims?.n_layer;
+        const L = d?.n_layer;
         const was = held ? describeRange(held[0], held[1], L) : 'nothing yet';
         const n = target ? target[1] - target[0] : 0;
-        if (!target || n < Math.max(1, this.#net?.minBlocks || 1) || this.#losses > MAX_LOSSES
+        if (!target || n < minBlocks || this.#losses >= MAX_LOSSES
             || !this.#serveArgs) {
             this.#emit('status', {
                 code: 'gpu-lost', cause: info,
@@ -1479,17 +1645,17 @@ export class Engine {
 
     drop() {
         const dev = this.#device;
+        const runner = this.#runner;
         this.#device = null;
         this.#runner = null;
         this.#role = 'spectator';
-        const wake = this.#growWake;
-        this.#growWake = null;
-        wake?.();
+        this.#wakeGrowth();
         this.#closeReader();
         const ple = this.#ple;
         this.#ple = null;
         Promise.resolve(ple?.reader?.close?.()).catch((err) => console.warn('ple reader close:', err));
         this.#net?.stop();
+        try { runner?.destroy?.(); } catch { /* already gone */ }
         dev?.destroy?.();
     }
 
@@ -1524,6 +1690,8 @@ export class Engine {
     get lastShared() { return this.#router?.lastShared ?? 0; }
     get blocksPerSec() { return this.#sp; }
     get vramLimit() { return this.#vramLimit; }
+    get ceilingBytes() { return this.#ceilingBytes; }
+    get gpuKey() { return this.#gpuKey; }
     get lastStopReason() { return this.#lastStopReason; }
     get lastPromptTokens() { return this.#lastPromptTokens; }
     get lastFed() { return this.#lastFed; }

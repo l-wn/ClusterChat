@@ -19,6 +19,7 @@ import { uploadF32, uploadF16, uploadQ8, isQ8, q8Of, DIMS, MOE_EXPERTS_MAX } fro
 import { DTYPE_BYTES, storedBytes, fileBytes, rowWidth } from '../split.js';
 
 import { isSource, openSource } from './sources.js';
+import { getWeightCache, openCachedWeight, readCachedBuffer, fetchAndCacheWeight, evictCachedWeight } from './weight-cache.js';
 
 // Weight formats the kernels can read. f16 and q8 reduce the download and the
 // VRAM a range costs. The shaders convert to f32 on read, so all accumulation
@@ -500,14 +501,9 @@ async function fetchWhole(url, { stallMs, onBytes } = {}) {
     throw err;
 }
 
-// `bytes` is the file's size from the manifest (split.js's fileBytes()), used
-// only to choose between the two paths. `stallMs` and `retries` override the
-// watchdog and the per-range attempt count; both are for tests.
-export async function loadFile(baseUrl, filename, onBytes,
-                               { bytes, stallMs, retries } = {}) {
-    // A source's files do not exist anywhere: its provider produces each on
-    // the way in (for a checkpoint, from byte ranges of its safetensors).
-    if (isSource(baseUrl)) return (await openSource(baseUrl)).buffer(filename, onBytes);
+// Uncached HTTP fetch (whole-file GET with ranged resume fallback).
+async function loadFileUncached(baseUrl, filename, onBytes,
+                                { bytes, stallMs, retries } = {}) {
     const url = `${baseUrl}/${filename}`;
 
     // Whole file first, so a cached copy is used and a new one can be cached.
@@ -579,6 +575,40 @@ export async function loadFile(baseUrl, filename, onBytes,
     return out.buffer;
 }
 
+// Fetch a weight file as either a sliceable OPFS handle (when cached, avoiding
+// holding a multi-GB ArrayBuffer in RAM during upload) or an ArrayBuffer.
+async function loadBlob(baseUrl, filename, onBytes, { bytes, stallMs, retries } = {}) {
+    // A source's files do not exist anywhere: its provider produces each on
+    // the way in (for a checkpoint, from byte ranges of its safetensors).
+    if (isSource(baseUrl)) return { buffer: await (await openSource(baseUrl)).buffer(filename, onBytes) };
+    if (bytes > 0 && getWeightCache()) {
+        return fetchAndCacheWeight(baseUrl, filename, {
+            bytes,
+            onBytes,
+            wholeMax: WHOLE_MAX,
+            chunkBytes: CHUNK,
+            fetchRange,
+            downloadBuffer: () => loadFileUncached(baseUrl, filename, onBytes, { bytes, stallMs, retries }),
+            stallMs,
+            retries,
+        });
+    }
+    return { buffer: await loadFileUncached(baseUrl, filename, onBytes, { bytes, stallMs, retries }) };
+}
+
+// `bytes` is the file's size from the manifest (split.js's fileBytes()), used
+// to choose between the whole-file / ranged paths and to verify OPFS cache
+// hits. `stallMs` and `retries` override the watchdog and per-range attempts.
+export async function loadFile(baseUrl, filename, onBytes,
+                               { bytes, stallMs, retries } = {}) {
+    const res = await loadBlob(baseUrl, filename, onBytes, { bytes, stallMs, retries });
+    if (res.handle) {
+        try { return await readCachedBuffer(res.handle); }
+        finally { await res.handle.close?.(); }
+    }
+    return res.buffer;
+}
+
 // loadFile for a consumer that wants the bytes as they arrive instead of one
 // ArrayBuffer at the end: each ranged chunk goes to `sink(at, bytes)` and is
 // then dropped, so a file larger than memory can stream into an OPFS copy or
@@ -638,8 +668,25 @@ export async function loadFileInto(baseUrl, filename, sink,
     }
 }
 
+// Read a typed view of [offset, offset + size) from either an ArrayBuffer
+// (zero-copy view) or a cached file reader `{ byteLength, read(from, to) }`
+// (one tensor slice in RAM at a time).
+async function readTensorView(blob, Arr, elemBytes, offset, size) {
+    if (typeof blob.read === 'function') {
+        const chunk = await blob.read(offset, offset + size);
+        if (chunk.byteLength !== size) {
+            throw new Error(`cached tensor short read at ${offset}: got ${chunk.byteLength}, expected ${size}`);
+        }
+        return new Arr(chunk.buffer, chunk.byteOffset, size / elemBytes);
+    }
+    return new Arr(blob, offset, size / elemBytes);
+}
+
 // One .bin → { name: GPUBuffer }, checking each tensor's shape against
 // `expected`, which maps name → shape.
+//
+// `blob` is either an ArrayBuffer or a sliceable cached handle
+// `{ byteLength, read(from, to) }`.
 //
 // f16 and q8 bytes are uploaded unchanged, and the shaders reinterpret them.
 //
@@ -702,10 +749,9 @@ async function uploadTensors(device, blob, entries, filename, expected, dtype = 
                 if (e.offset < 0 || e.offset + e.size > blob.byteLength
                     || e.scales_offset < 0 || e.scales_offset + e.scales_size > blob.byteLength)
                     throw new Error(`${filename}:${name} q8 range exceeds file size ${blob.byteLength}`);
-                out[name] = uploadQ8(device,
-                    new Uint8Array(blob, e.offset, e.size),
-                    new Float32Array(blob, e.scales_offset, e.scales_size / 4),
-                    e.group);
+                const data = await readTensorView(blob, Uint8Array, 1, e.offset, e.size);
+                const scales = await readTensorView(blob, Float32Array, 4, e.scales_offset, e.scales_size);
+                out[name] = uploadQ8(device, data, scales, e.group);
                 total += e.size + e.scales_size;
                 continue;
             }
@@ -722,7 +768,7 @@ async function uploadTensors(device, blob, entries, filename, expected, dtype = 
             if (e.offset < 0 || e.offset + e.size > blob.byteLength)
                 throw new Error(`${filename}:${name} range [${e.offset}, ${e.offset + e.size}) `
                     + `exceeds file size ${blob.byteLength}`);
-            out[name] = upload(device, new Arr(blob, e.offset, e.size / bytes));
+            out[name] = upload(device, await readTensorView(blob, Arr, bytes, e.offset, e.size));
             total += e.size;
         }
         for (const e of entries) {
@@ -1007,18 +1053,33 @@ function dtypeOf(device, manifest, baseUrl) {
     return dtype;
 }
 
+// Upload tensors from a loaded blob, closing any OPFS handle afterwards and
+// evicting the cached file if a non-OOM structural/short-read error occurs.
+async function uploadLoaded(device, res, baseUrl, entries, filename, expected, dtype, opts) {
+    try {
+        return await uploadTensors(device, res.handle ?? res.buffer, entries, filename, expected, dtype, opts);
+    } catch (err) {
+        if (res.cached && !/ran out of memory/i.test(err?.message ?? '')) {
+            await evictCachedWeight(baseUrl, filename);
+        }
+        throw err;
+    } finally {
+        await res.handle?.close?.();
+    }
+}
+
 // Load and upload one block, the unit a peer downloads and starts serving.
 // `index` is the block's index in the model, not in the caller's range.
 export async function loadBlock(device, { baseUrl, manifest, d, index,
                                           onBytes, experts } = {}) {
     baseUrl ??= await activeWeights();
     const fn = `block_${String(index).padStart(2, '0')}.bin`;
-    const blob = await loadFile(baseUrl, fn, onBytes, { bytes: fileBytes(manifest, fn) });
+    const res = await loadBlob(baseUrl, fn, onBytes, { bytes: fileBytes(manifest, fn) });
     // The kind comes from the manifest's layer_types ('full_attention' when
     // absent). It is attached to the weights, and model.js's block()
     // dispatches on it.
     const kind = d.layer_types?.[index] ?? 'full_attention';
-    const uploaded = await uploadTensors(device, blob, manifest.files[fn], fn,
+    const uploaded = await uploadLoaded(device, res, baseUrl, manifest.files[fn], fn,
         blockShapes(d, kind, index), dtypeOf(device, manifest, baseUrl));
     // A MoE block's routed expert tables ride in their own file. Resident
     // path: fetched and stacked here; an offloading engine skips this and
@@ -1043,10 +1104,10 @@ export async function loadMtp(device, { baseUrl, manifest, d, onBytes } = {}) {
     baseUrl ??= await activeWeights();
     if (!d.mtp) throw new Error(`${manifest?.model ?? baseUrl} has no MTP head`);
     const fn = d.mtp.file, H = d.hidden, V = d.mtp.draftVocab;
-    const blob = await loadFile(baseUrl, fn, onBytes, { bytes: fileBytes(manifest, fn) });
+    const res = await loadBlob(baseUrl, fn, onBytes, { bytes: fileBytes(manifest, fn) });
     const shapes = { ...fullAttnBlockShapes(d), enorm: [H], hnorm: [H], fc_e: [H, H], fc_h: [H, H],
                      mtp_norm: [H], embed_draft: [V, H], head_draft: [V, H] };
-    const uploaded = await uploadTensors(device, blob, manifest.files[fn], fn, shapes,
+    const uploaded = await uploadLoaded(device, res, baseUrl, manifest.files[fn], fn, shapes,
         dtypeOf(device, manifest, baseUrl));
     return Object.assign(uploaded, { kind: 'full_attention', draftVocab: V });
 }
@@ -1060,19 +1121,20 @@ export async function loadClient(device, { baseUrl, manifest, d,
     baseUrl ??= await activeWeights();
     const dtype = dtypeOf(device, manifest, baseUrl);
 
-    const blob = await loadFile(baseUrl, 'client.bin', onBytes,
+    const cRes = await loadBlob(baseUrl, 'client.bin', onBytes,
         { bytes: fileBytes(manifest, 'client.bin') });
-    const out = await uploadTensors(device, blob, manifest.files['client.bin'], 'client.bin',
-        { wte: [d.vocab, d.hidden], ...endNormShapes(d) }, dtype);   // read as [N, K]
+    const out = await uploadLoaded(device, cRes, baseUrl, manifest.files['client.bin'],
+        'client.bin', { wte: [d.vocab, d.hidden], ...endNormShapes(d) }, dtype);   // read as [N, K]
 
     if (!d.tied_lm_head) {
         // Uses the same onBytes as client.bin: loadWeights() counts both
         // files as one unit of progress.
         try {
-            const lmBlob = await loadFile(baseUrl, 'lm_head.bin', onBytes,
+            const lmRes = await loadBlob(baseUrl, 'lm_head.bin', onBytes,
                 { bytes: fileBytes(manifest, 'lm_head.bin') });
-            const head = await uploadTensors(device, lmBlob, manifest.files['lm_head.bin'],
-                'lm_head.bin', { lm_head: [d.vocab, d.hidden] }, dtype);
+            const head = await uploadLoaded(device, lmRes, baseUrl,
+                manifest.files['lm_head.bin'], 'lm_head.bin',
+                { lm_head: [d.vocab, d.hidden] }, dtype);
             out.lm_head = head.lm_head;
             out.bytes += head.bytes;
         } catch (err) {
@@ -1104,11 +1166,10 @@ export async function loadEmbed(device, { baseUrl, manifest, d, onBytes, have } 
     // already holds stays the caller's.
     const missing = Object.fromEntries(Object.entries(endShapes)
         .filter(([n]) => !have?.[n]));
-    const blob = await loadFile(baseUrl, 'client.bin', onBytes,
+    const res = await loadBlob(baseUrl, 'client.bin', onBytes,
         { bytes: fileBytes(manifest, 'client.bin') });
-    return uploadTensors(device, blob, manifest.files['client.bin'], 'client.bin',
-        { wte: [d.vocab, d.hidden], ...missing }, dtype,
-        { strict: false });
+    return uploadLoaded(device, res, baseUrl, manifest.files['client.bin'],
+        'client.bin', { wte: [d.vocab, d.hidden], ...missing }, dtype, { strict: false });
 }
 
 // What the last position needs: the final norm and the LM head. On a tied
@@ -1142,10 +1203,11 @@ export async function loadHead(device, { baseUrl, manifest, d, onBytes, have } =
         out.bytes += loadedNorm.bytes;
     }
     try {
-        const blob = await loadFile(baseUrl, 'lm_head.bin', onBytes,
+        const res = await loadBlob(baseUrl, 'lm_head.bin', onBytes,
             { bytes: fileBytes(manifest, 'lm_head.bin') });
-        const head = await uploadTensors(device, blob, manifest.files['lm_head.bin'],
-            'lm_head.bin', { lm_head: [d.vocab, d.hidden] }, dtype);
+        const head = await uploadLoaded(device, res, baseUrl,
+            manifest.files['lm_head.bin'], 'lm_head.bin',
+            { lm_head: [d.vocab, d.hidden] }, dtype);
         out.lm_head = head.lm_head;
         out.bytes += head.bytes;
     } catch (err) {
@@ -1157,9 +1219,10 @@ export async function loadHead(device, { baseUrl, manifest, d, onBytes, have } =
 
 // client.bin's pre-head collapse tensors only (endNormShapes: `norm`, or an
 // hc checkpoint's mixer trio), with one ranged request for their bytes — they
-// are written consecutively after `wte`, so one span covers them. A server
-// that ignores Range answers with the whole file, which is used. On any other
-// failure the whole file is fetched with loadFile().
+// are written consecutively after `wte`, so one span covers them. Checks OPFS
+// first if client.bin is already cached locally. A server that ignores Range
+// answers with the whole file, which is used. On any other failure the whole
+// file is fetched with loadBlob().
 async function loadNorm(device, { baseUrl, manifest, d, dtype }) {
     const entries = manifest.files['client.bin'];
     const expected = endNormShapes(d);
@@ -1173,6 +1236,20 @@ async function loadNorm(device, { baseUrl, manifest, d, dtype }) {
     // Entries rebased to the span, scales included, so the views line up.
     const rebased = wanted.map((e) => ({ ...e, offset: e.offset - lo,
         ...(e.scales_offset != null && { scales_offset: e.scales_offset - lo }) }));
+    if (!isSource(baseUrl)) {
+        const cached = await openCachedWeight(baseUrl, 'client.bin', fileBytes(manifest, 'client.bin'));
+        if (cached) {
+            try {
+                const slice = await cached.read(lo, hi);
+                if (slice.byteLength === hi - lo) {
+                    const buf = slice.byteOffset === 0 && slice.byteLength === slice.buffer.byteLength
+                        ? slice.buffer : slice.slice().buffer;
+                    return await uploadTensors(device, buf, rebased, 'client.bin', expected, dtype);
+                }
+            } catch { /* fall through to network range */ }
+            finally { await cached.close?.(); }
+        }
+    }
     try {
         const { status, buf } = isSource(baseUrl)
             ? { status: 206, buf: await (await openSource(baseUrl)).buffer('client.bin', null, { from: lo, to: hi }) }
@@ -1188,9 +1265,14 @@ async function loadNorm(device, { baseUrl, manifest, d, dtype }) {
         console.warn(`client.bin: could not fetch the final norm as a range `
             + `(${err.message}); fetching the whole file`);
     }
-    const blob = await loadFile(baseUrl, 'client.bin', undefined,
+    const res = await loadBlob(baseUrl, 'client.bin', undefined,
         { bytes: fileBytes(manifest, 'client.bin') });
-    return uploadTensors(device, blob, entries, 'client.bin', expected, dtype, { strict: false });
+    try {
+        return await uploadTensors(device, res.handle ?? res.buffer, entries, 'client.bin',
+            expected, dtype, { strict: false });
+    } finally {
+        await res.handle?.close?.();
+    }
 }
 
 // Returns the weights object plus the dims it was loaded with. Pass those dims
