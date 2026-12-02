@@ -1,7 +1,8 @@
 // The pre-join screen: peer.html's <dialog id="welcome">, full screen. It asks
-// how much GPU memory to lend, and pressing "Join and chat" is the visitor's
-// agreement to the terms. askWelcome() resolves with the answer, and peer.js
-// does not open the GPU before that.
+// how much GPU memory to lend, grounded in detected hardware (gpu-detect.js)
+// with a finite safe limit and a friction-gated Danger Zone. Pressing "Join
+// and chat" is the visitor's agreement to the terms. askWelcome() resolves
+// with the answer, and peer.js does not open the GPU before that.
 //
 // The model bar shows the cluster being joined, one cell per piece. The
 // pieces this tab would hold at the amount on the slider are previewed in
@@ -11,11 +12,14 @@
 // The public demo has a limit on people chatting (signal-server.js's
 // MAX_PEOPLE). At it, the card says so and Join waits until a spot frees.
 // A visitor lending their GPU can still join, to lend, and chats once a spot
-// frees. A tab turned away
-// at the limit on tabs sees the same card while net.js retries.
+// frees. A tab turned away at the limit on tabs sees the same card while
+// net.js retries.
 //
 // A browser that can't lend (no WebGPU, no adapter, or only a software one)
-// gets the slider locked at zero and a line saying why.
+// gets the slider locked at zero and a line saying why. A browser that hides
+// its GPU (Firefox, Safari, Brave) asks the visitor to pick their GPU memory
+// tier before unlocking the lending slider (chatting without lending stays
+// open).
 //
 // It shows each time a tab arrives at a cluster, and not when that tab
 // reloads: answering marks the cluster joined for the tab (joinedKey, in
@@ -25,8 +29,11 @@
 
 import { readInvite, inviteFrom, inviteExperts, inviteExpertVram } from './room.js';
 import { depths, holding } from './split.js';
-import { lendSlider, previewRange, cellsFor, limitGb, DEFAULT_GB, MAX_GB } from './lend.js';
+import { lendSlider, previewRange, cellsFor, limitGb, DEFAULT_GB } from './lend.js';
 import { moeRows } from './moe-settings.js';
+import { createCeilingStore } from './gpu-ceiling.js';
+import { detectGpu, createHardwareStore, HIGH_VRAM_WARN_GB } from './gpu-detect.js';
+import { mountHardwareCard, mountDangerZone } from './gpu-ui.js';
 
 const KEY = 'chattorrent.welcome.v1';
 
@@ -55,8 +62,33 @@ function label(secret) {
 // public demo).
 export const joinedKey = (secret) => `chattorrent:joined:${secret ? label(secret) : 'public'}`;
 
+// One-shot sessionStorage token authorizing a single reload/navigation above
+// safeMaxGb (still bounded by hardMaxGb) after the user explicitly checked the
+// Danger Zone checkbox in Your GPU or on /create. Ordinary reloads never carry
+// this token and clamp strictly to safeMaxGb.
+const DANGER_RELOAD_KEY = 'chattorrent:danger-reload';
+
+export function allowDangerReload(gpuKey, limitGbVal) {
+    if (!gpuKey || !(limitGbVal > 0)) return;
+    try {
+        sessionStorage.setItem(DANGER_RELOAD_KEY, JSON.stringify({ gpuKey, limitGb: Math.round(limitGbVal) }));
+    } catch { /* ignore */ }
+}
+
+export function consumeDangerReload() {
+    try {
+        const raw = sessionStorage.getItem(DANGER_RELOAD_KEY);
+        sessionStorage.removeItem(DANGER_RELOAD_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.gpuKey === 'string' && Number.isFinite(parsed.limitGb)) return parsed;
+    } catch { /* ignore */ }
+    return null;
+}
+
 // Save a GPU choice: the Contribute drawer's, or the create page's.
-// `limit` is a value for the "Lend up to" field ("4gb"; "" means no limit).
+// `limit` is a finite value for the "Lend up to" field ("4gb"), or "" only
+// when `contribute` is false.
 //
 // `experts` and `expertGb` are a MoE cluster's per-person settings
 // (moe-settings.js), null for "as the cluster has it". Left out, the last
@@ -68,18 +100,6 @@ export function saveChoice({ contribute, limit, experts, expertGb }) {
            expertGb: expertGb !== undefined ? expertGb : v.expertGb ?? null });
 }
 
-// Whether this browser can lend its GPU. Asking for an adapter does not open
-// the GPU, so this runs before the visitor has agreed to anything.
-async function canLend() {
-    if (!navigator.gpu) return false;
-    try {
-        const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-        return !!adapter && !(adapter.info?.isFallbackAdapter ?? adapter.isFallbackAdapter);
-    } catch {
-        return false;
-    }
-}
-
 // Resolves with { contribute: boolean, limit: string, experts, expertGb }.
 export function askWelcome() {
     let secret = null;
@@ -88,17 +108,23 @@ export function askWelcome() {
     const joined = (() => { try { return sessionStorage.getItem(joinedKey(secret)) === '1'; } catch { return false; } })();
     if (saved && joined) {
         return Promise.resolve({ contribute: !!saved.contribute, limit: saved.limit ?? '',
-                                 experts: saved.experts ?? null, expertGb: saved.expertGb ?? null });
+                                 experts: saved.experts ?? null, expertGb: saved.expertGb ?? null,
+                                 fromReload: true, dangerConfirmed: false });
     }
 
     const $ = (id) => document.getElementById(id);
     const dlg = $('welcome');
     const barEl = $('previewBar');
+    const ceilingStore = createCeilingStore();
+    const hardwareStore = createHardwareStore();
 
     // The cluster: `L` pieces, the other computers' claims ({ lo, hi, have }),
     // the server's minimum claim `floor`, and `capacity(gb)`, how many pieces
     // this tab would hold at `gb`.
     let info = null;
+    let gpu = null;
+    let noGpu = false;
+    let userMovedSlider = false;
 
     // A MoE cluster's own settings, under Advanced: how much of what is lent
     // is expert cache, and where the experts wait. They start at the last
@@ -138,38 +164,55 @@ export function askWelcome() {
             : "Nobody else is here yet. You'd be the first.";
     }
 
+    const activeGb = () => (slider.locked ? 0 : slider.value);
+
     // Whether Join can be pressed: not while the demo is full, unless the
-    // visitor joins to lend.
+    // visitor joins to lend. Also reflects Danger Zone / high-VRAM styling.
     function renderGate() {
         const go = $('welcomeYes');
-        const atLimit = info.maxPeople != null && info.people >= info.maxPeople;
-        const blocked = info.full || (atLimit && !slider.value);
+        const gb = activeGb();
+        const atLimit = info?.maxPeople != null && info.people >= info.maxPeople;
+        const blocked = !!info?.full || (atLimit && !gb);
+        const overSafe = !!(gpu && !gpu.needsHardwarePick && gb > gpu.safeMaxGb);
+        const risky = overSafe || gb > HIGH_VRAM_WARN_GB;
         go.disabled = blocked;
+        go.classList?.toggle?.('danger-cta', !blocked && risky);
         go.textContent = blocked ? 'Full, waiting for a spot'
-            : atLimit ? 'Join and lend' : 'Join and chat';
-        if (info.full) {
+            : atLimit ? (overSafe ? `Join & lend ${gb} GB (risky)` : 'Join and lend')
+            : overSafe ? `Join & lend ${gb} GB (risky)`
+            : 'Join and chat';
+        if (info?.full) {
             $('lobbyLine').textContent = "The public demo is full right now. You'll get in when a spot opens.";
         } else if (atLimit) {
             $('lobbyLine').textContent = `Full right now: ${info.people} of ${info.maxPeople} people are chatting. `
-                + (slider.value ? 'You can lend your GPU now and chat once a spot frees up.'
+                + (gb ? 'You can lend your GPU now and chat once a spot frees up.'
                     : 'Wait until a spot frees up.');
         }
     }
 
     function render() {
-        if (!info) return;
-        if (!info.L) { renderGate(); return; }
-        renderLobby();
+        const gb = activeGb();
+        danger.setHighWarning(gb);
         renderGate();
+        if (!info || !info.L) {
+            if (noGpu) {
+                $('previewCaption').textContent = "This browser can't lend its GPU, but you can still chat. "
+                    + 'To lend, use desktop Chrome, Edge or Safari 26.';
+            } else if (gpu?.needsHardwarePick) {
+                $('previewCaption').textContent = 'Pick your GPU memory above to unlock lending, or join without lending to chat.';
+            }
+            return;
+        }
+        renderLobby();
         const { L, peers } = info;
         const cells = cellsFor(barEl, L);
         const pct = (n) => Math.round((n / L) * 100);
-        const gb = slider.value;
 
         // What runs now (downloaded pieces) and what is reserved (claims).
         const held = depths(peers.map((p) => ({ lo: p.lo, hi: p.have ?? p.hi })).filter(holding), L);
-        const moe = noGpu ? null : info.moe ?? null;
-        $('moeAdv').hidden = noGpu || !(moe || (linkMoe && info.modelGb == null));
+        const canConfigMoe = !noGpu && !gpu?.needsHardwarePick;
+        const moe = canConfigMoe ? info.moe ?? null : null;
+        $('moeAdv').hidden = !canConfigMoe || !(moe || (linkMoe && info.modelGb == null));
         const range = gb ? previewRange(peers.filter(holding), held, L, info.floor,
                                         info.capacity(gb, moe ? choice : undefined)) : null;
         const [lo, hi] = range ?? [0, 0];
@@ -207,42 +250,113 @@ export function askWelcome() {
             missing++;
             if (claimed[x]) coming++;
         }
-        $('previewCaption').textContent = !n
-            ? (now === L ? 'The cluster holds the whole model. You can chat without lending.'
-                : `${pct(now)}% held. Chat starts once the cluster holds all of it.`)
-            : withYou === L && now < L ? 'With you, the cluster holds the whole model.'
-            : withYou === L ? `You'd hold ${pct(n)}% as a second copy, so people can leave safely.`
-            : missing === coming
-                ? `${withYou > now ? `You'd add ${pct(withYou - now)}%.` : `You'd hold a second copy of ${pct(n)}%.`} ` +
-                  'The rest is downloading on another computer.'
-            : `You'd add ${pct(withYou - now)}%. It still needs ${100 - pct(withYou)}% more.`;
+
         if (noGpu) {
             $('previewCaption').textContent = "This browser can't lend its GPU, but you can still chat. "
                 + 'To lend, use desktop Chrome, Edge or Safari 26.';
+        } else if (gpu?.needsHardwarePick) {
+            $('previewCaption').textContent = 'Pick your GPU memory above to unlock lending, or click Join and chat to chat without lending.';
+        } else if (!n && gb > 0) {
+            $('previewCaption').textContent = `${gb} GB is below this model's minimum share. Invite peers to pool memory, or chat without lending.`;
+        } else if (!n) {
+            $('previewCaption').textContent = now === L
+                ? 'The cluster holds the whole model. You can chat without lending.'
+                : `${pct(now)}% held. Chat starts once the cluster holds all of it.`;
+        } else {
+            const coverageLine = withYou === L && now < L
+                ? 'With you, the cluster holds the whole model.'
+                : withYou === L
+                    ? `You'd hold ${pct(n)}% as a second copy, so people can leave safely.`
+                    : missing === coming
+                        ? `${withYou > now ? `You'd add ${pct(withYou - now)}%.` : `You'd hold a second copy of ${pct(n)}%.`} `
+                          + 'The rest is downloading on another computer.'
+                        : `You'd add ${pct(withYou - now)}%. It still needs ${100 - pct(withYou)}% more.`;
+            const lowVramHint = withYou < L && missing > coming && gpu
+                && (gpu.state === 'integrated' || gpu.safeMaxGb < (info.needGb ?? 0))
+                ? ' Invite others to pool memory rather than pushing past your safe cap.'
+                : '';
+            $('previewCaption').textContent = `${coverageLine} Uses up to ${gb} GB — stops automatically once the cluster covers the model.${lowVramHint}`;
         }
     }
 
-    // A first visit starts at 0: chat only, lending is opt-in. A saved
-    // "No limit" (`limit: ''` with `contribute: true`) starts at MAX_GB rather
-    // than dropping back down to DEFAULT_GB.
-    const start = saved
-        ? (saved.contribute ? (String(saved.limit ?? '').trim() === '' ? MAX_GB : limitGb(saved.limit) ?? DEFAULT_GB) : 0)
-        : 0;
+    // A first visit starts at 0: chat only, lending is opt-in. A returning
+    // lender starts from their saved finite limit (clamped to safeMaxGb once
+    // GPU detection resolves; legacy saved `limit: ''` clamps to safeMaxGb).
+    const wantsSavedLend = !!(saved && saved.contribute);
+    const savedGb = wantsSavedLend ? limitGb(saved.limit) : 0;
+    const start = wantsSavedLend ? (savedGb ?? DEFAULT_GB) : 0;
     const slider = lendSlider({
         bar: $('lendBar'), fill: $('lendYou'), handle: $('lendHandle'), out: $('lendOut'),
-        value: start, onChange: render,
+        value: start, hi: Math.max(DEFAULT_GB, start),
+        onChange: () => { userMovedSlider = true; render(); },
     });
+
     const ac = new AbortController();
     let answered = false;
-    let noGpu = false;
-    canLend().then((ok) => {
-        if (ok || answered) return;
-        noGpu = true;
-        $('moeAdv').hidden = true;
-        slider.lock();
-        $('lendOut').textContent = "Can't lend";
-        render();
+
+    const hwCard = mountHardwareCard($('welcomeGpu'), {
+        hardwareStore,
+        onPick: () => refreshGpu({ fromPick: true }),
     });
+    const danger = mountDangerZone($('welcomeDanger'), {
+        onToggle: (checked) => {
+            if (!gpu || !gpu.canLend || gpu.needsHardwarePick) return;
+            const hi = checked ? gpu.hardMaxGb : gpu.safeMaxGb;
+            const nextVal = checked ? slider.value : Math.min(slider.value, gpu.safeMaxGb);
+            slider.setRange({ hi, value: nextVal, dangerFrom: gpu.safeMaxGb });
+            const maxEl = $('welcomeMax');
+            if (maxEl) maxEl.textContent = checked ? `${hi} GB max (risky)` : `${gpu.safeMaxGb} GB safe`;
+            render();
+        },
+    });
+
+    function applyGpu(report, { initial = false, fromPick = false } = {}) {
+        if (answered) return;
+        const wasMasked = !!gpu?.needsHardwarePick;
+        gpu = report;
+        noGpu = !report.canLend;
+        hwCard.update(report);
+        danger.update(report);
+        const maxEl = $('welcomeMax');
+
+        if (!report.canLend) {
+            $('moeAdv').hidden = true;
+            slider.lock("Can't lend");
+            if (maxEl) maxEl.textContent = 'Unavailable';
+        } else if (report.needsHardwarePick) {
+            $('moeAdv').hidden = true;
+            slider.lock('Pick GPU first');
+            if (maxEl) maxEl.textContent = 'Pick GPU above';
+        } else {
+            const unlocked = danger.isUnlocked();
+            const hi = unlocked ? report.hardMaxGb : report.safeMaxGb;
+            let targetVal;
+            if (fromPick && wasMasked) {
+                // User just unlocked lending by picking their GPU tier: start
+                // at their safe limit (or saved finite limit) so the preview
+                // responds immediately.
+                targetVal = Math.min(report.safeMaxGb, savedGb ?? report.safeMaxGb);
+            } else if (initial && !userMovedSlider) {
+                // Fresh visits stay at 0; returning lenders clamp to safeMaxGb
+                // (including legacy saved "No limit" `limit: ''`).
+                targetVal = wantsSavedLend
+                    ? Math.min(savedGb ?? report.safeMaxGb, report.safeMaxGb)
+                    : 0;
+            } else {
+                targetVal = Math.min(slider.value, hi);
+            }
+            if (slider.locked) slider.unlock(targetVal);
+            slider.setRange({ hi, value: targetVal, dangerFrom: report.safeMaxGb });
+            if (maxEl) maxEl.textContent = unlocked ? `${hi} GB max (risky)` : `${report.safeMaxGb} GB safe`;
+        }
+        render();
+    }
+
+    function refreshGpu(opts = {}) {
+        detectGpu({ ceilingStore, hardwareStore }).then((r) => applyGpu(r, opts));
+    }
+    refreshGpu({ initial: true });
+
     document.addEventListener('cluster', (e) => {
         if (!e.detail?.L && !e.detail?.full) return;
         info = e.detail;
@@ -257,18 +371,19 @@ export function askWelcome() {
 
     return new Promise((resolve) => {
         $('welcomeYes').addEventListener('click', () => {
-            const gb = slider.value;
+            const gb = activeGb();
+            const dangerConfirmed = !!(gpu && !gpu.needsHardwarePick && gb > gpu.safeMaxGb && danger.isUnlocked());
             const answer = {
                 ...(gb ? { contribute: true, limit: `${gb}gb` } : { contribute: false, limit: '' }),
                 // Asked only in a MoE cluster; elsewhere the last answer stands.
-                ...(info?.moe && !noGpu ? choice : {}),
+                ...(info?.moe && !noGpu && !gpu?.needsHardwarePick ? choice : {}),
             };
             answered = true;
             ac.abort();
             saveChoice(answer);
             try { sessionStorage.setItem(joinedKey(secret), '1'); } catch { /* shown again on reload */ }
             dlg.close();
-            resolve({ experts: null, expertGb: null, ...answer });
+            resolve({ experts: null, expertGb: null, ...answer, fromReload: false, dangerConfirmed });
         }, { signal: ac.signal });
         dlg.showModal();
     });

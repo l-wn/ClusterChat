@@ -731,6 +731,127 @@ body.chats-docked { padding-left: var(--side); }
 .lend-bar.dragging .lend-handle { cursor: grabbing; }
 .lend-handle:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
 .lend-bar.locked { opacity: .35; pointer-events: none; }
+/* Subtle marker showing the safe-limit boundary when Danger Zone unlocks higher GB. */
+.lend-bar.has-danger::after {
+  content: "";
+  position: absolute;
+  top: -3px; bottom: -3px;
+  left: var(--safe-pct, 100%);
+  width: 2px;
+  background: var(--warn);
+  border-radius: 1px;
+  pointer-events: none;
+}
+.lend-bar.over-safe .lend-you { background: var(--err); }
+.lend-bar.over-safe .lend-handle { box-shadow: 0 0 0 2px var(--err), 0 2px 8px rgba(180, 35, 24, .28); }
+
+/* --- GPU hardware card, Danger Zone disclosure, high-VRAM warning, Storage --- */
+.gpu-card {
+  margin: 14px 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-lg);
+  background: var(--bg);
+  font-size: var(--t-xs);
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+#contrib .gpu-card { margin-top: 0; background: var(--surface); }
+.gpu-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.gpu-summary { min-width: 0; overflow-wrap: anywhere; }
+.gpu-summary b { font-weight: 600; color: var(--ink); }
+.gpu-line { margin: 0; }
+.gpu-line.muted { color: var(--muted); }
+.gpu-line.warn { color: var(--warn); font-weight: 500; }
+.gpu-note { margin: 6px 0 0; color: var(--muted); }
+.gpu-note.warn { color: var(--warn); }
+.gpu-chips-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 8px; }
+.gpu-chips-label { color: var(--muted); }
+.gpu-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+.gpu-chips-row .gpu-chips { margin-top: 0; }
+.gpu-chip {
+  font: 500 var(--t-xs)/1 var(--sans);
+  padding: 6px 9px;
+  border: 1px solid var(--rule-strong);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.gpu-chip:hover { border-color: var(--signal); color: var(--signal-ink); }
+.gpu-chip.on { background: var(--signal); border-color: var(--signal); color: var(--on-signal); }
+.gpu-chip.on:hover { background: var(--signal-hover); border-color: var(--signal-hover); color: var(--on-signal); }
+.gpu-help { margin-top: 8px; color: var(--muted); }
+.gpu-help summary { cursor: pointer; font-weight: 500; color: var(--muted); }
+.gpu-help summary:hover { color: var(--ink); }
+.gpu-help ul { margin: 6px 0 0; padding-left: 16px; }
+.gpu-help li + li { margin-top: 3px; }
+
+.inline-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: 500 var(--t-xs)/1 var(--sans);
+  color: var(--signal-ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  flex: none;
+}
+.inline-link:hover:not(:disabled) { color: var(--ink); border-color: transparent; }
+
+.vram-warn {
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border: 1px solid #ead2a8;
+  border-radius: var(--r);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: var(--t-xs);
+  line-height: 1.45;
+}
+
+.danger-zone {
+  margin-top: 12px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-lg);
+  padding: 8px 10px;
+  background: var(--bg);
+}
+.danger-zone[open] { border-color: #efc2bd; background: var(--err-soft); }
+.danger-zone summary {
+  cursor: pointer;
+  font-size: var(--t-xs);
+  font-weight: 500;
+  color: var(--muted);
+}
+.danger-zone[open] summary { color: var(--err); }
+.danger-body { margin-top: 8px; }
+.danger-copy { margin: 0 0 8px; font-size: var(--t-xs); line-height: 1.45; color: var(--ink-2); }
+.danger-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: var(--t-xs);
+  line-height: 1.4;
+  color: var(--err);
+  font-weight: 500;
+  cursor: pointer;
+}
+.danger-check input { margin-top: 2px; accent-color: var(--err); }
+
+button.primary.danger-cta {
+  background: var(--err);
+  border-color: var(--err);
+  color: #fff;
+}
+button.primary.danger-cta:hover:not(:disabled) {
+  background: #911c13;
+  border-color: #911c13;
+  color: #fff;
+}
+
+.storage-row button { flex: none; font-size: var(--t-xs); padding: 6px 10px; }
 
 .setup-go { width: 100%; height: 52px; margin-top: 22px; font-size: 16px; }
 .setup-legal { margin: 14px 0 0; font-size: var(--t-xs); line-height: 1.5; color: var(--muted); text-align: center; }

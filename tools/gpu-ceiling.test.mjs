@@ -8,6 +8,7 @@ import {
     CEILING_HEADROOM,
     CEILING_TTL_MS,
     DEFAULT_GPU_KEY,
+    adapterLabel,
     gpuFingerprint,
     safeCeilingBytes,
     trimRangeToCeiling,
@@ -42,6 +43,10 @@ console.log('gpuFingerprint');
         gpuFingerprint('') === DEFAULT_GPU_KEY
         && gpuFingerprint(null) === DEFAULT_GPU_KEY
         && gpuFingerprint('unidentified GPU (the browser reports nothing)') === DEFAULT_GPU_KEY);
+    ok('adapterLabel formats adapter.info fields without duplicating and handles empty/null adapters',
+        (await adapterLabel({ info: { vendor: 'nvidia', architecture: 'ada', device: '', description: '' } })) === 'nvidia · ada'
+        && (await adapterLabel({ info: { vendor: 'apple', architecture: 'apple' } })) === 'apple'
+        && (await adapterLabel(null)).startsWith('unidentified GPU'));
 }
 
 console.log('\nsafeCeilingBytes & trimRangeToCeiling');

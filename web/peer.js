@@ -25,10 +25,12 @@ import { runTurn } from './turn.js';
 import { makeMessage } from './message.js';
 import { summarize, formatLine, formatText } from './profile.js';
 import { readInvite, inviteModel, inviteExperts, inviteExpertVram, openRoom, inviteUrl, shellQuote, cleanName, NAME_MAX, nameKey, creatorKey, chatsKey, sessionsKey, snapsKey, ctxKey } from './room.js';
-import { saveChoice } from './welcome.js';
-import { lendSlider, limitGb, MAX_GB, DEFAULT_GB } from './lend.js';
+import { saveChoice, allowDangerReload, consumeDangerReload } from './welcome.js';
+import { lendSlider, limitGb, DEFAULT_GB } from './lend.js';
 import { PROBLEMS, classify, report, ContextFullError } from './errors.js';
-import { createCeilingStore } from './gpu-ceiling.js';
+import { createCeilingStore, gpuFingerprint } from './gpu-ceiling.js';
+import { detectGpu, createHardwareStore, HIGH_VRAM_WARN_GB } from './gpu-detect.js';
+import { mountHardwareCard, mountDangerZone } from './gpu-ui.js';
 import { persistStorage } from './hf/opfs-cache.js';
 import { openHistory, idbBackend, memoryBackend, newRecord, groupByDay, ConflictError } from './history.js';
 
@@ -40,6 +42,10 @@ let TURN_RE = stopRe(CHAT);
 
 let engine = null;
 const ceilingStore = createCeilingStore();
+const hardwareStore = createHardwareStore();
+let gpuReport = null;
+let drawerGpuCard = null;
+let drawerDanger = null;
 const state = { busy: false };
 
 // This tab's invite secret, or null in the global mesh. Kept only to build the
@@ -192,6 +198,7 @@ function handleEngineEvent(type, detail) {
             if (rec) {
                 console.info(`Learned GPU ceiling for ${detail.gpuKey}: `
                     + `${(rec.safeBytes / 2 ** 30).toFixed(2)} GiB (${detail.reason})`);
+                refreshDrawerGpu();
             }
             break;
         }
@@ -218,6 +225,7 @@ function handleEngineEvent(type, detail) {
                     showDownload(false);
                     break;
                 case 'limit-room':
+                case 'ceiling-cleared':
                     console.info(detail.text);
                     showDownload(true);
                     break;
@@ -880,6 +888,8 @@ function runs(depths, pred) {
 export async function boot(gpuConsent = Promise.resolve({ contribute: true, limit: '' })) {
     cacheDom();
     wireEvents();
+    const gpuReady = detectGpu({ ceilingStore, hardwareStore })
+        .then((r) => { applyDrawerGpu(r); return r; });
 
     // The mesh comes from the URL fragment. A damaged invite stops here,
     // before any socket opens. Falling back to the global mesh would put
@@ -1013,21 +1023,53 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
     }
 
     // The GPU is opened only after the visitor agrees in the welcome popup,
-    // and only up to the amount they chose.
+    // and only up to a finite hardware-grounded limit. Reloads are strictly
+    // gated: masked browsers must pick a tier before lending, ordinary reloads
+    // clamp to safeMaxGb, and values above safeMaxGb (still <= hardMaxGb) are
+    // honored only when Danger Zone was explicitly confirmed for this session.
     downloadWhat('Waiting');
     ui.dlDetail.textContent = 'for your answer about lending your GPU';
-    const { contribute, limit, experts = null, expertGb = null } = await gpuConsent;
+    const [consent, detected] = await Promise.all([gpuConsent, gpuReady]);
+    const { experts = null, expertGb = null, dangerConfirmed = false } = consent;
+    let contribute = !!consent.contribute;
+    const reloadToken = consumeDangerReload();
     personal = { experts, expertGb };
     drawerRows?.set(personal);
+
+    let effectiveLimit = '';
+    let allowDanger = false;
+    if (contribute) {
+        if (!detected?.canLend || detected.needsHardwarePick) {
+            contribute = false;
+            if (detected?.needsHardwarePick) {
+                note('Your browser hides your GPU. Open Your GPU and pick your memory tier to lend.');
+            }
+        } else {
+            const fallbackGb = detected.safeMaxGb > 0 ? detected.safeMaxGb : DEFAULT_GB;
+            const requestedGb = limitGb(consent.limit);
+            const tokenMatches = !!(reloadToken && reloadToken.gpuKey === detected.gpuKey
+                && requestedGb != null && reloadToken.limitGb === requestedGb);
+            allowDanger = (dangerConfirmed || tokenMatches) && detected.hardMaxGb > detected.safeMaxGb;
+            const maxAllowedGb = allowDanger ? detected.hardMaxGb : detected.safeMaxGb;
+            const clampedGb = Math.max(1, Math.min(maxAllowedGb, requestedGb ?? fallbackGb));
+            effectiveLimit = `${clampedGb}gb`;
+        }
+    }
+
     // Take a spot among the people chatting. Two people can press Join for
     // the last one at once; the one turned away is told here, and gets a spot
     // with their next message if one has freed.
     engine.net.enter(contribute).then(({ ok }) => { if (!ok) problem('DEMO_FULL'); });
     // The amount this tab is running with. The slider follows the field, and
     // Apply is offered only once the slider leaves this value.
-    ui.vramlimit.value = limit;
+    ui.vramlimit.value = effectiveLimit;
+    appliedLimit = effectiveLimit;
+    if (contribute && detected?.canLend && !detected.needsHardwarePick) {
+        const chosenGb = limitGb(effectiveLimit) ?? detected.safeMaxGb;
+        if (allowDanger && chosenGb > detected.safeMaxGb) drawerDanger?.setUnlocked(true);
+        applyDrawerGpu(detected);
+    }
     ui.vramlimit.dispatchEvent(new Event('input'));
-    appliedLimit = limit.trim();
     offerApply();
     if (!contribute) {
         showDownload(false);
@@ -1046,7 +1088,8 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
     applyVramLimit();
     // Not awaited. serve() reports its own failures; the catch is for bugs.
     engine.serve({ blocks: blocksParam(), vram: vramParam(), at, slowMs: slowMs(),
-                   experts: expertsParam(), ceilings: ceilingStore.all() })
+                   experts: expertsParam(), ceilings: ceilingStore.all(),
+                   webglRenderer: detected?.effectiveWebglRenderer ?? null })
         .then(({ note: msg, code, cause, grows }) => {
             // serve() resolves once the first claim is filled, but a tab that
             // grows keeps downloading a piece at a time for a good while after
@@ -1068,18 +1111,17 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
         .catch((err) => console.error('serve:', err));
 }
 
-// Parse the VRAM-limit input, freeform ("4gb", "512mb", "2 GiB"). Blank means
-// no limit: growth then stops only at a GPU allocation failure or when the
-// whole model is held. Anything else that does not parse returns null, which
-// the caller reads as "leave the limit alone": the field fires on every
-// keystroke, so "22gb" is typed through "22g".
+// Parse the VRAM-limit input, freeform ("4gb", "512mb", "2 GiB"). Blank or
+// anything unreadable returns null, which the caller reads as "leave the limit
+// alone" — every lender uses a finite, hardware-grounded limit, never Infinity.
 function parseByteLimit(str) {
     const s = (str ?? '').trim();
-    if (!s) return Infinity;
+    if (!s) return null;
     const m = /^(\d+(?:\.\d+)?)\s*(gb|gib|mb|mib)?$/i.exec(s);
     if (!m) return null;
     const unit = (m[2] ?? 'gb').toLowerCase();
-    return Number(m[1]) * (unit.startsWith('m') ? 2 ** 20 : 2 ** 30);
+    const bytes = Number(m[1]) * (unit.startsWith('m') ? 2 ** 20 : 2 ** 30);
+    return Number.isFinite(bytes) && bytes > 0 ? bytes : null;
 }
 
 // How long the VRAM-limit field must be quiet before its value is applied.
@@ -1132,7 +1174,8 @@ function expertsParam(choice = personal) {
     // default allowance is for a tab that keeps its experts on disk, and the
     // store refuses to hold more than it was lent (experts.js parkWriter).
     // The share is not placed yet, so each piece counts as the largest.
-    const n = engine?.capacityFor(parseByteLimit(ui.vramlimit.value) ?? Infinity, r) ?? 0;
+    const fallbackBytes = (gpuReport?.safeMaxGb > 0 ? gpuReport.safeMaxGb : DEFAULT_GB) * 2 ** 30;
+    const n = engine?.capacityFor(parseByteLimit(ui.vramlimit.value) ?? fallbackBytes, r) ?? 0;
     const pledge = n * Math.max(...moeInfo.expertBytes) * moeInfo.uploadCost * 1.02;
     return resolveExperts({ ...sources, ramPledge: Math.max(pledge, moeInfo.ramAutoBytes) });
 }
@@ -1353,6 +1396,8 @@ function openDrawer(name, open) {
         else if (wasOpen && (key === name || name === null)) ui[d.button].focus();
     }
     ui.scrim.hidden = !scrimWanted();
+    if (open && name === 'settings') refreshCacheUsage();
+    if (open && name === 'contrib') { renderCeilingRow(); offerApply(); }
 }
 const openSettings = (open) => openDrawer('settings', open);
 
@@ -1379,40 +1424,159 @@ function wireSettings() {
         markChanged();
     });
 
-    // Lending is decided at boot, so starting, stopping or changing the
-    // amount saves the choice and reloads. Chats are saved, so the chat on
-    // screen comes back.
+    // Starting or stopping lending (or lowering below held VRAM / changing MoE
+    // settings) saves the choice and reloads. Raising the limit on a dense
+    // model applies live via Engine.setVramLimit() without reloading.
     const relend = (contribute) => {
         if (state.busy && !confirm('A reply is still being written. Stop it and reload?')) return;
-        saveChoice({ contribute, limit: ui.vramlimit.value.trim(), ...(drawerRows && moeInfo ? drawerRows.value : {}) });
+        const limitVal = contribute
+            ? (parseByteLimit(ui.vramlimit.value) != null
+                ? ui.vramlimit.value.trim()
+                : `${Math.max(1, limitSlider?.value || gpuReport?.safeMaxGb || DEFAULT_GB)}gb`)
+            : '';
+        const chosenGb = limitGb(limitVal);
+        if (contribute && chosenGb && gpuReport && chosenGb > gpuReport.safeMaxGb && drawerDanger?.isUnlocked()) {
+            allowDangerReload(activeGpuKey(), chosenGb);
+        }
+        saveChoice({ contribute, limit: limitVal, ...(drawerRows && moeInfo ? drawerRows.value : {}) });
         location.reload();
     };
     ui.lendStart.addEventListener('click', () => relend(true));
     ui.lendStop.addEventListener('click', () => relend(false));
-    ui.lendApply.addEventListener('click', () => relend(true));
+    ui.lendApply.addEventListener('click', () => {
+        if (!needsReloadForApply() && lending) {
+            const nextStr = ui.vramlimit.value.trim();
+            const nextBytes = parseByteLimit(nextStr);
+            if (nextBytes != null) {
+                appliedLimit = nextStr;
+                saveChoice({ contribute: true, limit: nextStr, ...(drawerRows && moeInfo ? drawerRows.value : {}) });
+                engine?.setVramLimit(nextBytes);
+                offerApply();
+                showLending();
+                note(`Lending limit updated to ${nextStr.toUpperCase()} (applied live).`);
+                return;
+            }
+        }
+        relend(true);
+    });
+    ui.cacheClear?.addEventListener('click', clearCachedWeights);
+    ui.ceilingReset?.addEventListener('click', resetLearnedCeiling);
     wireLimit();
 }
 
-// The "Lend up to" slider, and the field behind it. The field is the value
-// everything else reads (applyVramLimit, relend, showLending) and the one
-// tools/load.mjs drives, so the slider writes through it rather than
-// replacing it. A limit typed in by the harness moves the knob; the knob
-// never calls back into itself.
+function formatStorageBytes(b) {
+    if (!(b > 0)) return '0 MiB';
+    return b >= 2 ** 30 ? `${(b / 2 ** 30).toFixed(2)} GiB` : `${Math.max(1, Math.round(b / 2 ** 20))} MiB`;
+}
+
+async function refreshCacheUsage() {
+    if (!ui.cacheUsage || !ui.cacheClear) return;
+    ui.cacheUsage.textContent = 'Checking…';
+    ui.cacheClear.disabled = true;
+    const u = await engine?.cacheUsage?.().catch(() => null);
+    if (!u) {
+        ui.cacheUsage.textContent = 'Unavailable in this browser';
+        ui.cacheClear.disabled = true;
+        return;
+    }
+    const budgetGb = Math.round(u.budget / 2 ** 30);
+    if (!(u.bytes > 0)) {
+        ui.cacheUsage.textContent = `Empty (0 MiB of ${budgetGb} GiB limit)`;
+        ui.cacheClear.disabled = true;
+        ui.cacheClear.title = '';
+        return;
+    }
+    ui.cacheUsage.textContent = `${formatStorageBytes(u.bytes)} across ${plural(u.models, 'model')} (${budgetGb} GiB limit)`;
+    const busy = downloading();
+    ui.cacheClear.disabled = busy;
+    ui.cacheClear.title = busy ? 'Wait for the current download to finish' : '';
+}
+
+async function clearCachedWeights() {
+    if (downloading()) return;
+    if (!confirm('Clear cached model weights from browser storage? You will need to re-download weights next time you lend.')) return;
+    ui.cacheClear.disabled = true;
+    ui.cacheUsage.textContent = 'Clearing…';
+    try {
+        await engine?.clearCache?.();
+    } catch (err) {
+        console.warn('clearCache:', err);
+    }
+    await refreshCacheUsage();
+}
+
+function activeGpuKey() {
+    return engine?.gpuKey || gpuReport?.gpuKey || null;
+}
+
+function activeCeilingRecord() {
+    const key = activeGpuKey();
+    const legacyKey = gpuReport?.adapterLabel ? gpuFingerprint(gpuReport.adapterLabel) : null;
+    return (key && ceilingStore.get(key)) || (legacyKey && ceilingStore.get(legacyKey)) || null;
+}
+
+function renderCeilingRow() {
+    if (!ui.ceilingRow || !ui.ceilingVal) return;
+    const rec = activeCeilingRecord();
+    ui.ceilingRow.hidden = !rec;
+    if (!rec) return;
+    ui.ceilingVal.textContent = `${(rec.safeBytes / 2 ** 30).toFixed(1)} GiB`;
+    ui.ceilingVal.title = `Learned after ${rec.reason}; expires automatically after 14 days`;
+}
+
+async function resetLearnedCeiling() {
+    const key = activeGpuKey();
+    const legacyKey = gpuReport?.adapterLabel ? gpuFingerprint(gpuReport.adapterLabel) : null;
+    if (key) ceilingStore.clear(key);
+    if (legacyKey && legacyKey !== key) ceilingStore.clear(legacyKey);
+    try { await engine?.clearCeiling?.(); } catch (err) { console.warn('clearCeiling:', err); }
+    refreshDrawerGpu();
+}
+
+// The "Lend up to" slider, hardware card, Danger Zone, and backing field.
+// `#vramlimit` stays as the backing field tools/load.mjs drives; the slider
+// writes through it without dispatching input, so dragging waits for Apply
+// while programmatic edits from load.mjs apply live.
 function wireLimit() {
-    const from = (v) => (v.trim() ? limitGb(v) ?? DEFAULT_GB : Infinity);
+    const from = (v) => limitGb(v) ?? (gpuReport?.safeMaxGb > 0 ? gpuReport.safeMaxGb : DEFAULT_GB);
     limitSlider = lendSlider({
         bar: ui.limitBar, fill: ui.limitYou, handle: ui.limitHandle, out: ui.limitOut,
-        lo: 1, open: true, value: from(ui.vramlimit.value),
+        lo: 1, hi: DEFAULT_GB, value: from(ui.vramlimit.value),
         onChange: (gb) => {
-            ui.vramlimit.value = gb > MAX_GB ? '' : `${gb}gb`;
+            ui.vramlimit.value = `${gb}gb`;
+            drawerDanger?.setHighWarning(gb);
             offerApply();
             showLending();
         },
     });
-    ui.vramlimit.addEventListener('input', () => limitSlider.set(from(ui.vramlimit.value)));
+    drawerGpuCard = mountHardwareCard(ui.drawerGpu, {
+        hardwareStore,
+        onPick: () => refreshDrawerGpu({ fromPick: true }),
+    });
+    drawerDanger = mountDangerZone(ui.drawerDanger, {
+        onToggle: (checked) => {
+            if (!gpuReport || !gpuReport.canLend || gpuReport.needsHardwarePick) return;
+            const hi = checked ? gpuReport.hardMaxGb : gpuReport.safeMaxGb;
+            const nextVal = checked ? limitSlider.value : Math.min(limitSlider.value, gpuReport.safeMaxGb);
+            limitSlider.setRange({ lo: 1, hi, value: nextVal, dangerFrom: gpuReport.safeMaxGb });
+            ui.vramlimit.value = `${limitSlider.value}gb`;
+            if (ui.limitMax) ui.limitMax.textContent = checked ? `${hi} GB max (risky)` : `${gpuReport.safeMaxGb} GB safe`;
+            drawerDanger.setHighWarning(limitSlider.value);
+            offerApply();
+            showLending();
+        },
+    });
+    ui.vramlimit.addEventListener('input', () => {
+        const gb = limitGb(ui.vramlimit.value);
+        if (gb != null) {
+            if (gb > limitSlider.max) limitSlider.setMax(gb, { dangerFrom: gpuReport?.safeMaxGb ?? null });
+            limitSlider.set(gb);
+            drawerDanger?.setHighWarning(gb);
+        }
+    });
     // A MoE cluster's own two rows, under the slider (moe-settings.js). They
-    // start at what this tab is running with, and like the amount they take
-    // effect with Apply, which reloads.
+    // start at what this tab is running with, and take effect with Apply,
+    // which reloads.
     drawerRows = moeRows(ui.moeDrawer, { onChange: offerApply });
     drawerRows.set(personal);
     ui.vramlimit.addEventListener('change', () => {
@@ -1420,17 +1584,89 @@ function wireLimit() {
     });
 }
 
+function applyDrawerGpu(report, { fromPick = false } = {}) {
+    const wasMasked = !!gpuReport?.needsHardwarePick;
+    gpuReport = report;
+    drawerGpuCard?.update(report);
+    drawerDanger?.update(report);
+
+    if (!report.canLend) {
+        limitSlider?.lock("Can't lend");
+        if (ui.limitMax) ui.limitMax.textContent = 'Unavailable';
+    } else if (report.needsHardwarePick) {
+        limitSlider?.lock('Pick GPU first');
+        if (ui.limitMax) ui.limitMax.textContent = 'Pick GPU above';
+    } else {
+        const unlocked = drawerDanger?.isUnlocked() ?? false;
+        const hi = unlocked ? report.hardMaxGb : report.safeMaxGb;
+        const curGb = limitGb(ui.vramlimit.value);
+        const target = fromPick && wasMasked
+            ? report.safeMaxGb
+            : Math.max(1, Math.min(hi, curGb ?? report.safeMaxGb));
+        if (limitSlider?.locked) limitSlider.unlock(target);
+        limitSlider?.setRange({ lo: 1, hi, value: target, dangerFrom: report.safeMaxGb });
+        if (!lending || !ui.vramlimit.value.trim()) ui.vramlimit.value = `${limitSlider.value}gb`;
+        if (ui.limitMax) ui.limitMax.textContent = unlocked ? `${hi} GB max (risky)` : `${report.safeMaxGb} GB safe`;
+    }
+    drawerDanger?.setHighWarning(limitSlider?.locked ? 0 : limitSlider?.value ?? 0);
+    offerApply();
+    showLending();
+    renderCeilingRow();
+}
+
+function refreshDrawerGpu(opts = {}) {
+    detectGpu({ ceilingStore, hardwareStore }).then((r) => applyDrawerGpu(r, opts));
+}
+
 let limitSlider = null;
 let drawerRows = null;
+
+// Dense auto-growing runners can raise their limit (or lower it down to what
+// is already held) live via Engine.setVramLimit(); only shrinking below held
+// VRAM, pinned claims, or MoE offload changes need a reload.
+function needsReloadForApply() {
+    const v = drawerRows && moeInfo ? drawerRows.value : personal;
+    if (v.experts !== personal.experts || v.expertGb !== personal.expertGb) return true;
+    const offloading = !!(moeInfo && (expertsParam()?.mode ?? 'resident') !== 'resident');
+    if (offloading) return true;
+    if (blocksParam() != null || vramParam() != null || new URLSearchParams(location.search).has('at')) return true;
+    const nextBytes = parseByteLimit(ui.vramlimit.value);
+    if (nextBytes == null) return true;
+    return nextBytes < (engine?.vramBytes ?? 0);
+}
+
 // Apply is offered once the amount or a MoE row differs from what this tab
 // started with.
 function offerApply() {
     const v = drawerRows && moeInfo ? drawerRows.value : personal;
-    ui.lendApply.disabled = ui.vramlimit.value.trim() === appliedLimit
-        && v.experts === personal.experts && v.expertGb === personal.expertGb;
+    const nextStr = ui.vramlimit.value.trim();
+    const changed = nextStr !== appliedLimit
+        || v.experts !== personal.experts || v.expertGb !== personal.expertGb;
+    const blocked = !!(gpuReport && (!gpuReport.canLend || gpuReport.needsHardwarePick));
+    const nextGb = limitGb(nextStr) ?? (limitSlider?.locked ? 0 : limitSlider?.value ?? 0);
+    const overSafe = !!(gpuReport && !gpuReport.needsHardwarePick && nextGb > gpuReport.safeMaxGb);
+    const highWarn = nextGb > HIGH_VRAM_WARN_GB;
+    const reload = needsReloadForApply();
+
+    ui.lendApply.disabled = !changed || blocked;
+    ui.lendApply.classList.toggle('danger-cta', overSafe || highWarn);
+    ui.lendApply.textContent = reload
+        ? (overSafe ? `Apply ${nextGb} GB (risky) · reloads` : 'Apply · reloads the tab')
+        : (overSafe ? `Apply ${nextGb} GB (risky)` : 'Apply');
+
+    ui.lendStart.disabled = blocked;
+    ui.lendStart.classList.toggle('danger-cta', !blocked && (overSafe || highWarn));
+    ui.lendStart.textContent = overSafe ? `Start lending ${nextGb} GB (risky)` : 'Start lending';
+
+    if (ui.lendNote) {
+        ui.lendNote.textContent = !lending
+            ? 'Uses up to your limit — stops automatically once the cluster covers the model. Starting to lend reloads this tab (your chats stay saved).'
+            : reload
+                ? 'Lowering below what you currently hold (or changing MoE settings) reloads this tab. Your chats are saved and come back.'
+                : 'Uses up to your limit — stops automatically once the cluster covers the model. Raising your limit applies live without reloading.';
+    }
 }
-// The limit this tab actually started with. Apply is offered only once the
-// slider has moved away from it, because applying means a reload.
+// The limit this tab actually started with.
 let appliedLimit = '';
 
 // The contributing band above the input, and the drawer's state line.
@@ -1440,9 +1676,10 @@ let appliedLimit = '';
 // with what is actually happening — the download has its own line at the top
 // of the chat, and shows here only as the parenthetical.
 function showLending() {
-    const canLend = !!navigator.gpu;
-    const limit = ui.vramlimit.value.trim();
-    const amount = limit ? `up to ${limit.toUpperCase()}` : 'with no limit';
+    const canLend = gpuReport ? gpuReport.canLend : !!navigator.gpu;
+    const limit = (appliedLimit || ui.vramlimit.value).trim();
+    const displayGb = limitGb(limit) ?? (gpuReport?.safeMaxGb > 0 ? gpuReport.safeMaxGb : DEFAULT_GB);
+    const amount = `up to ${displayGb} GB`;
 
     // Lit from the moment this tab commits its GPU, not once the first token
     // has run: holding the pieces is the contribution.
@@ -1474,7 +1711,7 @@ function showLending() {
         : lastPerTok != null ? `(${lastPerTok.toFixed(0)} ms/word)`
         : '';
     ui.contribBtn.title = on
-        ? `Lending ${amount}. Open to change it or stop.`
+        ? `Lending ${amount} (stops once the cluster covers the model). Open to change it or stop.`
         : 'Lend part of your GPU to this cluster.';
 
     // Nothing to set on a browser that cannot lend: the drawer is then just
@@ -1487,7 +1724,8 @@ function showLending() {
         ? "This browser can't lend its GPU. Chatting works as normal."
         : !lending ? 'Not lending. You can still chat.'
         : `Lending <b>${escapeHtml(amount)}</b> to this cluster. ` +
-          'You can keep chatting while it runs.';
+          'Stops automatically once the model is covered.';
+    renderCeilingRow();
 }
 
 // So the lamp's flare plays on the change, not on every refresh().

@@ -257,6 +257,8 @@ export class EngineClient {
         return r?.vramBytes ?? 0;
     }
 
+    clearCeiling() { return this.call('clearCeiling'); }
+
     cacheUsage() { return this.call('cacheUsage'); }
     clearCache() { return this.call('clearCache'); }
 

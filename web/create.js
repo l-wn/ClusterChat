@@ -26,8 +26,11 @@ import { openSource } from './model/sources.js';
 import { storedBytes, costDims, modelBytes, endBytes, blockWeightBytes, expertsTotalBytes, expertCacheFloor, positions, poolSlots, CONTEXTS, DEFAULT_CTX, SNAP_SLOTS, SESSIONS, MAX_PRIVATE_SNAPS } from './split.js';
 import { dimsFromManifest } from './model/loader.js';
 import { claimCost } from './model/budget.js';
-import { saveChoice, joinedKey } from './welcome.js';
-import { MAX_GB } from './lend.js';
+import { saveChoice, joinedKey, allowDangerReload } from './welcome.js';
+import { DEFAULT_GB } from './lend.js';
+import { createCeilingStore } from './gpu-ceiling.js';
+import { detectGpu, createHardwareStore, HIGH_VRAM_WARN_GB } from './gpu-detect.js';
+import { mountHardwareCard, mountDangerZone } from './gpu-ui.js';
 
 const $ = (id) => document.getElementById(id);
 const GIB = 2 ** 30;
@@ -100,6 +103,10 @@ let models = [
     { id: 'qwen3.5-4b', name: 'Qwen3.5-4B', ...BLURBS['qwen3.5-4b'] },
 ];
 const state = { model: LEGACY_MODEL, ctx: DEFAULT_CTX, snaps: SNAP_SLOTS, cap: '', expert: 0 };
+const ceilingStore = createCeilingStore();
+const hardwareStore = createHardwareStore();
+let gpu = null;
+let userPickedModel = false;
 
 const k = (n) => (n >= 1024 && n % 1024 === 0 ? `${n / 1024}K` : n >= 1024 ? `${+(n / 1024).toFixed(1)}K` : String(n));
 // The chat lengths model `id` can have: the longest is its own limit.
@@ -134,6 +141,7 @@ function card(group, o) {
     const input = Object.assign(document.createElement('input'),
         { type: 'radio', name: group, value: String(o.v), checked: String(state[group]) === String(o.v) });
     input.addEventListener('change', () => {
+        if (group === 'model') userPickedModel = true;
         state[group] = group === 'model' || group === 'cap' ? o.v : Number(o.v);
         if (group === 'model') showCtx();
         render();
@@ -302,8 +310,18 @@ function drawCrowd(lend, others) {
 // card covers of the rest is what is left of it after its own cache.
 function renderLend() {
     const cache = cacheOf(state.model), shared = size(state) - cache;
-    const lend = Number($('lend').value);
-    $('lendOut').textContent = lend ? `${lend} GB` : 'Nothing';
+    const lend = $('lend').disabled ? 0 : Number($('lend').value);
+    const overSafe = !!(gpu && !gpu.needsHardwarePick && lend > gpu.safeMaxGb);
+    const highWarn = lend > HIGH_VRAM_WARN_GB;
+    $('lendOut').textContent = $('lend').disabled
+        ? (gpu?.needsHardwarePick ? 'Pick GPU above' : "Can't lend")
+        : lend ? `${lend} GB` : 'Nothing';
+    $('lend').classList.toggle('over-safe', overSafe || highWarn);
+    createDanger.setHighWarning(lend);
+    $('create').classList.toggle('danger-cta', overSafe || highWarn);
+    $('createMini').classList.toggle('danger-cta', overSafe || highWarn);
+    $('create').textContent = overSafe ? `Create cluster (lend ${lend} GB · risky)` : 'Create cluster';
+
     const each = PER_PERSON_GB - cache;
     const rest = Math.max(0, shared - Math.max(0, lend - cache));
     if (rest > 0 && each <= 0) {
@@ -314,10 +332,19 @@ function renderLend() {
     }
     const people = rest === 0 ? 0 : Math.ceil(rest / each);
     drawCrowd(lend, people);
+    const autoNote = lend ? ` Uses up to ${lend} GB — stops automatically once the cluster covers the model.` : '';
+    const lowVramNudge = rest > 0 && gpu && !gpu.needsHardwarePick && (gpu.state === 'integrated' || gpu.safeMaxGb < 8)
+        ? ' Invite peers to pool memory rather than pushing past your safe cap.'
+        : '';
+    if (gpu?.needsHardwarePick) {
+        $('cover').innerHTML = `<b>You (not lending) + ${people} ${people === 1 ? 'person' : 'people'}</b> with ${PER_PERSON_GB} GB cards to cover ${rest.toFixed(1)} GB. Pick your GPU memory above to include your own GPU.`;
+        return;
+    }
     $('cover').innerHTML = rest === 0
-        ? '<b>You can run it all yourself.</b> Invite people to make it faster.'
+        ? `<b>You can run it all yourself.</b> Invite people to make it faster.${autoNote}`
         : `<b>You${lend ? '' : ' (not lending)'} + ${people} ${people === 1 ? 'person' : 'people'}</b> with ${PER_PERSON_GB} GB cards to cover the other ${rest.toFixed(1)} GB`
-          + (cache ? `, after the ${cache.toFixed(1)} GB each keeps for its expert cache and working memory.` : '.');
+          + (cache ? `, after the ${cache.toFixed(1)} GB each keeps for its expert cache and working memory.` : '.')
+          + autoNote + lowVramNudge;
 }
 // MoE settings: shown for a MoE model only. The expert cache slider's first
 // stop is Auto (each computer sizes its own, as before there was a choice);
@@ -342,10 +369,77 @@ $('expert').addEventListener('input', () => {
     state.expert = v && moe ? moe.minGb + v - 1 : 0;
     render();
 });
-$('lend').max = String(MAX_GB);
+
+const createGpuCard = mountHardwareCard($('createGpu'), {
+    hardwareStore,
+    onPick: () => refreshCreateGpu(),
+});
+const createDanger = mountDangerZone($('createDanger'), {
+    onToggle: (checked) => {
+        if (!gpu || !gpu.canLend || gpu.needsHardwarePick) return;
+        const hi = checked ? gpu.hardMaxGb : gpu.safeMaxGb;
+        $('lend').max = String(hi);
+        if (!checked && Number($('lend').value) > gpu.safeMaxGb) {
+            $('lend').value = String(gpu.safeMaxGb);
+        }
+        $('createMax').textContent = checked ? `${hi} GB max (risky)` : `${gpu.safeMaxGb} GB safe`;
+        renderLend();
+    },
+});
+
+// Auto-select Qwen3.5-4B when the visitor's hardware is under 12 GB safe VRAM,
+// integrated, masked, or cannot lend — unless they already picked a model.
+function maybeAutoSelectModel(report) {
+    if (userPickedModel || !report) return;
+    const smallModel = models.find((m) => m.id === 'qwen3.5-4b');
+    if (!smallModel) return;
+    const lowHardware = !report.canLend || report.needsHardwarePick
+        || report.state === 'integrated' || report.safeMaxGb < 12;
+    if (lowHardware && state.model !== smallModel.id) {
+        state.model = smallModel.id;
+        showModels();
+        showCtx();
+    }
+}
+
+function applyCreateGpu(report) {
+    gpu = report;
+    createGpuCard.update(report);
+    createDanger.update(report);
+    maybeAutoSelectModel(report);
+
+    if (!report.canLend) {
+        $('lend').disabled = true;
+        $('lend').value = '0';
+        $('createMax').textContent = 'Unavailable';
+    } else if (report.needsHardwarePick) {
+        $('lend').disabled = true;
+        $('lend').value = '0';
+        $('createMax').textContent = 'Pick GPU above';
+    } else {
+        const unlocked = createDanger.isUnlocked();
+        const hi = unlocked ? report.hardMaxGb : report.safeMaxGb;
+        $('lend').disabled = false;
+        $('lend').max = String(hi);
+        // Keep lending opt-in (starts at 0 / "Nothing"); only clamp down if
+        // the current value exceeds the updated ceiling.
+        if (Number($('lend').value) > hi) {
+            $('lend').value = String(hi);
+        }
+        $('createMax').textContent = unlocked ? `${hi} GB max (risky)` : `${report.safeMaxGb} GB safe`;
+    }
+    render();
+}
+
+function refreshCreateGpu() {
+    detectGpu({ ceilingStore, hardwareStore }).then((r) => applyCreateGpu(r));
+}
+
+$('lend').max = String(DEFAULT_GB);
 $('lend').addEventListener('input', renderLend);
 $('name').addEventListener('input', render);
 render();
+refreshCreateGpu();
 
 // GiB for every chat length and prefix count a model can have, from its
 // manifest, or null when the manifest lists no files to price. Await
@@ -440,6 +534,7 @@ async function bring() {
         const unverified = source.warnings.length > 0;
         models = [...catalog, { id: source.ref, name, sub: `From HuggingFace · ${man.model}`,
                                 ...(unverified && { tag: '⚠ Unverified' }) }];
+        userPickedModel = true;
         state.model = source.ref;
         showModels();
         showCtx();
@@ -653,6 +748,7 @@ $('link').addEventListener('blur', () => setTimeout(closeList, 0));
     // A model already brought by link stays on offer.
     models = [...catalog, ...models.filter((m) => isModelRef(m.id))];
     if (!models.some((m) => m.id === state.model)) state.model = models[0].id;
+    maybeAutoSelectModel(gpu);
     showModels();
     showCtx();
     render();
@@ -660,7 +756,7 @@ $('link').addEventListener('blur', () => setTimeout(closeList, 0));
 
 function create() {
     const secret = newSecret();
-    const lend = Number($('lend').value);
+    const lend = $('lend').disabled ? 0 : Number($('lend').value);
     const store = (fn) => { try { fn(); } catch { /* not kept */ } };
     store(() => sessionStorage.setItem(creatorKey(secret), '1'));
     store(() => sessionStorage.setItem(joinedKey(secret), '1'));
@@ -673,6 +769,9 @@ function create() {
     store(() => sessionStorage.setItem(nameKey(secret), cleanName($('name').value)));
     // The creator is not shown the join screen, so an answer about another
     // cluster's experts is not carried into this one.
+    if (lend > 0 && gpu && !gpu.needsHardwarePick && lend > gpu.safeMaxGb && createDanger.isUnlocked()) {
+        allowDangerReload(gpu.gpuKey, lend);
+    }
     saveChoice({ ...(lend ? { contribute: true, limit: `${lend}gb` } : { contribute: false, limit: '' }),
                  experts: null, expertGb: null });
     // LEGACY_MODEL's links name no model, as every link did before there

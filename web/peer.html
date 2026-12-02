@@ -204,6 +204,7 @@
              value behind it, which is what the rest of peer.js reads. The
              whole block goes when this browser cannot lend at all. -->
         <div id="lendControl">
+        <div class="gpu-card" id="drawerGpu" hidden></div>
         <div class="lend-amount">
           <span class="name" id="limitLabel">Lend up to</span>
           <output class="num" id="limitOut" for="limitHandle">4 GB</output>
@@ -211,20 +212,21 @@
         <div class="lend-bar" id="limitBar">
           <div class="lend-you" id="limitYou">
             <span class="lend-handle" id="limitHandle" role="slider" tabindex="0" aria-labelledby="limitLabel"
-                  aria-valuemin="1" aria-valuemax="33" aria-valuenow="4" aria-valuetext="4 GB"></span>
+                  aria-valuemin="1" aria-valuemax="4" aria-valuenow="4" aria-valuetext="4 GB"></span>
           </div>
         </div>
-        <div class="lend-scale"><span>1 GB</span><span>No limit</span></div>
+        <div class="lend-scale"><span>1 GB</span><span id="limitMax">4 GB safe</span></div>
         <input id="vramlimit" type="text" hidden autocomplete="off">
         <!-- A MoE cluster's per-person rows (moe-settings.js), for a tab that lends. -->
         <div class="moe-rows drawer-moe" id="moeDrawer" hidden></div>
+        <div id="drawerDanger"></div>
 
         <div class="lend-actions">
-          <button id="lendApply" class="primary" hidden disabled>Apply &middot; reloads the tab</button>
+          <button id="lendApply" class="primary" hidden disabled>Apply</button>
           <button id="lendStart" class="primary" hidden>Start lending</button>
           <button id="lendStop" hidden>Stop lending</button>
         </div>
-        <p class="lend-note">Changing how much you lend restarts this tab, because the model is loaded into your GPU at start-up. Your chats are saved and come back.</p>
+        <p class="lend-note" id="lendNote">Uses up to your limit — stops automatically once the cluster covers the model. Raising your limit applies live; lowering below what you hold reloads this tab (your chats stay saved).</p>
         </div>
       </section>
 
@@ -233,6 +235,7 @@
         <dl class="kv">
           <div><dt>What you hold</dt><dd id="role">joining…</dd></div>
           <div><dt>GPU memory used</dt><dd id="vram">&mdash;</dd></div>
+          <div id="ceilingRow" hidden><dt>Learned cap</dt><dd><span id="ceilingVal"></span> &middot; <button id="ceilingReset" type="button" class="inline-link">Reset</button></dd></div>
           <div><dt>Pieces held</dt><dd id="covered" title="Pieces of the model at least one ready computer holds: the embedding, each block, the head">&mdash;</dd></div>
           <div><dt>Lending for</dt><dd id="lentFor">&mdash;</dd></div>
           <div><dt>This tab</dt><dd id="peerid">&mdash;</dd></div>
@@ -327,6 +330,17 @@
           </select>
         </label>
       </section>
+
+      <section>
+        <h3>Storage</h3>
+        <div class="field storage-row">
+          <span>
+            <span class="name">Cached model weights</span>
+            <span class="desc" id="cacheUsage">Checking…</span>
+          </span>
+          <button id="cacheClear" type="button" disabled>Clear cache</button>
+        </div>
+      </section>
     </div>
 
     <div class="drawer-foot">
@@ -354,18 +368,21 @@
           <span class="setup-num" id="modelPct">connecting…</span>
         </div>
         <div class="preview-bar" id="previewBar" aria-hidden="true"></div>
+        <div class="gpu-card" id="welcomeGpu" hidden></div>
         <div class="setup-row lend-row">
           <span id="lendLabel">Your GPU</span>
-          <output class="setup-num" id="lendOut" for="lendHandle">4 GB</output>
+          <output class="setup-num" id="lendOut" for="lendHandle">None</output>
         </div>
         <!-- Drag along the bar, or use the arrow keys on the handle. -->
         <div class="lend-bar" id="lendBar">
           <div class="lend-you" id="lendYou">
             <span class="lend-handle" id="lendHandle" role="slider" tabindex="0" aria-labelledby="lendLabel"
-                  aria-valuemin="0" aria-valuemax="32" aria-valuenow="4" aria-valuetext="4 GB"></span>
+                  aria-valuemin="0" aria-valuemax="4" aria-valuenow="0" aria-valuetext="none"></span>
           </div>
         </div>
+        <div class="lend-scale" id="welcomeScale"><span>None</span><span id="welcomeMax">4 GB safe</span></div>
         <p class="setup-caption" id="previewCaption"></p>
+        <div id="welcomeDanger"></div>
         <!-- A MoE cluster only (welcome.js): its per-person settings, as rows
              built by moe-settings.js. Closed until asked for. -->
         <details class="setup-adv" id="moeAdv" hidden>

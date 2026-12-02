@@ -69,19 +69,18 @@ function runnerSnapshot(engine) {
 // nothing.
 const CAPACITY_TTL_MS = 250;
 
-// One entry past MAX_GB, for the slider's top stop: "no limit", meaning keep
-// growing until the GPU is full (web/lend.js's `open`, whose `value` reads
-// Infinity there). Clamping that to MAX_GB's answer would be the same number
-// for every checkpoint that fits in 32 GB and quietly wrong for one that does
-// not.
-const UNLIMITED = MAX_GB + 1;
+// Capacity preview table: whole gigabytes from 1 up to CAPACITY_MAX_GB (covering
+// workstation 48+ GB GPUs and large Apple Silicon Macs), plus one trailing
+// Infinity slot for internal callers.
+const CAPACITY_MAX_GB = Math.max(MAX_GB, 96);
+const UNLIMITED = CAPACITY_MAX_GB + 1;
 
 function capacityTable(engine, cache) {
     if (!engine.manifest) return null;
     const now = Date.now();
     if (cache.table && now - cache.at < CAPACITY_TTL_MS) return cache.table;
     const out = new Array(UNLIMITED + 1).fill(0);
-    for (let gb = 1; gb <= MAX_GB; gb++) {
+    for (let gb = 1; gb <= CAPACITY_MAX_GB; gb++) {
         try { out[gb] = engine.capacityFor(gb * 2 ** 30); } catch { out[gb] = 0; }
     }
     try { out[UNLIMITED] = engine.capacityFor(Infinity); } catch { out[UNLIMITED] = 0; }
@@ -363,6 +362,11 @@ export function install(post) {
         setVramLimit({ bytes }) {
             engine.setVramLimit(bytes ?? Infinity);
             return { vramBytes: engine.vramBytes };
+        },
+
+        clearCeiling() {
+            engine.clearCeiling();
+            return null;
         },
 
         async cacheUsage() {

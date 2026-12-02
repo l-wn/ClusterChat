@@ -23,6 +23,23 @@ export const DEFAULT_GPU_KEY = 'default';
 
 const UNIDENTIFIED_RE = /^unidentified gpu\b/i;
 
+// The GPU WebGPU chose, as a printable string. On a laptop the compositor and
+// WebGPU can use different GPUs. Kept here (and re-exported by kernels.js) so
+// lightweight pages like create.html can compute the same gpuKey without
+// loading the WGSL shader module.
+//
+// `adapter.info` is the current API and `requestAdapterInfo()` the older async
+// one. Either may return blank fields.
+export async function adapterLabel(adapter) {
+    if (!adapter) return 'unidentified GPU (the browser reports nothing)';
+    const info = adapter.info
+        ?? (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : null);
+    const parts = [info?.description, info?.device, info?.vendor, info?.architecture]
+        .filter((v) => v && String(v).trim());
+    const seen = [...new Set(parts.map(String))];
+    return seen.length ? seen.join(' · ') : 'unidentified GPU (the browser reports nothing)';
+}
+
 // Normalize an adapter label (and optional extra qualifier such as a WebGL
 // renderer string) into a stable key. Falls back to DEFAULT_GPU_KEY when the
 // browser exposes no usable adapter identity.

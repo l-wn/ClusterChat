@@ -54,19 +54,9 @@ export const u4 = (a = 0, b = 0, c = 0, d = 0) => new Uint32Array([a, b, c, d]);
 export const u8 = (a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0, h = 0) =>
     new Uint32Array([a, b, c, d, e, f, g, h]);
 
-// The GPU WebGPU chose, as a printable string. On a laptop the compositor and
-// WebGPU can use different GPUs.
-//
-// `adapter.info` is the current API and `requestAdapterInfo()` the older async
-// one. Either may return blank fields.
-export async function adapterLabel(adapter) {
-    const info = adapter.info
-        ?? (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : null);
-    const parts = [info?.description, info?.device, info?.vendor, info?.architecture]
-        .filter((v) => v && String(v).trim());
-    const seen = [...new Set(parts.map(String))];
-    return seen.length ? seen.join(' · ') : 'unidentified GPU (the browser reports nothing)';
-}
+// Re-exported from gpu-ceiling.js so lightweight pages (create.html) can share
+// the exact same adapter label without pulling in the WGSL shaders below.
+export { adapterLabel } from '../gpu-ceiling.js';
 
 export function uploadF32(device, data, extraUsage = 0) {
     const buf = device.createBuffer({

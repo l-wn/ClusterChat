@@ -58,10 +58,13 @@
       </ul>
 
       <div class="lend">
+        <div class="gpu-card" id="createGpu" hidden></div>
         <div class="lend-row"><label for="lend">You lend</label><output id="lendOut" for="lend">Nothing</output></div>
-        <input type="range" id="lend" min="0" max="32" step="1" value="0">
+        <input type="range" id="lend" min="0" max="4" step="1" value="0">
+        <div class="lend-scale"><span>Nothing</span><span id="createMax">4 GB safe</span></div>
         <div class="crowd" id="crowd" aria-hidden="true"></div>
         <p class="cover" id="cover"></p>
+        <div id="createDanger"></div>
       </div>
 
       <button class="go" id="create" type="button">Create cluster</button>

@@ -742,6 +742,44 @@ console.log('\nbyte ceiling stops growth and second degraded loss does not poiso
             !codes4.includes('covered-open'), JSON.stringify(codes4));
         e4.drop();
     }
+
+    // 5. webglRenderer qualifies #gpuKey, and clearCeiling() wakes a #growClaim
+    //    loop parked on #ceilingBytes and resumes growing live without reload.
+    {
+        const net5 = new Mesh({});
+        net5.ready.catch(() => {});
+        Object.assign(net5, {
+            id: 0, blocks: L, positions: N, minBlocks: 1, range: [2, 4],
+            peers: [{ id: 0, lo: 2, hi: 4, have: 4, ready: true }],
+        });
+        net5.send = () => false;
+        const g5 = makeGpu();
+        const r5 = new Runner(g5.device, D, weightsFor(2, 4),
+            { lo: 2, hi: 4, have: 4, nMax: N_MAX, tMax: 8, slots: SLOTS, idleMs: 0 });
+        r5.lastJobAt = -60000;
+        const ev5 = [];
+        const e5 = Engine.forTest({
+            net: net5, router: null, runner: r5, dims: D, device: g5.device,
+            vramLimit: Infinity, grow: true, load: async (p) => pieceFor(p),
+            ceilingBytes: r5.vramBytes, gpuLabel: 'nvidia · ada', webglRenderer: 'NVIDIA GeForce RTX 4070',
+            onEvent: (type, detail) => ev5.push({ type, detail }),
+        });
+        ok('webglRenderer qualifies engine.gpuKey identically to gpuFingerprint(label, webglRenderer)',
+            e5.gpuKey === 'nvidia geforce rtx 4070 | nvidia · ada', e5.gpuKey);
+        await settle();
+        ok('growth parks at ceilingBytes without adding positions',
+            ev5.some((e) => e.type === 'status' && e.detail.code === 'ceiling')
+            && r5.lo === 2 && r5.hi === 4, JSON.stringify(ev5));
+
+        e5.clearCeiling();
+        await settle();
+        ok('clearCeiling() resets ceilingBytes and wakes parked #growClaim to grow live',
+            e5.ceilingBytes === Infinity
+            && ev5.some((e) => e.type === 'status' && e.detail.code === 'ceiling-cleared')
+            && (r5.hi - r5.lo) > 2,
+            `range=${r5.lo}-${r5.hi}, codes=${JSON.stringify(ev5.filter((e) => e.type === 'status').map((e) => e.detail.code))}`);
+        e5.drop();
+    }
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

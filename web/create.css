@@ -227,8 +227,81 @@ h1 { font-size: clamp(32px, 4.4vw, 52px); line-height: 1.05; letter-spacing: -.0
 .lend-row { display: flex; justify-content: space-between; align-items: baseline; font-size: 14px; color: var(--ink-2); margin-bottom: 10px; }
 .lend-row output { font-family: var(--mono); font-weight: 500; color: var(--ink); }
 input[type=range] { width: 100%; accent-color: var(--signal); }
+input[type=range].over-safe { accent-color: var(--err); }
+input[type=range]:disabled { opacity: .4; cursor: not-allowed; }
+.lend-scale { display: flex; justify-content: space-between; margin-top: 4px; font: 400 12px/1 var(--mono); color: var(--faint); }
 .cover { margin: 12px 0 0; font-size: 14px; color: var(--muted); line-height: 1.45; }
 .cover b { color: var(--ink); font-weight: 600; }
+
+/* GPU detection card, high-VRAM warning, and Danger Zone inside the summary box. */
+.gpu-card {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: #fff;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+.gpu-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.gpu-summary { min-width: 0; overflow-wrap: anywhere; }
+.gpu-summary b { font-weight: 600; color: var(--ink); }
+.gpu-line { margin: 0; }
+.gpu-line.muted { color: var(--muted); }
+.gpu-line.warn { color: var(--warn); font-weight: 500; }
+.gpu-note { margin: 6px 0 0; color: var(--muted); }
+.gpu-note.warn { color: var(--warn); }
+.gpu-chips-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 8px; }
+.gpu-chips-label { color: var(--muted); }
+.gpu-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+.gpu-chips-row .gpu-chips { margin-top: 0; }
+.gpu-chip {
+  font: 500 12px/1 var(--sans);
+  padding: 5px 9px;
+  border: 1px solid var(--rule-strong);
+  border-radius: 999px;
+  background: #fff;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.gpu-chip:hover { border-color: var(--signal); color: var(--signal-ink); }
+.gpu-chip.on { background: var(--signal); border-color: var(--signal); color: #fff; }
+.gpu-help { margin-top: 8px; color: var(--muted); }
+.gpu-help summary { cursor: pointer; font-weight: 500; }
+.gpu-help ul { margin: 6px 0 0; padding-left: 16px; }
+.gpu-help li + li { margin-top: 3px; }
+.inline-link {
+  padding: 0; border: 0; background: none;
+  font: 500 12px/1 var(--sans); color: var(--signal-ink);
+  text-decoration: underline; text-underline-offset: 2px;
+  cursor: pointer; flex: none;
+}
+.inline-link:hover { color: var(--ink); }
+
+.vram-warn {
+  margin: 10px 0 0; padding: 8px 10px;
+  border: 1px solid #ead2a8; border-radius: 8px;
+  background: var(--warn-soft); color: var(--warn);
+  font-size: 12px; line-height: 1.45;
+}
+.danger-zone {
+  margin-top: 12px; padding: 8px 10px;
+  border: 1px solid var(--rule); border-radius: 10px;
+  background: #fff;
+}
+.danger-zone[open] { border-color: #efc2bd; background: var(--err-soft); }
+.danger-zone summary { cursor: pointer; font-size: 12px; font-weight: 500; color: var(--muted); }
+.danger-zone[open] summary { color: var(--err); }
+.danger-body { margin-top: 8px; }
+.danger-copy { margin: 0 0 8px; font-size: 12px; line-height: 1.45; color: var(--ink-2); }
+.danger-check {
+  display: flex; align-items: flex-start; gap: 7px;
+  font-size: 12px; line-height: 1.4; color: var(--err); font-weight: 500; cursor: pointer;
+}
+.danger-check input { margin-top: 2px; accent-color: var(--err); }
+.go.danger-cta { background: var(--err); }
+.go.danger-cta:hover { background: #911c13; }
 .settings { margin-top: 6px; }
 .setting { display: grid; grid-template-columns: 170px minmax(0, 1fr) 76px; align-items: center; gap: 18px;
   padding: 14px 0; font-size: 15px; color: var(--ink-2); }

@@ -9,8 +9,7 @@
 //
 // One Engine is one mesh identity and one active generation at a time.
 
-import { adapterLabel } from './model/kernels.js';
-import { gpuFingerprint, safeCeilingBytes, trimRangeToCeiling, CEILING_HEADROOM } from './gpu-ceiling.js';
+import { adapterLabel, gpuFingerprint, safeCeilingBytes, trimRangeToCeiling, CEILING_HEADROOM } from './gpu-ceiling.js';
 import { checkDims, scratchBytes } from './model/model.js';
 import { claimCost, claimPositions, EXPERT_VRAM } from './model/budget.js';
 import { autoMode } from './moe-settings.js';
@@ -161,6 +160,7 @@ export class Engine {
     #stream = null;          // the reply being streamed, if any
     #lastProfile = null;     // { level, samples }: one sample per job of the last generate()
     #gpuLabel = null;        // this tab's adapter name, reported on a profiled hop
+    #webglRenderer = null;   // main-thread WebGL renderer string, to sync #gpuKey with UI
     #gpuKey = null;          // normalized fingerprint for persisting learned VRAM ceilings
     #onEvent;
     #growRetryMs = GROW_RETRY_MS;
@@ -217,7 +217,8 @@ export class Engine {
                      openDevice = null, serveArgs = null,
                      manifest = null, offload = null, reader = null, ple = null,
                      targetDepth = 1, ceilingBytes = Infinity,
-                     ceilingHeadroom = CEILING_HEADROOM, gpuLabel = null } = {}) {
+                     ceilingHeadroom = CEILING_HEADROOM, gpuLabel = null,
+                     webglRenderer = null } = {}) {
         const engine = new Engine({ onEvent, targetDepth, ceilingHeadroom });
         engine.#loadOverride = load;
         engine.#openOverride = openDevice;
@@ -241,7 +242,8 @@ export class Engine {
         engine.#vramLimit = vramLimit;
         engine.#ceilingBytes = ceilingBytes;
         engine.#gpuLabel = gpuLabel;
-        engine.#gpuKey = gpuFingerprint(gpuLabel);
+        engine.#webglRenderer = webglRenderer;
+        engine.#gpuKey = gpuFingerprint(gpuLabel, webglRenderer);
         if (device) engine.#adopt(device);
         if (runner) {
             engine.#good = [runner.lo, runner.have];
@@ -381,7 +383,7 @@ export class Engine {
                   sessions = undefined, ctx = undefined, pageTokens = undefined,
                   snapEvery = undefined, snapSlots = undefined,
                   waitMs = undefined, experts = undefined,
-                  ceilings = null, ceilingBytes = null } = {}) {
+                  ceilings = null, ceilingBytes = null, webglRenderer = null } = {}) {
         const { net, manifest, baseUrl } = this;
         // Chats kept in memory and the context window: the caller's numbers
         // (the dev harness), else the mesh's from the welcome. Read once: a
@@ -411,9 +413,14 @@ export class Engine {
                     `${manifest.model} has ${d.n_layer}. Set N_LAYER=${d.n_layer} on the server.`);
             }
 
+            this.#webglRenderer = webglRenderer ?? null;
             this.#emit('progress', { text: 'checking this GPU…' });
             const device = await this.#openDevice();
-            const persisted = ceilingBytes ?? (this.#gpuKey ? ceilings?.[this.#gpuKey]?.safeBytes : null) ?? Infinity;
+            const legacyKey = this.#webglRenderer ? gpuFingerprint(this.#gpuLabel) : null;
+            const persisted = ceilingBytes
+                ?? (this.#gpuKey ? ceilings?.[this.#gpuKey]?.safeBytes : null)
+                ?? (legacyKey ? ceilings?.[legacyKey]?.safeBytes : null)
+                ?? Infinity;
             if (Number.isFinite(persisted) && persisted > 0) {
                 this.#ceilingBytes = Math.min(this.#ceilingBytes, persisted);
             }
@@ -530,6 +537,14 @@ export class Engine {
     // wake, so its holding stays fixed.
     setVramLimit(bytes) {
         this.#vramLimit = bytes;
+        this.#wakeGrowth();
+    }
+
+    // Clear a learned crash ceiling live (e.g. after the user clicks Reset in
+    // the Your GPU drawer) so growth can resume without reloading the tab.
+    clearCeiling() {
+        this.#ceilingBytes = Infinity;
+        this.#ceiling = Infinity;
         this.#wakeGrowth();
     }
 
@@ -798,13 +813,17 @@ export class Engine {
             }
 
             if (r.hi - r.lo >= this.#ceiling) {
-                this.#emit('status', {
-                    code: 'ceiling',
-                    ceilingBytes: this.#ceilingBytes,
-                    text: `Stopped growing at ${describeRange(r.lo, r.have, L)}: this GPU lost ` +
-                        `its device running more than ${this.#ceiling} positions at once.`,
-                });
-                return;
+                if (this.#growPausedReason !== 'ceiling') {
+                    this.#growPausedReason = 'ceiling';
+                    this.#emit('status', {
+                        code: 'ceiling',
+                        ceilingBytes: this.#ceilingBytes,
+                        text: `Paused growing at ${describeRange(r.lo, r.have, L)}: this GPU lost ` +
+                            `its device running more than ${this.#ceiling} positions at once.`,
+                    });
+                }
+                await new Promise((resolve) => { this.#growWake = resolve; });
+                continue;
             }
 
             // Stop growing once the mesh already covers every position to the
@@ -885,14 +904,18 @@ export class Engine {
                 const next = dir === 'left' ? r.lo - 1 : r.hi;
                 const needed = r.vramBytes + this.#cost(d, r, next);
                 if (needed > this.#ceilingBytes) {
-                    this.#emit('status', {
-                        code: 'ceiling',
-                        ceilingBytes: this.#ceilingBytes,
-                        text: `Stopped growing at ${describeRange(r.lo, r.have, L)}: the next ` +
-                            `position would take this tab to ${gib(needed)}, past this GPU's ` +
-                            `learned ${gib(this.#ceilingBytes)} ceiling.`,
-                    });
-                    return;
+                    if (this.#growPausedReason !== 'ceiling') {
+                        this.#growPausedReason = 'ceiling';
+                        this.#emit('status', {
+                            code: 'ceiling',
+                            ceilingBytes: this.#ceilingBytes,
+                            text: `Paused growing at ${describeRange(r.lo, r.have, L)}: the next ` +
+                                `position would take this tab to ${gib(needed)}, past this GPU's ` +
+                                `learned ${gib(this.#ceilingBytes)} ceiling.`,
+                        });
+                    }
+                    await new Promise((resolve) => { this.#growWake = resolve; });
+                    continue;
                 }
                 if (needed > this.#vramLimit) {
                     // The loop parks until setVramLimit() wakes it, so a
@@ -913,6 +936,14 @@ export class Engine {
                     }
                     await new Promise((resolve) => { this.#growWake = resolve; });
                     continue;
+                }
+                if (this.#growPausedReason === 'ceiling') {
+                    this.#growPausedReason = null;
+                    this.#emit('status', {
+                        code: 'ceiling-cleared',
+                        text: `The learned GPU ceiling was reset: growing on from ` +
+                            `${describeRange(r.lo, r.have, L)}.`,
+                    });
                 }
                 if (this.#growPausedUnder !== null) {
                     this.#growPausedUnder = null;
@@ -1269,7 +1300,7 @@ export class Engine {
 
         const gpu = await adapterLabel(adapter);
         this.#gpuLabel = gpu;
-        this.#gpuKey = gpuFingerprint(gpu);
+        this.#gpuKey = gpuFingerprint(gpu, this.#webglRenderer);
         console.log(`WebGPU adapter: ${gpu}  (maxBufferSize `
             + `${(adapter.limits.maxBufferSize / 2 ** 20).toFixed(0)} MiB)`);
         this.#emit('progress', { text: `GPU: ${gpu}` });
