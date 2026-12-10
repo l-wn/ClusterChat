@@ -273,6 +273,7 @@ Signaling server environment:
 | `MAX_CONN_PER_IP` | 16 | sockets per client address, by Cloudflare's `CF-Connecting-IP` (uncapped without it) |
 | `CHECKPOINT` | `./checkpoint.json` | the checkpoint file; `/weights/...` URLs in it are read from disk next to it |
 | `WEIGHTS_URL` | from `checkpoint.json` | override the global mesh's checkpoint URL. May be a source reference (`hf:<org>/<name>`, `raw:/weights/<dir>`): the server pins it at boot |
+| `DEMO_MODEL` | `checkpoint.json`'s `demo` | the id of the `models` entry the public demo runs (e.g. `qwen3.8-27b` for a launch, `qwen3.5-4b` day to day). A private link naming no model still runs `url`. `./start.sh demo 4b\|27b\|status` sets it on `DEPLOY_HOST` and restarts the signal server. With `WEIGHTS_URL` set and this unset, the demo runs `WEIGHTS_URL` |
 | `MODEL_SOURCES` | `hf` | which kinds of model a visitor may bring by link, comma-separated (`hf`, `raw`). Empty turns the paste-a-link field off. Any model the kernels can run is accepted; unverified families carry a warning |
 | `MODEL_ORIGINS` | none | origins a visitor's `raw:` URL may be on. The server reads a model's config from wherever a link says, so this is a list of places you trust |
 | `HF_TOKEN` | none | a HuggingFace access token for the server's own reads of gated repositories. Peers need their own |

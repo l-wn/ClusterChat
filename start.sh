@@ -11,7 +11,7 @@ UNITS=(clusterchat-signal clusterchat-caddy clusterchat-cloudflared)
 
 usage() {
     cat <<EOF
-Usage: ./start.sh [start|stop|restart|status|logs|dev|deploy]
+Usage: ./start.sh [start|stop|restart|status|logs|dev|deploy|demo]
 
   start     enable + start all three services (default)
   stop      stop all three (they stay enabled, so the next boot starts them again)
@@ -22,6 +22,11 @@ Usage: ./start.sh [start|stop|restart|status|logs|dev|deploy]
             the foreground, at http://localhost:8001
   deploy    copy the tracked files to DEPLOY_HOST (set in the env file) and restart
             the services there
+  demo 4b|27b|status
+            switch the public demo's model (DEMO_MODEL in the env file) on
+            DEPLOY_HOST, or here when it is unset, and restart only the signal
+            server. 4b runs on one visitor's 8 GB GPU; 27b needs about 32 GB
+            (rented GPUs: tools/vast-demo.sh). Open tabs are told to reload.
 EOF
 }
 
@@ -82,6 +87,51 @@ deploy() {
     ssh "$DEPLOY_HOST" 'cd Code/ClusterChat && npm ci --omit=dev --no-audit --no-fund > /dev/null && XDG_RUNTIME_DIR=/run/user/$(id -u) ./start.sh restart'
 }
 
+# The public demo's model. Runs on DEPLOY_HOST when set, else here. The env
+# file is rewritten without its old DEMO_MODEL line (a copy is kept as
+# env.bak) and only the signal server restarts: no rebuild, no Caddy restart.
+demo() {
+    local id
+    case "${1:-status}" in
+        4b)  id=qwen3.5-4b ;;
+        27b) id=qwen3.8-27b ;;
+        status) id= ;;
+        *) echo "usage: ./start.sh demo 4b|27b|status" >&2; exit 1 ;;
+    esac
+    local script='set -e
+# The env file holds secrets (TURN_SECRET, tokens): so must its backup.
+umask 077
+f=$HOME/.config/clusterchat/env
+mkdir -p "$(dirname "$f")"
+[ -f "$f" ] || touch "$f"
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+if [ -n "$1" ]; then
+    cp -p "$f" "$f.bak"
+    chmod 600 "$f.bak"
+    grep -v "^DEMO_MODEL=" "$f.bak" > "$f" || true
+    echo "DEMO_MODEL=$1" >> "$f"
+    chmod 600 "$f"
+    since=$(date "+%Y-%m-%d %H:%M:%S")
+    systemctl --user restart clusterchat-signal
+    for i in $(seq 1 40); do
+        line=$(journalctl --user -u clusterchat-signal --since "$since" -o cat 2>/dev/null | grep "public demo:" | tail -1 || true)
+        [ -n "$line" ] && break
+        sleep 0.5
+    done
+else
+    line=$(journalctl --user -u clusterchat-signal -n 500 -o cat 2>/dev/null | grep "public demo:" | tail -1 || true)
+fi
+echo "env:     $(grep "^DEMO_MODEL=" "$f" || echo "DEMO_MODEL unset (checkpoint.json demo)")"
+echo "running:${line:- (no \"public demo:\" line in the log yet)}"'
+    [[ -n ${DEPLOY_HOST:-} || ! -f $HOME/.config/clusterchat/env ]] || load_env
+    if [[ -n ${DEPLOY_HOST:-} ]]; then
+        echo "on $DEPLOY_HOST"
+        ssh "$DEPLOY_HOST" bash -s -- "$id" <<< "$script"
+    else
+        bash -c "$script" demo "$id"
+    fi
+}
+
 case "${1:-start}" in
     start)   start ;;
     stop)    stop ;;
@@ -90,6 +140,7 @@ case "${1:-start}" in
     logs)    logs ;;
     dev)     dev ;;
     deploy)  deploy ;;
+    demo)    demo "${2:-status}" ;;
     -h|--help|help) usage ;;
     *) echo "unknown command: $1" >&2; usage >&2; exit 1 ;;
 esac

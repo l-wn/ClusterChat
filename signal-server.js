@@ -54,7 +54,13 @@ const MAX_PAYLOAD = 64 * 1024;
 // The checkpoint comes from ./checkpoint.json (CHECKPOINT overrides the path),
 // the file loader.js also fetches, so the server and every page agree:
 //
-//   url      the global mesh's checkpoint. WEIGHTS_URL overrides it.
+//   url      the global checkpoint: what a private link naming no model runs
+//            (LEGACY_MODEL), and the public demo unless `demo` says otherwise.
+//            WEIGHTS_URL overrides it.
+//   demo     the id of the `models` entry the public demo runs. Optional.
+//            DEMO_MODEL overrides it, and a WEIGHTS_URL override makes the
+//            server ignore it (DEMO_MODEL still applies), so a test or a
+//            self-hosted server pointing at its own checkpoint runs that one.
 //   models   the models a private cluster can run, each
 //            { id, name, url }. The create page offers them, and an invite
 //            link names one by id (web/room.js). Optional.
@@ -174,7 +180,6 @@ function geometry(manifest, { nLayer, minBlocks } = {}) {
 }
 
 const manifest = await readManifest(WEIGHTS_URL, process.env.MANIFEST || localManifest(WEIGHTS_URL));
-const dims = manifest && costDims(manifest);
 
 // The global mesh's model, and the model of a private link that names none
 // (LEGACY_MODEL): those are the same checkpoint, so the entry MODELS holds for
@@ -183,7 +188,6 @@ const MESH_MODEL = Object.freeze({
     id: null, name: manifest?.model ?? 'unknown model', url: pinned.get(WEIGHTS_URL) ?? WEIGHTS_URL,
     ...geometry(manifest, { nLayer: process.env.N_LAYER, minBlocks: process.env.MIN_BLOCKS }),
 });
-const { blocks: BLOCKS, positions: POSITIONS, minBlocks: MIN_BLOCKS } = MESH_MODEL;
 
 // The models a private cluster can run, by id. One whose manifest cannot be
 // read is left out, so a link naming it is refused rather than run blind.
@@ -229,6 +233,24 @@ for (const e of Array.isArray(checkpoint?.models) ? checkpoint.models : []) {
         id: e.id, name: typeof e.name === 'string' ? e.name : e.id, url: pinned.get(url) ?? url, ...geometry(m),
     }));
 }
+
+// The public demo's model: DEMO_MODEL, else the file's `demo` (unless
+// WEIGHTS_URL overrides the checkpoint), else the global checkpoint. Kept apart
+// from MESH_MODEL so the demo can run a small model that one visitor's GPU
+// covers while a private link naming no model still runs the global
+// checkpoint. An id that is not in MODELS falls back to the global checkpoint.
+const DEMO_SOURCE = process.env.DEMO_MODEL?.trim() ? 'DEMO_MODEL'
+    : !process.env.WEIGHTS_URL && typeof checkpoint?.demo === 'string' && checkpoint.demo ? `${CHECKPOINT} demo`
+    : null;
+const DEMO_ID = DEMO_SOURCE === 'DEMO_MODEL' ? process.env.DEMO_MODEL.trim() : DEMO_SOURCE ? checkpoint.demo : null;
+const DEMO_MODEL = (() => {
+    if (!DEMO_ID) return MESH_MODEL;
+    const m = MODELS.get(DEMO_ID);
+    if (m) return m;
+    console.warn(`demo model "${DEMO_ID}" (${DEMO_SOURCE}) is not one of ${CHECKPOINT}'s models, or its `
+        + `manifest could not be read: the public demo runs ${WEIGHTS_URL}`);
+    return MESH_MODEL;
+})();
 
 // Models a visitor brings by reference in an invite link (signal-models.js).
 //   MODEL_SOURCES   the schemes allowed, comma-separated. Default `hf`;
@@ -358,8 +380,9 @@ const MESH_SNAPS = count(process.env.MESH_SNAPS, SNAP_SLOTS);
 const MAX_PRIVATE_SESSIONS = count(process.env.MAX_PRIVATE_SESSIONS, 32);
 const MAX_PRIVATE_SNAPS = count(process.env.MAX_PRIVATE_SNAPS, DEFAULT_MAX_PRIVATE_SNAPS);
 
-// The context window of every chat: see geometry() above.
-const MESH_CTX = MESH_MODEL.meshCtx;
+// The context window of every chat in the global mesh, and the cap on a
+// private one's: see geometry() above.
+const MESH_CTX = DEMO_MODEL.meshCtx;
 const MAX_PRIVATE_CTX = MESH_MODEL.maxPrivateCtx;
 
 // How long a new socket has to send its `join`.
@@ -396,7 +419,8 @@ function makeRoom(model, label, maxChats, sessions, snaps, ctx, maxPeople = Infi
 
 const GLOBAL = 'global';
 const rooms = new Map([[GLOBAL,
-    makeRoom(MESH_MODEL, '', MAX_CHATS, MESH_SESSIONS, MESH_SNAPS, MESH_CTX, MAX_PEOPLE)]]);
+    // Its id stays null: the welcome's `model` is null in the global mesh.
+    makeRoom({ ...DEMO_MODEL, id: null }, '', MAX_CHATS, MESH_SESSIONS, MESH_SNAPS, MESH_CTX, MAX_PEOPLE)]]);
 
 // One id counter for all rooms: monotonic and never reused. A browser keys
 // links by peer id, so an id must never refer to a later peer, even after a
@@ -511,12 +535,16 @@ wss.on('error', (err) => {
     }
     console.warn(`wss error: ${err.message}`);
 });
+const { dims } = DEMO_MODEL;
 const per = dims ? ` (${(blockBytes(dims, { nMax: MESH_CTX }) / 2 ** 20).toFixed(0)} MiB each on average, `
     + `with KV at ${MESH_CTX} tokens)` : '';
-// Logged at boot to show which checkpoint the mesh serves.
-console.log(`signaling on ws://${HOST}:${PORT}: ${manifest?.model ?? 'unknown model'}, `
-    + `${BLOCKS} blocks${per} over ${POSITIONS} positions (embedding, blocks, head), `
-    + `min ${MIN_BLOCKS} per peer`);
+// Logged at boot to show which checkpoint the global mesh (the public demo)
+// serves. rooms-dashboard.mjs reads the model from this line.
+console.log(`signaling on ws://${HOST}:${PORT}: ${DEMO_MODEL.manifest?.model ?? 'unknown model'}, `
+    + `${DEMO_MODEL.blocks} blocks${per} over ${DEMO_MODEL.positions} positions (embedding, blocks, head), `
+    + `min ${DEMO_MODEL.minBlocks} per peer`);
+console.log(`  public demo: ${DEMO_MODEL.id ?? DEMO_MODEL.name} (${DEMO_MODEL.url}), from `
+    + `${DEMO_MODEL === MESH_MODEL ? 'the global checkpoint' : DEMO_SOURCE}`);
 console.log(`  weights: ${WEIGHTS_URL}${process.env.WEIGHTS_URL ? ' (WEIGHTS_URL override)'
     : ` (from ${CHECKPOINT})`}`);
 for (const m of MODELS.values()) {

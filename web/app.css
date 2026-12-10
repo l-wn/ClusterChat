@@ -404,6 +404,24 @@ button.toggle:hover:not(:disabled) { color: var(--ink); }
 .share .small { margin: 14px 0 0; font-size: var(--t-xs); font-family: var(--mono); }
 .share-agent { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--rule); }
 
+/* The public demo on standby: a frameless empty state near the top of the
+   empty transcript, like the example prompts it stands in for. */
+.demo-empty { max-width: 30rem; margin: 12px auto 0; text-align: center; }
+.demo-eyebrow { display: inline-flex; align-items: center; gap: 8px; margin: 0 0 14px; font: 500 11px/1 var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+.demo-dot { width: 6px; height: 6px; border-radius: 50%; border: 1px solid var(--faint); }
+.demo-empty[data-state="loading"] .demo-dot { background: var(--signal); border-color: var(--signal); box-shadow: 0 0 0 3px var(--signal-soft); }
+.demo-empty h2 { margin: 0 0 10px; font-size: 22px; font-weight: 600; letter-spacing: -0.02em; line-height: 1.25; color: var(--ink); text-wrap: balance; }
+.demo-why { margin: 0 0 22px; font-size: 14px; line-height: 1.6; color: var(--muted); text-wrap: balance; }
+.demo-actions { display: flex; justify-content: center; }
+.demo-actions .demo-lend { height: 44px; padding: 0 22px; font-size: var(--t-base); }
+.demo-cli { display: flex; align-items: center; gap: 8px; max-width: 100%; margin: 0 auto; padding: 4px 4px 4px 14px; text-align: left; background: var(--surface); border: 1px solid var(--rule); border-radius: var(--r); }
+.demo-cli code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; font: 400 var(--t-sm)/1.6 var(--mono); color: var(--ink); scrollbar-width: none; }
+.demo-copy { flex: none; padding: 6px 10px; font-size: var(--t-xs); color: var(--muted); background: transparent; border: 1px solid transparent; }
+.demo-copy:hover { color: var(--ink); border-color: var(--rule); background: var(--bg); }
+.demo-legal { margin: 14px 0 0; font-size: var(--t-xs); line-height: 1.5; color: var(--faint); }
+.demo-legal a { color: inherit; }
+.demo-actions[hidden], .demo-cli[hidden], .demo-legal[hidden], .suggest[hidden] { display: none; }
+
 /* --- Boot progress (the dev page chat.html; peer.html uses #dl) --- */
 
 #boot { max-width: 46rem; width: 100%; margin: 0 auto; color: var(--muted); font-size: var(--t-sm); }

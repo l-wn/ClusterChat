@@ -106,7 +106,7 @@ function setStatus(text, kind = '') {
 function addMessage(who, text = '', cls = '') {
     const msg = makeMessage(who, text, cls);
     // In an empty chat, notes go above the invite card and example prompts.
-    const empty = /\bnote\b/.test(cls) && ui.messages.querySelector('.share, .suggest');
+    const empty = /\bnote\b/.test(cls) && ui.messages.querySelector('.share, .demo-empty, .suggest');
     if (empty) ui.messages.insertBefore(msg.el, empty);
     else ui.messages.appendChild(msg.el);
     scrollDown(true);
@@ -427,6 +427,7 @@ function refresh() {
     ui.authfail.textContent = `${net.authFailures} refused link${net.authFailures === 1 ? '' : 's'}`;
 
     const ok = engine.canPrompt && net.connected && net.online && !net.refused && !foreign();
+    syncDemoCard(net, cov);
     if (state.busy) return;
 
     // Not welcomed yet and retrying (net.js): show the reason in the boot box.
@@ -1733,6 +1734,9 @@ function applyDrawerGpu(report, { fromPick = false } = {}) {
     offerApply();
     showLending();
     renderCeilingRow();
+    // The empty-demo card offers the drawer or the CLI by canLend, which
+    // was only guessed before this report.
+    if (engine?.net) syncDemoCard(engine.net, engine.net.coverage);
 }
 
 function refreshDrawerGpu(opts = {}) {
@@ -2138,6 +2142,7 @@ function render() {
     if (!current.rec?.messages?.length) {
         if (room?.private && !sideWide.matches) ui.messages.appendChild(shareCard());
         ui.messages.appendChild(suggestions());
+        if (engine?.net) syncDemoCard(engine.net, engine.net.coverage);
         ui.transcript.scrollTop = 0;
         return;
     }
@@ -2204,6 +2209,161 @@ function shareCard() {
     copyCmd.addEventListener('click', () => copyText(cmd.value, copyCmd, 'Copy command',
         'Copy this command and run it in a terminal:'));
     return card;
+}
+
+// --- The standby card on an empty public demo ---
+//
+// There are no central GPUs: the demo runs only while visitors lend. When
+// the model is not covered, the empty chat shows one card in place of the
+// example prompts (which could not be sent anyway), framed by what this
+// browser can do:
+//
+//   - it can lend: the card offers one click that starts lending the amount
+//     the card names (sized from this GPU's safe limit), the way the drawer's
+//     Start lending does, without the drawer
+//   - it hides its GPU's size: the button opens the drawer at the size picker
+//   - it cannot lend: the terminal command, and where it would work
+//
+// and by coverage: from nothing ("wake it up") or partly held ("N% loaded").
+// It waits for the model's sizes and this GPU's report, so it never shows a
+// guess, and goes away once the model is covered, this tab lends, or the
+// chat has messages.
+let demoCardEl = null;
+
+function demoCard() {
+    const card = document.createElement('section');
+    // Frameless and centred in the empty transcript, like the example
+    // prompts it replaces: an eyebrow with a status dot, a heading, one line
+    // of why, and one action.
+    card.className = 'demo-empty';
+    card.innerHTML = `<p class="demo-eyebrow"><i class="demo-dot" aria-hidden="true"></i><span></span></p>
+        <h2></h2><p class="demo-why"></p>
+        <div class="demo-cli" hidden><code></code><button type="button" class="demo-copy">Copy</button></div>
+        <div class="demo-actions"><button type="button" class="primary demo-lend"></button></div>
+        <p class="demo-legal" hidden>Lending reloads this tab; your chats stay saved. By lending you confirm you are 18 or over and agree to the <a href="/terms" target="_blank" rel="noopener">terms</a>.</p>`;
+    card.querySelector('.demo-lend').addEventListener('click', () => {
+        const gb = Number(card.dataset.lendGb);
+        // A GPU the browser hides needs its size picked first: the drawer.
+        if (!(gb > 0)) return openDrawer('contrib', true);
+        // The limit is this GPU's safe one, as the drawer's default: the tab
+        // claims only what the cluster is missing and stops once it is
+        // covered, and the headroom absorbs per-GPU overhead.
+        saveChoice({ contribute: true, limit: `${gpuReport.safeMaxGb}gb`,
+                     ...(drawerRows && moeInfo ? drawerRows.value : {}) });
+        location.reload();
+    });
+    const copy = card.querySelector('.demo-copy');
+    // This server's own address, so a self-hosted demo's card names it.
+    const server = location.origin === 'https://clusterchat.io' ? '' : ` --server ${shellQuote(location.origin)}`;
+    const cmd = `npx clusterchat@latest connect demo --lend${server}`;
+    card.querySelector('.demo-cli code').textContent = cmd;
+    copy.addEventListener('click', () => copyText(cmd, copy, 'Copy',
+        'Copy this command and run it in a terminal:'));
+    return card;
+}
+
+// What the card says for this cluster and this browser, or null while either
+// is not known yet.
+function demoCopy(net, cov) {
+    const whole = wholeModel();
+    if (!running?.model || !whole || !posBytes) return null;
+    // Before the GPU report, a browser with WebGPU might still lend: wait.
+    if (!gpuReport && navigator.gpu) return null;
+    const name = running.model.split('/').pop();
+    const total = Math.max(1, Math.ceil(whole.total / 2 ** 30));
+    const need = Math.max(1, Math.ceil(missingBytes(cov) / 2 ** 30));
+    const others = net.peers.filter((p) => p.id !== net.id && holding(p)).length;
+    // Pieces held, as the model bar above counts them.
+    const pct = Math.min(99, Math.max(1, Math.round(100 * cov.covered / cov.total)));
+    const partly = cov.covered > 0;
+    const loaded = `${name} is ${pct}% loaded: it needs ${need} GB more`;
+    const already = `${plural(others || 1, 'computer is', 'computers are')} already lending.`;
+
+    if (!gpuReport?.canLend) {
+        return {
+            h: partly ? loaded : 'The public cluster is on standby',
+            p: (partly ? `${already} ` : '')
+                + `${name} runs on visitors' GPUs, about ${total} GB in all, with no cloud servers. `
+                + 'Open this page in desktop Chrome, Edge or Safari to run part of it in a tab, '
+                + 'or connect a GPU from any terminal:',
+            cli: true,
+        };
+    }
+    if (gpuReport.needsHardwarePick) {
+        return {
+            h: partly ? loaded : `Wake up ${name} on your GPU`,
+            p: (partly ? `${already} ` : '')
+                + `Your browser hides how much memory your GPU has. Pick it, then lend up to ${need} GB `
+                + `from this tab to ${partly ? 'finish loading the model' : 'bring the cluster online'}.`,
+            button: 'Pick GPU & start', gb: 0,
+        };
+    }
+    const safe = gpuReport.safeMaxGb;
+    const short = gpuShortName(gpuReport.displayName);
+    const gpu = short ? `Your ${short}` : 'Your GPU';
+    const covers = safe >= need;
+    const rest = need - safe;
+    const restLine = rest <= 8 ? 'one more computer like yours brings it online'
+        : 'a few more computers bring it online';
+    if (partly) {
+        return {
+            h: loaded,
+            p: `${already} ${covers ? `${gpu} can add the missing ${need} GB to complete the model and start chatting.`
+                : `${gpu} can add ${safe} GB of it; then ${restLine}.`}`,
+            button: covers ? `Lend ${need} GB & finish loading` : `Lend ${safe} GB`, gb: covers ? need : safe,
+        };
+    }
+    return covers
+        ? { h: `Wake up ${name} on your GPU`,
+            p: `${gpu} can run all ${need} GB of it right in this tab. Anyone who joins after you shares the load.`,
+            button: `Lend ${need} GB & start`, gb: need }
+        : { h: `Start loading ${name}`,
+            p: `${gpu} can hold ${safe} of the ${need} GB it needs. Lend it, and ${restLine}.`,
+            button: `Lend ${safe} GB`, gb: safe };
+}
+
+// A GPU's name fit for a sentence: "Vulkan 1.4 (NVIDIA NVIDIA GeForce GTX
+// 1070 Ti )" becomes "NVIDIA GeForce GTX 1070 Ti". Null for none, a
+// placeholder, or one too long to read.
+function gpuShortName(label) {
+    if (!label || /hidden|no webgpu/i.test(label)) return null;
+    let n = String(label);
+    const inner = n.match(/\(([^()]+)\)\s*$/);
+    if (inner) n = inner[1];
+    n = n.replace(/\b(\w+)\s+\1\b/gi, '$1').replace(/\s+/g, ' ').trim();
+    return n && n.length <= 40 ? n : null;
+}
+
+function syncDemoCard(net, cov) {
+    const want = !!room && !room.private && !current.rec?.messages?.length && !foreign()
+        && net.online && !!net.positions && !net.staffed && !net.full && !net.refused && !lending;
+    const copy = want ? demoCopy(net, cov) : null;
+    const suggest = ui.messages.querySelector('.suggest');
+    if (suggest) suggest.hidden = !!copy;
+    if (!copy) {
+        demoCardEl?.remove();
+        return;
+    }
+    demoCardEl ??= demoCard();
+    const setText = (sel, text) => {
+        const el = demoCardEl.querySelector(sel);
+        if (el.textContent !== text) el.textContent = text;
+    };
+    const partly = cov.covered > 0;
+    demoCardEl.dataset.state = partly ? 'loading' : 'standby';
+    setText('.demo-eyebrow span', `${partly ? 'Loading' : 'Standby'} · ${running.model.split('/').pop()}`);
+    setText('h2', copy.h);
+    setText('.demo-why', copy.p);
+    demoCardEl.querySelector('.demo-cli').hidden = !copy.cli;
+    demoCardEl.querySelector('.demo-actions').hidden = !!copy.cli;
+    demoCardEl.querySelector('.demo-legal').hidden = !(copy.gb > 0);
+    if (copy.button) setText('.demo-lend', copy.button);
+    demoCardEl.dataset.lendGb = String(copy.gb ?? 0);
+    if (!demoCardEl.isConnected) {
+        // Where the example prompts are, below any notes.
+        if (suggest) ui.messages.insertBefore(demoCardEl, suggest);
+        else ui.messages.appendChild(demoCardEl);
+    }
 }
 
 // Example prompts for an empty chat. A click puts one in the input.

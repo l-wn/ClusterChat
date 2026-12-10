@@ -2479,6 +2479,102 @@ console.log('\na private link with no model runs the checkpoint the server runs'
     }
 }
 
+// --- The public demo can run a catalog model of its own ---
+//
+// checkpoint.json's `demo` (or DEMO_MODEL) picks the model the global mesh
+// runs, so the demo can be small while a private link naming no model keeps
+// running `url`. A WEIGHTS_URL override ignores `demo`, so tests and
+// self-hosted servers run the checkpoint they were pointed at.
+console.log('\nthe public demo runs checkpoint.json\'s demo, DEMO_MODEL, or WEIGHTS_URL');
+{
+    const { spawn } = await import('node:child_process');
+    const { mkdtempSync, mkdirSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { LEGACY_MODEL } = await import('../web/room.js');
+
+    const dir = mkdtempSync(join(tmpdir(), 'clusterchat-demo-'));
+    const mf = (model, n_layer) => ({ model, n_layer, hidden: 256, n_head: 4, n_kv_head: 2,
+        head_dim: 64, ffn: 512, vocab: 1000, n_pos: 262144, dtype: 'f16' });
+    for (const [d, m] of [['big', mf('the-big-one', 40)], ['small', mf('the-small-one', 12)]]) {
+        mkdirSync(join(dir, 'weights', d), { recursive: true });
+        writeFileSync(join(dir, 'weights', d, 'manifest.json'), JSON.stringify(m));
+    }
+    writeFileSync(join(dir, 'checkpoint.json'), JSON.stringify({
+        url: '/weights/big', demo: 'small-m',
+        models: [{ id: LEGACY_MODEL, name: 'Big', url: '/weights/big' },
+                 { id: 'small-m', name: 'Small', url: '/weights/small' }],
+    }));
+
+    // One server per case: the demo model is read once at import.
+    const serve = async (port, extra, check) => {
+        const env = { ...process.env, PORT: String(port), CHECKPOINT: join(dir, 'checkpoint.json'), ...extra };
+        for (const k of ['N_LAYER', 'MANIFEST', 'MIN_BLOCKS', 'WEIGHTS_URL', 'DEMO_MODEL']) {
+            if (!(k in extra)) delete env[k];
+        }
+        const proc = spawn('node', ['signal-server.js'], {
+            cwd: new URL('..', import.meta.url).pathname, env, stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let out = '';
+        proc.stdout.on('data', (d) => { out += d; });
+        proc.stderr.on('data', (d) => { out += d; });
+        try {
+            for (let i = 0; i < 100 && !/signaling on/.test(out); i++) {
+                await new Promise((r) => setTimeout(r, 50));
+            }
+            const welcome = (room) => new Promise((resolve, reject) => {
+                const ws = new WS(`ws://localhost:${port}`);
+                const t = setTimeout(() => { ws.close(); reject(new Error('no welcome')); }, 3000);
+                ws.on('open', () => ws.send(JSON.stringify({ type: 'join', v: PROTOCOL, room })));
+                ws.on('message', (d) => {
+                    const m = JSON.parse(d);
+                    if (m.type !== 'welcome') return;
+                    clearTimeout(t); ws.close(); resolve(m);
+                });
+                ws.on('error', reject);
+            });
+            await check(welcome, () => out);
+        } finally {
+            proc.kill('SIGKILL');
+        }
+    };
+
+    await serve(8111, {}, async (welcome, out) => {
+        const global = await welcome(null);
+        eq('the demo runs checkpoint.json\'s demo', global.weightsUrl, '/weights/small');
+        eq('on that model\'s line', [global.blocks, global.positions], [12, 14]);
+        eq('and still says it is the global mesh (no model id)', global.model, null);
+        const priv = await welcome((await openRoom(newSecret())).joinToken);
+        eq('a private link naming no model still runs url', priv.weightsUrl, '/weights/big');
+        eq('with its depth', priv.blocks, 40);
+        ok('the boot log names the demo model', /public demo: small-m \(\/weights\/small\)/.test(out()), out());
+        ok('and the signaling line describes it', /signaling on .*the-small-one, 12 blocks/.test(out()), out());
+    });
+
+    await serve(8112, { DEMO_MODEL: LEGACY_MODEL }, async (welcome, out) => {
+        const global = await welcome(null);
+        eq('DEMO_MODEL overrides the file', global.weightsUrl, '/weights/big');
+        eq('with the global checkpoint\'s depth', global.blocks, 40);
+        ok('the boot log says where it came from', /public demo: .*from DEMO_MODEL/.test(out()), out());
+    });
+
+    await serve(8113, { DEMO_MODEL: 'nope' }, async (welcome, out) => {
+        const global = await welcome(null);
+        eq('an unknown DEMO_MODEL falls back to the global checkpoint', global.weightsUrl, '/weights/big');
+        ok('and warns', /demo model "nope"/.test(out()), out());
+    });
+
+    await serve(8114, { WEIGHTS_URL: '/weights/big' }, async (welcome) => {
+        const global = await welcome(null);
+        eq('a WEIGHTS_URL override ignores checkpoint.json\'s demo', global.weightsUrl, '/weights/big');
+    });
+
+    await serve(8115, { WEIGHTS_URL: '/weights/big', DEMO_MODEL: 'small-m' }, async (welcome) => {
+        const global = await welcome(null);
+        eq('but DEMO_MODEL still applies with it', global.weightsUrl, '/weights/small');
+    });
+}
+
 console.log('\nsignal-server: remote manifest timeout and Cloudflare TURN refresh deduplication');
 {
     const { spawn } = await import('node:child_process');
