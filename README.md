@@ -4,16 +4,16 @@
 
 # ClusterChat
 
-**The AI your group runs together.**<br />
-Cluster the GPUs you already have to run one 27B model.<br />
-Chat with it in a browser tab, or point your whole team's coding agents at it.
+**The AI your group — or your own machines — run together.**<br />
+Cluster the graphics cards you already have to run models straight from 🤗 Hugging Face (including MoE with RAM/disk offloading).<br />
+Chat in a browser tab, or connect Claude Code, opencode and any OpenAI-compatible tool in one command.
 
 [![Live demo](https://img.shields.io/badge/live%20demo-clusterchat.io-7022d6)](https://clusterchat.io/chat)
 [![npm](https://img.shields.io/badge/npx-clusterchat-cb3837)](cli/README.md)
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-0b0b0c)](LICENSE)
 [![WebGPU](https://img.shields.io/badge/WebGPU-hand--written%20kernels-0b0b0c)](docs/model.md)
 [![WebRTC](https://img.shields.io/badge/WebRTC-relay%20only-0b0b0c)](docs/architecture.md)
-[![Model](https://img.shields.io/badge/model-Qwen3.8--27B%20q8-0b0b0c)](#what-it-can-run)
+[![Hugging Face](https://img.shields.io/badge/Hugging%20Face-direct%20load-0b0b0c)](#what-it-can-run)
 
 ### [**Try it now**](https://clusterchat.io/chat) · [**Start a private cluster**](https://clusterchat.io/create) · [**Connect a coding agent**](#connect-in-one-command)
 
@@ -45,23 +45,27 @@ Chat with it in a browser tab, or point your whole team's coding agents at it.
 
 ## At a glance
 
-ClusterChat splits a 27B model across the machines of everyone in a group, so
-machines that could never run it alone run it together. A machine lends its
-GPU from a browser tab or, with one command, from a terminal. Anyone with the
-link can **chat** in a browser tab, and anyone with a terminal can **run their
-coding agents** on it through local Anthropic and OpenAI APIs. Many people and
-agents use it at once, any machine can leave mid-reply without breaking it,
-and the invite code never reaches the server.
+ClusterChat splits a model across the machines of a group, a team, or just your
+own 2+ computers, so hardware that could never run it alone runs it together.
+Start with a ready-to-run default (`Qwen3.8-27B` or `Qwen3.5-4B`) or **load any
+supported 🤗 Hugging Face model directly in the browser** — including MoE models
+with RAM/disk expert offloading — with no conversion or installs. A machine
+lends its GPU from a browser tab or, with one command, from a terminal. Anyone
+with the link can **chat** in a browser tab, and anyone with a terminal can
+**run their coding agents** on it through local Anthropic and OpenAI APIs with
+shared KV prefix caching. Many people and agents use it at once, any machine can
+leave mid-reply without breaking it, and the invite code never reaches the
+server.
 
 | | |
 |---|---|
-| **Model** | Qwen3.8-27B, 8-bit, about 27 GiB across the cluster |
-| **Speed** | up to 19.7 tok/s per chat ([Speed](#speed)) |
+| **Models** | **Any supported 🤗 Hugging Face repo** loaded directly (Qwen 3 / 3.5 / 3.8 / 4 including MoE with RAM/disk offloading, Llama 3.x — [What it can run](#what-it-can-run)), plus ready-to-run defaults (`Qwen3.8-27B` q8, `Qwen3.5-4B` q8) |
+| **Speed** | up to 19.7 tok/s per chat on `Qwen3.8-27B` q8 ([Speed](#speed)) |
 | **Context** | 4K to 32K tokens, chosen when the cluster is created (16K by default); the KV cache is int8 |
 | **People per cluster** | up to 64, each with their own chat |
 | **Replies at once** | set by whoever starts the cluster |
 | **Chats each browser keeps in memory** | 8 by default, up to 32 in a private cluster |
-| **Coding agents** | opencode, Claude Code and any OpenAI-compatible tool; 8 opencode sessions at once ([Benchmarks](#benchmarks)) |
+| **Coding agents** | Claude Code, opencode and any OpenAI-compatible tool; shared KV prefix caching, 8 opencode sessions at once ([Benchmarks](#benchmarks)) |
 | **Install** | none to chat or lend a GPU in a browser; `npx clusterchat@latest` for agents, or to lend a GPU [from a terminal](#lend-a-gpu-from-a-terminal) |
 
 ## Two ways to use it
@@ -74,9 +78,10 @@ and the invite code never reaches the server.
 <tr>
 <td valign="top">
 
-Open the invite link. Lend as much GPU memory as you like, or none, and
-start chatting. Everyone gets their own chat, and the replies are written at
-the same time.
+Open the invite link (or pick a model straight from 🤗 Hugging Face at
+[`/create`](https://clusterchat.io/create)). Lend as much GPU memory as you
+like, or none, and start chatting. Bookmark the link to keep your cluster.
+Everyone gets their own chat, and the replies are written at the same time.
 
 **12 people** on two RTX 3090s, each reply at about 7 tok/s.
 
@@ -103,12 +108,24 @@ command can lend it.
 
 ## Why ClusterChat
 
-A 27B model needs about 27 GB of GPU memory. Few people have that. A group
-of friends, a lab or a club usually does, spread over several machines.
-ClusterChat turns those machines into one model that the whole group uses at
-the same time. It works like a torrent, except people share the work of
-running a model instead of the pieces of a file.
+Large open models need more VRAM than a single consumer card usually has. A
+group of friends, a team, a lab — or even your own 2+ machines (say, a gaming
+desktop and a laptop) — often has enough spread across them. ClusterChat turns
+those machines into one model that everyone with the link uses at the same
+time. It works like a torrent, except people share the work of running a model
+instead of the pieces of a file.
 
+- **Run models straight from 🤗 Hugging Face.** Search and paste any compatible
+  Hugging Face repo on [`/create`](https://clusterchat.io/create) — Qwen 3 /
+  3.5 / 3.8 / 4 (including MoE models with expert offloading to RAM or disk) and
+  Llama 3.x — or pick a ready-to-run default (`Qwen3.8-27B`, `Qwen3.5-4B`).
+  Models are quantized to q8 on the fly and pinned to an exact commit hash in
+  the invite link so every peer loads the same bytes.
+- **Coding agents in one command, with shared KV prefix caching.** Run
+  `npx clusterchat@latest connect '<invite link>'` on any machine to expose
+  local Anthropic and OpenAI APIs for Claude Code, opencode, or any compatible
+  tool — even from a thin laptop with no GPU, while another machine lends its
+  card over WebRTC.
 - **Nobody has to stay.** There is no host. Each piece of the model can be
   held by more than one browser. When someone leaves mid-reply, the browser
   before them replays the lost work into another holder, and the reply
@@ -199,8 +216,19 @@ node tools/load.mjs --url <cluster url> --users 12 --ramp 30 --turns 3 --think 1
 
 ### Private clusters
 
-A private cluster is for a group: friends, a lab, a club.
+A private cluster works for a **group** (friends, a lab, a club), a **team
+running coding agents**, or just **your own 2+ machines** — for example,
+lending a home desktop GPU over WebRTC and chatting or running Claude Code from
+a laptop anywhere without port forwarding or VPN setup.
 
+- **Direct from 🤗 Hugging Face (plus ready-to-run defaults).** Search and paste
+  any supported Hugging Face repo on [`/create`](https://clusterchat.io/create),
+  including MoE models with RAM/disk offloading, or start fast with
+  `Qwen3.8-27B` or `Qwen3.5-4B`. The invite link pins the exact Hugging Face
+  commit so every peer loads the same weights.
+- **Bookmark the link to keep your cluster.** When everyone leaves, the cluster
+  goes idle; reopening the same invite link spins it right back up with your
+  saved chats still in your browser.
 - **The invite code never reaches the server.** It lives in the link's
   fragment (`/chat#mesh=<code>`), which browsers don't send.
 - **Handshakes are signed.** Every WebRTC handshake is signed with a key
@@ -444,7 +472,7 @@ token history.
 
 ## Limitations
 
-- **One model per cluster.**
+- **One model per cluster.** To switch models, start a new private cluster at [`/create`](https://clusterchat.io/create).
 - **Agents share the cluster's speed.** Total throughput grows as you add
   agents, but each one's replies slow down: at eight opencode sessions on two
   RTX 3090s, each reply writes at about 1.6 tok/s.
@@ -469,9 +497,15 @@ architecture the kernels do not implement:
 
 - Llama-style decoder blocks (RMSNorm, GQA/MHA, RoPE including Llama 3.1
   scaling, SwiGLU, tied or untied LM head): SmolLM2 and Llama 3.x.
-- The Qwen3.8 hybrid (`qwen3_5`): Gated DeltaNet linear-attention layers mixed
-  with full-attention layers that have partial RoPE, QK-norm and an attention
-  output gate, plus its MTP draft head. Text only.
+- The Qwen3 / Qwen3.5 / Qwen3.8 family (`qwen3`, `qwen3_moe`, `qwen3_next`,
+  `qwen3_5`, `qwen3_5_moe`): QK-norm, MoE with shared expert, Gated DeltaNet
+  linear-attention layers mixed with gated full-attention layers, partial RoPE,
+  and MTP draft head. Text only.
+- The Qwen 4 family (`qwen4_moe`, `qwen4_exp`, including `Qwen/Qwen4-35B-A3B`):
+  3:1 Gated DeltaNet / Qwen Sparse Attention (QSA) with an MQA block indexer
+  (up to 32K context), 4-stream hyper-connections, n-gram PLE table range-read
+  from `ple.bin`, MoE with expert offloading to RAM/disk, and the Qwen4 chat
+  encoding protocol. Text only.
 
 Weights are stored as f32, f16 or q8. The tokenizer must be byte-level BPE.
 
