@@ -146,6 +146,18 @@ export function stopRe(format) {
 // Whether a format has a reasoning mode to offer a toggle for.
 export const hasThinking = (format) => Boolean(formats.get(format)?.thinking);
 
+// Model-card sampling defaults for formats that publish them, or null to keep
+// the page / CLI baseline. Qwen4's model card recommends distinct presets for
+// thinking vs non-thinking mode.
+export function samplingDefaults(format, thinking = false) {
+    if (format === 'qwen4') {
+        return thinking
+            ? { temp: 1.0, topP: 0.95, topK: 20, rep: 1.0, freq: 0, pres: 0.0 }
+            : { temp: 0.7, topP: 0.8, topK: 20, rep: 1.0, freq: 0, pres: 1.5 };
+    }
+    return null;
+}
+
 registerFormat('transcript', {
     stop: /\n[ \t]*[A-Z][A-Za-z0-9 ._'-]{0,24}:/,
     wrapParts: (text, { first } = {}) => [
@@ -205,6 +217,49 @@ registerFormat('qwen', {
             { text: '<|im_end|>', special: true },
             { text: '\n', special: false },
             { text: `<|im_start|>assistant\n${thinking ? '<think>\n' : '<think>\n\n</think>\n\n'}`, special: true },
+        );
+        return parts;
+    },
+});
+
+// Qwen4 chat encoding protocol (encoding_qwen4.py):
+// - Leading system turn carries only the short reasoning-effort line
+//   ("Reasoning effort is set to high." / "...off."); any further system
+//   prompt follows in its own system turn.
+// - Turn scaffolding (<|im_start|>role\n, <|im_end|>\n) is its own special
+//   segment so content cannot merge across the header newline or inject
+//   control tokens (e.g. literal <think> in user text stays ordinary text).
+// - Assistant prefill is tight <think> (thinking on) or <think></think> (off),
+//   with no padding newlines.
+registerFormat('qwen4', {
+    stop: /<\|im_(?:start|end)\|>/,
+    thinking: true,
+    wrapParts(text, { first, system, thinking = false } = {}) {
+        const sys = system ?? QWEN_SYSTEM;
+        const effort = thinking ? 'high' : 'off';
+        const parts = [];
+        if (first) {
+            parts.push(
+                { text: '<|im_start|>system\n', special: true },
+                { text: `Reasoning effort is set to ${effort}.`, special: false },
+                { text: '<|im_end|>\n', special: true },
+            );
+            if (sys) {
+                parts.push(
+                    { text: '<|im_start|>system\n', special: true },
+                    { text: sys, special: false },
+                    { text: '<|im_end|>\n', special: true },
+                );
+            }
+        } else {
+            parts.push({ text: '<|im_end|>\n', special: true });
+        }
+        parts.push(
+            { text: '<|im_start|>user\n', special: true },
+            { text, special: false },
+            { text: '<|im_end|>\n', special: true },
+            { text: '<|im_start|>assistant\n', special: true },
+            { text: thinking ? '<think>' : '<think></think>', special: true },
         );
         return parts;
     },

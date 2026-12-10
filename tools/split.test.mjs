@@ -959,6 +959,22 @@ console.log('\ncostDims / positionBytes / runnerCtx / claimCost: pricing & budge
     const bLin = blockBytes(pleDims, { index: 1, sessions: 2, snaps: 1, spec: 3 });
     eq('blockBytes on d.ple.layer includes pleRing for sessions+snaps AND PLE replay slots',
         bPle - bLin, pleRingBytes(pleDims) * (2 + 1) + (pleReplay - baseReplay) * 3);
+
+    // 6. Qwen4 1M n_pos (1,048,576): runnerCtx stays bounded to CONTEXTS (<= 32768)
+    //    and QSA state + scratch allocate by ctx, never n_pos.
+    await import('./stub-gpu.mjs');
+    const { DEFAULT_CTX } = await import('../web/split.js');
+    const { QSA_BLOCKS_MAX } = await import('../web/model/kernels.js');
+    const { makeQsaState } = await import('../web/model/model.js');
+    eq('runnerCtx caps 1M n_pos to DEFAULT_CTX (16384) when unspecified',
+        runnerCtx(null, null, 1048576), DEFAULT_CTX);
+    eq('runnerCtx allows 32768 on 1M n_pos',
+        runnerCtx(32768, null, 1048576), 32768);
+    ok('QSA_BLOCKS_MAX covers 32768 context at ratio 4', QSA_BLOCKS_MAX * 4 >= 32768);
+    const fakeDev = { createBuffer: ({ size }) => ({ size, destroy() {} }) };
+    const qsa32k = makeQsaState(fakeDev, { indexer: { headDim: 128, ratio: 4, budget: 2048, nHeads: 4 } }, 32768);
+    eq('makeQsaState succeeds at 32768 positions without allocating by n_pos',
+        [qsa32k.rawK.size, qsa32k.pooled.size], [32768 * 64 * 4, 8192 * 64 * 4]);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

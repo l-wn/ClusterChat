@@ -580,5 +580,110 @@ for (const path of ['weights/qwen2.5-0.5b-q8/tokenizer/tokenizer.json', 'weights
         await tk.encode(wrapTurn('qwen', 'hello world', { first: true }), { allowSpecial: true }));
 }
 
+// --- ignore_merges: true (Qwen4 tiktoken-derived tokenizer.json) ---
+console.log('\nignore_merges: whole-vocab fast path & prototype-safe vocab lookup');
+{
+    // "abcd" is in vocab (id 10), even though the only merge is "a b" -> "ab" (id 4)
+    // and there is no merge producing "abcd". With ignore_merges: false, BPE yields
+    // ["ab", "c", "d"] = [4, 2, 3]. With ignore_merges: true, whole-piece lookup yields [10].
+    const byteVocab = {};
+    let nextId = 0;
+    for (let b = 0x21; b <= 0x7e; b++) byteVocab[String.fromCharCode(b)] = nextId++;
+    byteVocab['\u0120'] = nextId++; // space (0x20)
+    byteVocab['\u010a'] = nextId++; // newline (0x0a)
+    const abId = nextId++;
+    const abcdId = nextId++;
+    byteVocab.ab = abId;
+    byteVocab.abcd = abcdId;
+    const makeTk = (ignoreMerges) => ({
+        version: '1.0',
+        normalizer: null,
+        pre_tokenizer: {
+            type: 'Sequence',
+            pretokenizers: [
+                { type: 'Split', behavior: 'Isolated', invert: false, pattern: { Regex: '[\\p{L}\\p{M}]+|\\s+|.' } },
+                { type: 'ByteLevel', add_prefix_space: false, use_regex: false },
+            ],
+        },
+        model: {
+            type: 'BPE',
+            ignore_merges: ignoreMerges,
+            vocab: byteVocab,
+            merges: ['a b'],
+        },
+        added_tokens: [
+            { id: 1000, content: '<|im_start|>', special: true },
+            { id: 1001, content: '<|im_end|>', special: true },
+            { id: 1002, content: '<think>', special: true },
+            { id: 1003, content: '</think>', special: true },
+        ],
+    });
+
+    globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => makeTk(false) });
+    const tkOff = await import('../web/model/tokenizer.js?ignore-merges-off');
+    tkOff.source('http://example.invalid/im-off');
+    eq('ignore_merges=false runs BPE merges instead of whole-vocab lookup',
+        await tkOff.encode('abcd'), [abId, byteVocab.c, byteVocab.d]);
+
+    globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => makeTk(true) });
+    const tkOn = await import('../web/model/tokenizer.js?ignore-merges-on');
+    tkOn.source('http://example.invalid/im-on');
+    eq('ignore_merges=true emits whole vocab token without running merges',
+        await tkOn.encode('abcd'), [abcdId]);
+    eq('ignore_merges=true still falls back to BPE when whole piece is absent',
+        await tkOn.encode('abc'), [abId, byteVocab.c]);
+    // Prototype property name ("constructor") must not match Object.prototype.constructor.
+    eq('ignore_merges=true does not collide with Object.prototype keys like "constructor"',
+        await tkOn.encode('constructor'), Array.from('constructor', (ch) => byteVocab[ch]));
+    // qwen4 wrapTurnParts keeps <think> in user text as ordinary text, not special id 1002.
+    const q4Ids = await tkOn.encode(wrapTurnParts('qwen4', 'abcd <think>', { first: true, system: '', thinking: true }));
+    ok('qwen4 wrapTurnParts emits <think> (1002) only for assistant prefill, not user text',
+        q4Ids.filter((id) => id === 1002).length === 1 && q4Ids[q4Ids.length - 1] === 1002,
+        JSON.stringify(q4Ids));
+}
+
+// --- Real Qwen4-35B-A3B golden oracle check (when weights/ or oracle/ + tokenizer present) ---
+{
+    const q4TokPaths = [
+        'weights/qwen4-35b-a3b-q8/tokenizer/tokenizer.json',
+        `${process.env.HOME}/.cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B/snapshots/849378c8db0d4537b7c6731738147378729d8920/tokenizer-compat/tokenizer.json`,
+    ];
+    const q4TokPath = q4TokPaths.find((p) => existsSync(p));
+    if (q4TokPath && existsSync('oracle/qwen4-35b-a3b/tokenizer_cases.json')) {
+        console.log(`\nQwen4-35B-A3B tiktoken golden oracle: ${q4TokPath}`);
+        globalThis.fetch = async () => ({
+            ok: true, status: 200, json: async () => JSON.parse(readFileSync(q4TokPath, 'utf8')),
+        });
+        const tk4 = await import('../web/model/tokenizer.js?qwen4-golden');
+        tk4.source('http://example.invalid/qwen4-golden');
+        const cases = JSON.parse(readFileSync('oracle/qwen4-35b-a3b/tokenizer_cases.json', 'utf8'));
+        for (const { text, ids } of cases) {
+            const got = await tk4.encode(text, { allowSpecial: true });
+            eq(`qwen4 encode ${JSON.stringify(text).slice(0, 48)}`, got, ids);
+            eq(`qwen4 decode round-trip ${JSON.stringify(text).slice(0, 40)}`, await tk4.decode(got), text);
+        }
+        if (existsSync('oracle/qwen4-35b-a3b/chat_cases.json')) {
+            const qwen4Tpl = await import('../cli/templates/qwen4.js');
+            const chat = JSON.parse(readFileSync('oracle/qwen4-35b-a3b/chat_cases.json', 'utf8'));
+            const gotGolden = await tk4.encode(wrapTurnParts('qwen4',
+                'Write a Python function to merge two sorted linked lists. <think>',
+                { first: true, system: '', thinking: true }));
+            eq('qwen4 README-tokenizer.md 36-token golden sequence matches tiktoken reference',
+                gotGolden, chat.golden_ids);
+            const gotTool = await tk4.encode(qwen4Tpl.renderParts([
+                { role: 'user', text: 'Check foo.py <think>' },
+                { role: 'assistant', text: '', calls: [{ id: 'c1', name: 'read', args: { path: 'foo.py', limit: 10 } }] },
+                { role: 'tool', callId: 'c1', text: 'print(1)' },
+            ], {
+                system: 'Be brief.',
+                tools: [{ name: 'read', description: 'Read a file', schema: { type: 'object', properties: { path: { type: 'string' }, limit: { type: 'integer' } } } }],
+                first: true,
+            }));
+            eq('qwen4 CLI template matches encoding_qwen4.py tool conversation token-for-token',
+                gotTool, chat.tool_ids);
+        }
+    }
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

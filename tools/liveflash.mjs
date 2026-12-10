@@ -1,15 +1,16 @@
-// Milestone E driver: one headless tab holds every position of
-// Qwen3.8-Flash-Next q8 with experts on OPFS disk, prompts itself, and checks
-// the E success bar: pleRows == rows-per-token * fed tokens, bit-stable
-// greedy across a reload, and a decode tok/s print with the store's counters.
-// The Chrome profile persists across runs, so the ~128 GB ingest happens once.
+// Live Qwen 4 bring-up driver: one headless tab holds every position of a
+// Qwen 4 q8 checkpoint with experts on OPFS disk, prompts itself, and checks
+// the success bar: pleRows == rows-per-token * fed tokens, bit-stable greedy
+// across a reload, and a decode tok/s print with the store's counters.
+// The Chrome profile persists across runs, so the OPFS ingest happens once.
 //
-//   node tools/liveflash.mjs
+//   node tools/liveflash.mjs                                     # Qwen4-35B-A3B (default)
+//   node tools/liveflash.mjs --model qwen3.8-flash-next
 //   WEIGHTS=weights/tiny-qwen4 QUERY='role=worker&at=0-10&experts=ram&expertram=0.01&expertvram=0.0006' \
-//     node tools/liveflash.mjs          # offline smoke on the fixture
+//     node tools/liveflash.mjs                                   # offline smoke on the fixture
 //
-// Serve params default to tools/flashnext-budget.mjs's dry run (which also
-// says what card this needs — see docs/runbook-flash-next.md).
+// Serve params default to tools/flashnext-budget.mjs's dry run for the chosen
+// model (see docs/runbook-flash-next.md).
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -22,8 +23,27 @@ import { serve } from './harness/serve.mjs';
 import { launch } from './harness/cdp.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const WEIGHTS = process.env.WEIGHTS ?? 'weights/qwen3.8-flash-next';
-const PROFILE = process.env.PROFILE ?? `${process.env.HOME}/.cache/clusterchat-flashnext-profile`;
+const argv = process.argv.slice(2);
+const argVal = (flag, def) => {
+    const i = argv.indexOf(flag);
+    return i >= 0 && i + 1 < argv.length ? argv[i + 1] : def;
+};
+const PRESETS = {
+    'qwen4-35b-a3b': {
+        weights: 'weights/qwen4-35b-a3b-q8',
+        profile: `${process.env.HOME}/.cache/clusterchat-qwen4-35b-profile`,
+        expertvram: '1.50',
+    },
+    'qwen3.8-flash-next': {
+        weights: 'weights/qwen3.8-flash-next',
+        profile: `${process.env.HOME}/.cache/clusterchat-flashnext-profile`,
+        expertvram: '2.57',
+    },
+};
+const MODEL = argVal('--model', process.env.MODEL ?? 'qwen4-35b-a3b');
+const preset = PRESETS[MODEL] ?? PRESETS['qwen4-35b-a3b'];
+const WEIGHTS = process.env.WEIGHTS ?? preset.weights;
+const PROFILE = process.env.PROFILE ?? preset.profile;
 const manifest = JSON.parse(readFileSync(join(ROOT, WEIGHTS, 'manifest.json'), 'utf8'));
 const POSITIONS = manifest.n_layer + 2;
 // The counter's own arithmetic (stage.js): rows injected per fed token.
@@ -33,7 +53,7 @@ const ROWS_PER_TOK = manifest.ple
 // common prefix is answered from reused pages and its rows are legitimately
 // never recomputed, so pleRows falls short of the fed-token sum.
 const QUERY = process.env.QUERY ?? `role=worker&at=0-${POSITIONS}&sessions=2&ctx=4096`
-    + '&snapslots=2&share=0&experts=disk&expertram=4&expertvram=2.57';
+    + `&snapslots=2&share=0&experts=disk&expertram=4&expertvram=${preset.expertvram}`;
 const PROMPTS = [
     'Write a Python function that returns the n-th Fibonacci number, with a docstring.',
     'Write a Python function that checks whether a string is a palindrome, with a docstring.',

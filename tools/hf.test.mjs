@@ -57,13 +57,14 @@ const DTYPES = (name) => /moe|next|qwen4/.test(name) ? ['q8', 'f32'] : ['q8', 'f
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-hf-'));
 const fixtures = buildFixtures(path.join(tmp, 'hf'));
 
+const GOLDEN_PY = process.env.PYTHON ?? (fs.existsSync('.venv-qwen4/bin/python') ? '.venv-qwen4/bin/python' : '.venv/bin/python');
 if (process.argv.includes('--golden')) {
     const golden = {};
     for (const [name, dir] of Object.entries(fixtures)) {
         golden[name] = {};
         for (const dtype of DTYPES(name)) {
             const out = path.join(tmp, 'py', `${name}-${dtype}`);
-            execFileSync('.venv/bin/python', ['tools/convert_hf.py', '--model', dir, '--dtype', dtype,
+            execFileSync(GOLDEN_PY, ['tools/convert_hf.py', '--model', dir, '--dtype', dtype,
                 '--stream', '--no-verify', '--skip-tokenizer', '--force', '--out', out],
                 { env: { ...process.env, HF_HUB_OFFLINE: '1' }, stdio: ['ignore', 'ignore', 'inherit'] });
             const manifest = JSON.parse(fs.readFileSync(path.join(out, 'manifest.json'), 'utf8'));
@@ -1994,6 +1995,71 @@ print("PARITY_OK")
         } catch (e) { ovfErr = e; }
         ok('convert.js f16 path rejects weight overflow >= 65520',
             /overflowed f16/.test(ovfErr?.message ?? ''), ovfErr?.message);
+    }
+
+    console.log('\n--- qwen4_moe & tokenizer-compat fallback');
+    {
+        const { chatFormat } = await import('../web/hf/ingest.js');
+        const { asSource } = await import('../web/hf/source.js');
+        const { familyOf } = await import('../web/hf/verdict.js');
+
+        ok('verdict.js maps qwen4_moe and qwen4_moe_text to Qwen 4',
+            familyOf('qwen4_moe') === 'Qwen 4' && familyOf('qwen4_moe_text') === 'Qwen 4');
+        ok('chatFormat distinguishes qwen4 from qwen (Qwen3.8-27B also has reasoning_effort)',
+            chatFormat('<|im_start|>system\n{% if enable_thinking %}...{% endif %}<|im_start|>tool\\n') === 'qwen4'
+            && chatFormat('<|im_start|>system\n{% if enable_thinking %}{% set reasoning_effort = "high" %}{% endif %}') === 'qwen'
+            && chatFormat('<|im_start|>user\n') === 'chatml');
+
+        const compatDir = path.join(tmp, 'qwen4-compat');
+        fs.cpSync(fixtures['qwen4-moe'], compatDir, { recursive: true });
+        fs.mkdirSync(path.join(compatDir, 'tokenizer-compat'), { recursive: true });
+        fs.writeFileSync(path.join(compatDir, 'tokenizer_config.json'), JSON.stringify({
+            tokenizer_class: 'Qwen4Tokenizer', eos_token: '<|im_end|>',
+        }));
+        const compatTok = {
+            version: '1.0',
+            normalizer: null,
+            pre_tokenizer: {
+                type: 'Sequence',
+                pretokenizers: [
+                    { type: 'Split', behavior: 'Isolated', invert: false, pattern: { Regex: '(?i:\'s)|[\\p{L}\\p{M}]+|\\p{N}|\\s+' } },
+                    { type: 'ByteLevel', add_prefix_space: false, use_regex: false },
+                ],
+            },
+            model: { type: 'BPE', ignore_merges: true, vocab: { a: 0, b: 1 }, merges: [] },
+            added_tokens: [
+                { id: 248045, content: '<|im_start|>', special: true },
+                { id: 248046, content: '<|im_end|>', special: true },
+            ],
+        };
+        fs.writeFileSync(path.join(compatDir, 'tokenizer-compat', 'tokenizer.json'), JSON.stringify(compatTok));
+        fs.writeFileSync(path.join(compatDir, 'tokenizer-compat', 'chat_template.jinja'),
+            '{{- "<|im_start|>system\\nReasoning effort is set to high.<|im_end|>\\n" -}}{%- if role == "tool" -%}{{- "<|im_start|>tool\\n" -}}{%- endif -%}');
+
+        const repo = dirRepo(compatDir, 'Qwen/Qwen4-35B-A3B');
+        const facts = await tokenizerFacts(repo);
+        ok('tokenizerFacts falls back to tokenizer-compat/ for tokenizer.json and chat_template.jinja',
+            facts.problems.length === 0
+            && facts.tokenizerPath === 'tokenizer-compat/tokenizer.json'
+            && facts.chatFormat === 'qwen4'
+            && facts.eosTokenId === 248046,
+            JSON.stringify(facts));
+
+        const opened = await openModel(repo, { dtype: 'q8', model: 'Qwen/Qwen4-35B-A3B' });
+        ok('openModel accepts qwen4_moe with tokenizer-compat/ and sets qwen4 + eos 248046 + sigmoid',
+            opened.errors.length === 0
+            && opened.warnings.length === 0
+            && opened.manifest.arch === 'qwen4_moe_text'
+            && opened.manifest.chat_format === 'qwen4'
+            && opened.manifest.eos_token_id === 248046
+            && opened.manifest.gated_norm_act === 'sigmoid',
+            JSON.stringify({ errors: opened.errors, warnings: opened.warnings, arch: opened.manifest?.arch, fmt: opened.manifest?.chat_format, eos: opened.manifest?.eos_token_id }));
+
+        const src = asSource(opened, { ref: 'hf:Qwen/Qwen4-35B-A3B@abc', name: 'Qwen/Qwen4-35B-A3B' });
+        const loadedTok = await src.tokenizer();
+        ok('asSource.tokenizer() reads from tokenizer-compat/tokenizer.json',
+            loadedTok?.model?.ignore_merges === true && loadedTok?.added_tokens?.length === 2);
+        await repo.close();
     }
 }
 

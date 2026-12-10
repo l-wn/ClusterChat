@@ -434,16 +434,31 @@ export function reupload({ id, files = [], tags = [], library = null, config = n
 }
 
 // What the client needs from the repo's tokenizer files: which prompt wrapper
-// the chat template is, and the id of the token that ends a turn.
+// the chat template is, and the id of the token that ends a turn. Falls back
+// to `tokenizer-compat/` when a repo ships its HF-format tokenizer there
+// (Qwen4's root holds tiktoken.model + Python encoder).
 export async function tokenizerFacts(repo) {
-    const tokCfg = await repo.json('tokenizer_config.json') ?? {};
-    let template = await repo.text('chat_template.jinja') ?? tokCfg.chat_template ?? null;
+    const rootCfg = await repo.json('tokenizer_config.json');
+    const compatCfg = rootCfg?.chat_template ? null : await repo.json('tokenizer-compat/tokenizer_config.json');
+    const tokCfg = { ...(compatCfg ?? {}), ...(rootCfg ?? {}) };
+    let template = await repo.text('chat_template.jinja')
+        ?? tokCfg.chat_template
+        ?? await repo.text('tokenizer-compat/chat_template.jinja')
+        ?? null;
     // Several named templates: the default one is the chat template.
     if (Array.isArray(template)) {
         template = (template.find((t) => t.name === 'default') ?? template[0])?.template ?? null;
     }
     const fmt = chatFormat(template);
-    const tokenizer = await repo.json('tokenizer.json');
+    let tokenizerPath = 'tokenizer.json';
+    let tokenizer = await repo.json(tokenizerPath);
+    if (!tokenizer) {
+        const compatTok = await repo.json('tokenizer-compat/tokenizer.json');
+        if (compatTok) {
+            tokenizerPath = 'tokenizer-compat/tokenizer.json';
+            tokenizer = compatTok;
+        }
+    }
     const problems = [];
     let eosTokenId = null;
     if (!tokenizer) {
@@ -470,5 +485,6 @@ export async function tokenizerFacts(repo) {
                 ?? (vocab && typeof vocab === 'object' && Object.hasOwn(vocab, eos) ? vocab[eos] : null);
         }
     }
-    return { chatFormat: fmt, eosTokenId, template: Boolean(template), templateText: template, problems };
+    return { chatFormat: fmt, eosTokenId, template: Boolean(template), templateText: template,
+             tokenizerPath, problems };
 }

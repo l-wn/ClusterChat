@@ -1843,10 +1843,10 @@ KERNEL.attn_av_gqa = attnAVSrc(0, false);
 // selects the same blocks whatever the batch around it, which the bitwise
 // 1-row-vs-batch test in kernels.test.js pins.
 
-// Blocks one qsa_select workgroup can rank: its sort arrays are fixed at
-// this size, so a frame's context is capped at ratio * this many positions
-// (Flash-Next at ratio 4: 4096 — exactly milestone E's context).
-export const QSA_BLOCKS_MAX = 1024;
+// Maximum blocks qsa_select ranks per row. Streaming bitonic top-K handles any
+// count in chunks of 512 inside 8 KiB of workgroup storage, so 8192 covers a
+// full 32,768-token context at indexer_compress_ratio = 4.
+export const QSA_BLOCKS_MAX = 8192;
 
 // A shader fragment, not a whole kernel — deliberately without the wgsl
 // marker comment, which tools/parse.test.mjs reserves for templates with
@@ -2062,21 +2062,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 // sel[t*STRIDE] = count, then the selected positions ascending. A row whose
 // visible complete blocks fit the budget selects everything (0 .. pos) — the
 // list the dense path equals. Otherwise: the top K blocks by the order-total
-// key (f32 score bits, -0/NaN flushed to 0, ties to the lower block id, via
-// the same 1024-pair bitonic sort as topk_stage), their members emitted in
-// ascending block order (flags + a workgroup prefix sum), then the
-// incomplete tail block's positions, the row's own included.
+// key (f32 score bits, -0/NaN flushed to 0, ties to the lower block id),
+// found by streaming bitonic top-K in chunks of HALF (512 when K <= 512,
+// 8 KiB workgroup memory) so any nblk up to QSA_BLOCKS_MAX (8192 = 32K
+// positions at ratio 4) runs in one pass with no extra GPU buffers. The K
+// winning block ids are then bitonic-sorted ascending and expanded to
+// positions, followed by the incomplete tail block.
 // bindings: scores, sel, u{T,T_past,Bcap}
 // dispatch: T  (one workgroup per row)
-export const qsaSelectSrc = (RATIO, K, STRIDE) => memoSrc(
-    `qsa_select:${RATIO}:${K}:${STRIDE}`, () => /* wgsl */ `
+export const qsaSelectSrc = (RATIO, K, STRIDE) => {
+    const HALF = K <= 512 ? 512 : 1024;
+    if (K > HALF) throw new Error(`qsa_select: block top-k ${K} exceeds ${HALF}`);
+    const SORT_N = HALF * 2;
+    const HQ = HALF / 256;
+    return memoSrc(
+        `qsa_select:${RATIO}:${K}:${STRIDE}:${HALF}`, () => /* wgsl */ `
 struct U { T: u32, T_past: u32, Bcap: u32, _a: u32 }
 @group(0) @binding(0) var<storage, read>       scores: array<f32>;
 @group(0) @binding(1) var<storage, read_write> sel   : array<u32>;
 @group(0) @binding(2) var<uniform>             u     : U;
 
-var<workgroup> sk : array<u32, ${QSA_BLOCKS_MAX}u>;
-var<workgroup> sid: array<u32, ${QSA_BLOCKS_MAX}u>;
+var<workgroup> sk : array<u32, ${SORT_N}u>;
+var<workgroup> sid: array<u32, ${SORT_N}u>;
 
 fn better(ak: u32, ai: u32, bk: u32, bi: u32) -> bool {
     return ak > bk || (ak == bk && ai < bi);
@@ -2097,22 +2104,23 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         return;
     }
 
-    for (var q = 0u; q < ${QSA_BLOCKS_MAX / 256}u; q++) {
+    // 1. Load the first HALF blocks into [0, HALF) and bitonic-sort descending
+    //    under better() so [0, HALF) holds the running top-HALF best-first.
+    for (var q = 0u; q < ${HQ}u; q++) {
         let i = lid.x + q * 256u;
         if (i < nblk) {
             let s = scores[row * u.Bcap + i];
             sk[i]  = select(0u, bitcast<u32>(s), s > 0.0);
             sid[i] = i;
         } else {
-            // Key 0 with the largest id sorts after every real block.
             sk[i]  = 0u;
             sid[i] = 0xffffffffu;
         }
     }
     workgroupBarrier();
-    for (var size = 2u; size <= ${QSA_BLOCKS_MAX}u; size <<= 1u) {
+    for (var size = 2u; size <= ${HALF}u; size <<= 1u) {
         for (var stride = size >> 1u; stride > 0u; stride >>= 1u) {
-            for (var q = 0u; q < ${QSA_BLOCKS_MAX / 256}u; q++) {
+            for (var q = 0u; q < ${HQ}u; q++) {
                 let i = lid.x + q * 256u;
                 let l = i ^ stride;
                 if (l > i) {
@@ -2127,45 +2135,94 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         }
     }
 
-    // The chosen block ids, kept in registers so the sort arrays can be
-    // reused as flags and prefix sums.
-    var chosen: array<u32, ${Math.ceil(K / 256)}u>;
-    for (var q = 0u; q < ${Math.ceil(K / 256)}u; q++) {
-        let m = lid.x + q * 256u;
-        chosen[q] = select(0xffffffffu, sid[m], m < ${K}u);
+    // 2. Stream remaining blocks in chunks of HALF: sort each chunk ascending
+    //    in [HALF, SORT_N) so [0, SORT_N) is bitonic, then run one descending
+    //    merge pass keeping the global top-HALF sorted best-first in [0, HALF).
+    for (var base = ${HALF}u; base < nblk; base += ${HALF}u) {
+        for (var q = 0u; q < ${HQ}u; q++) {
+            let j = lid.x + q * 256u;
+            let b = base + j;
+            if (b < nblk) {
+                let s = scores[row * u.Bcap + b];
+                sk[${HALF}u + j]  = select(0u, bitcast<u32>(s), s > 0.0);
+                sid[${HALF}u + j] = b;
+            } else {
+                sk[${HALF}u + j]  = 0u;
+                sid[${HALF}u + j] = 0xffffffffu;
+            }
+        }
+        workgroupBarrier();
+        // Sort [HALF, SORT_N) ascending (worst at HALF, best at SORT_N - 1).
+        for (var size = 2u; size <= ${HALF}u; size <<= 1u) {
+            for (var stride = size >> 1u; stride > 0u; stride >>= 1u) {
+                for (var q = 0u; q < ${HQ}u; q++) {
+                    let j = lid.x + q * 256u;
+                    let lj = j ^ stride;
+                    if (lj > j) {
+                        let i = ${HALF}u + j;
+                        let l = ${HALF}u + lj;
+                        let desc = (j & size) != 0u;
+                        if (desc == better(sk[l], sid[l], sk[i], sid[i])) {
+                            let tk = sk[i]; sk[i] = sk[l]; sk[l] = tk;
+                            let ti = sid[i]; sid[i] = sid[l]; sid[l] = ti;
+                        }
+                    }
+                }
+                workgroupBarrier();
+            }
+        }
+        // First compare-exchange of the SORT_N descending bitonic merge puts
+        // all HALF winners into [0, HALF) as a bitonic sequence.
+        for (var q = 0u; q < ${HQ}u; q++) {
+            let i = lid.x + q * 256u;
+            let l = i + ${HALF}u;
+            if (better(sk[l], sid[l], sk[i], sid[i])) {
+                let tk = sk[i]; sk[i] = sk[l]; sk[l] = tk;
+                let ti = sid[i]; sid[i] = sid[l]; sid[l] = ti;
+            }
+        }
+        workgroupBarrier();
+        // Finish sorting [0, HALF) descending.
+        for (var stride = ${HALF >> 1}u; stride > 0u; stride >>= 1u) {
+            for (var q = 0u; q < ${HQ}u; q++) {
+                let i = lid.x + q * 256u;
+                let l = i ^ stride;
+                if (l > i && better(sk[l], sid[l], sk[i], sid[i])) {
+                    let tk = sk[i]; sk[i] = sk[l]; sk[l] = tk;
+                    let ti = sid[i]; sid[i] = sid[l]; sid[l] = ti;
+                }
+            }
+            workgroupBarrier();
+        }
     }
-    workgroupBarrier();
-    for (var q = 0u; q < ${QSA_BLOCKS_MAX / 256}u; q++) { sk[lid.x + q * 256u] = 0u; }
-    workgroupBarrier();
-    for (var q = 0u; q < ${Math.ceil(K / 256)}u; q++) {
-        if (chosen[q] != 0xffffffffu) { sk[chosen[q]] = 1u; }
-    }
-    workgroupBarrier();
-    // Flags survive in sid; sk becomes the inclusive prefix sum.
-    for (var q = 0u; q < ${QSA_BLOCKS_MAX / 256}u; q++) {
+
+    // 3. Sort the K chosen block ids in sid[0..K) ascending so positions are
+    //    emitted in strictly increasing order without an nblk-sized flag array.
+    for (var q = 0u; q < ${HQ}u; q++) {
         let i = lid.x + q * 256u;
-        sid[i] = sk[i];
+        if (i >= ${K}u) { sid[i] = 0xffffffffu; }
     }
     workgroupBarrier();
-    for (var s = 1u; s < ${QSA_BLOCKS_MAX}u; s <<= 1u) {
-        var add: array<u32, ${QSA_BLOCKS_MAX / 256}u>;
-        for (var q = 0u; q < ${QSA_BLOCKS_MAX / 256}u; q++) {
-            let i = lid.x + q * 256u;
-            add[q] = select(0u, sk[i - s], i >= s);
+    for (var size = 2u; size <= ${HALF}u; size <<= 1u) {
+        for (var stride = size >> 1u; stride > 0u; stride >>= 1u) {
+            for (var q = 0u; q < ${HQ}u; q++) {
+                let i = lid.x + q * 256u;
+                let l = i ^ stride;
+                if (l > i) {
+                    let up = (i & size) == 0u;
+                    if (up == (sid[l] < sid[i])) {
+                        let ti = sid[i]; sid[i] = sid[l]; sid[l] = ti;
+                    }
+                }
+            }
+            workgroupBarrier();
         }
-        workgroupBarrier();
-        for (var q = 0u; q < ${QSA_BLOCKS_MAX / 256}u; q++) {
-            let i = lid.x + q * 256u;
-            sk[i] = sk[i] + add[q];
-        }
-        workgroupBarrier();
     }
-    for (var q = 0u; q < ${QSA_BLOCKS_MAX / 256}u; q++) {
-        let b = lid.x + q * 256u;
-        if (b < nblk && sid[b] == 1u) {
-            let at = out + 1u + (sk[b] - 1u) * ${RATIO}u;
-            for (var j = 0u; j < ${RATIO}u; j++) { sel[at + j] = b * ${RATIO}u + j; }
-        }
+
+    for (var m = lid.x; m < ${K}u; m += 256u) {
+        let b = sid[m];
+        let at = out + 1u + m * ${RATIO}u;
+        for (var j = 0u; j < ${RATIO}u; j++) { sel[at + j] = b * ${RATIO}u + j; }
     }
     let nTail = pos + 1u - nblk * ${RATIO}u;
     for (var j = lid.x; j < nTail; j += 256u) {
@@ -2174,6 +2231,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     if (lid.x == 0u) { sel[out] = ${K * RATIO}u + nTail; }
 }
 `);
+};
 
 // --- Hyper-connections (qwen4's 4-stream gated residual) ---
 // The residual stream is hc_count parallel streams of hidden laid end to end

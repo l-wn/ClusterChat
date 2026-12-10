@@ -34,7 +34,7 @@ const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SELF = fileURLToPath(import.meta.url);
 
 // cli/bin.js's SAMPLING, which it does not export.
-const SAMPLING = { temp: 0.7, topK: 40, rep: 1, freq: 0, pres: 0, ngram: 0, prof: 0, spec: true };
+const SAMPLING = { temp: 0.7, topP: 1, topK: 40, rep: 1, freq: 0, pres: 0, ngram: 0, prof: 0, spec: true };
 
 // --- One instrumented connect ---
 
@@ -66,7 +66,9 @@ async function serveMain(args) {
         } finally { g.end = performance.now(); }
     };
 
-    const cluster = makeCluster({ engine, template, info, sampling: SAMPLING });
+    const { samplingDefaults } = await import('../web/prompt.js');
+    const preset = template ? samplingDefaults(template.format, false) : null;
+    const cluster = makeCluster({ engine, template, info, sampling: preset ? { ...SAMPLING, ...preset } : SAMPLING });
     const chat = cluster.chat;
     let agent = null;
     const timed = { ...cluster, info, async *chat(req) {

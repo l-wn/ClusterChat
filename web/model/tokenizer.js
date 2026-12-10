@@ -106,6 +106,7 @@ export function load(path) {
         const { splitDigits, splitRe } = readPreTokenizer(tk.pre_tokenizer);
 
         const vocab = tk.model.vocab;
+        const ignoreMerges = Boolean(tk.model.ignore_merges);
         const idToToken = [];
         for (const [tokStr, id] of Object.entries(vocab)) idToToken[id] = tokStr;
 
@@ -130,7 +131,7 @@ export function load(path) {
         const byteDecoder = new Map();
         for (let b = 0; b < 256; b++) byteDecoder.set(byteEncoder[b], b);
 
-        cache = { vocab, idToToken, mergeRanks, addedById, addedByContent, specialRe,
+        cache = { vocab, ignoreMerges, idToToken, mergeRanks, addedById, addedByContent, specialRe,
                   byteEncoder, byteDecoder, normalize, splitDigits, splitRe, bpeCache: new Map() };
         return cache;
     })().catch((err) => {
@@ -311,10 +312,15 @@ function encodeChunk(text, c, out) {
     for (const chunk of segments.flatMap((seg) => seg.match(c.splitRe) ?? [])) {
         let mapped = '';
         for (const b of UTF8_ENC.encode(chunk)) mapped += c.byteEncoder[b];
+        // tokenizers' BPE::ignore_merges (and tiktoken's piece lookup): if the
+        // whole pre-token is already in vocab, emit it directly without BPE.
+        if (c.ignoreMerges && Object.hasOwn(c.vocab, mapped)) {
+            out.push(c.vocab[mapped]);
+            continue;
+        }
         for (const t of bpe(mapped, c)) {
-            const id = c.vocab[t];
-            if (id === undefined) throw new Error(`unknown BPE token ${JSON.stringify(t)}`);
-            out.push(id);
+            if (!Object.hasOwn(c.vocab, t)) throw new Error(`unknown BPE token ${JSON.stringify(t)}`);
+            out.push(c.vocab[t]);
         }
     }
 }

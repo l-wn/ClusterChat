@@ -6,6 +6,7 @@ oracle/qwen3.8-27b-spike/hf-fixture*/
 
 # Python
 .venv/
+.venv-qwen4/
 __pycache__/
 *.pyc
 

@@ -263,13 +263,14 @@ function qwen35Moe(dir) {
 // place of the per-block norms, a QSA indexer on the attention layers, a PLE
 // layer whose n-gram table is sharded, a sigmoid gate on the DeltaNet's
 // output norm, and a draft head that is itself a whole block with experts.
-function qwen4(dir) {
+function qwen4(dir, { arch = 'Qwen4ExpForConditionalGeneration', modelType = 'qwen4_exp',
+                      textType = 'qwen4_exp_text', seed = 77 } = {}) {
     const H = 64, nHead = 4, nKv = 2, D = 16, V = 300, nExp = 4, inter = 32, shared = 32;
     const HC = 2, LOW = 8, IXH = 2, IXD = 16, PD = 64, K = 4, WIDTH = 32, W = H * HC;
     const layerTypes = ['linear_attention', 'full_attention'];          // the published spelling
     const { intermediate_size, ...text } = hybridText(H, 128, nHead, nKv, D, V, layerTypes);
     const cfg = {
-        ...text, model_type: 'qwen4_exp_text', attn_output_gate: true, eos_token_id: 7,
+        ...text, model_type: textType, attn_output_gate: true, eos_token_id: 7,
         num_experts: nExp, num_experts_per_tok: 2, moe_intermediate_size: inter,
         shared_expert_intermediate_size: shared, tie_word_embeddings: false,
         hc_count: HC, hc_lowrank: LOW, indexer_n_heads: IXH, indexer_kv_heads: 1, indexer_head_dim: IXD,
@@ -281,7 +282,7 @@ function qwen4(dir) {
                            rope_theta: 10000000, partial_rotary_factor: 0.25 },
         dtype: 'bfloat16',
     };
-    const config = { architectures: ['Qwen4ExpForConditionalGeneration'], model_type: 'qwen4_exp',
+    const config = { architectures: [arch], model_type: modelType,
                      text_config: cfg, tie_word_embeddings: false };
     const sites = (p) => ['attn', 'mlp'].flatMap((s) => [
         [`${p}.${s}_hyper_connection.hc_norm.weight`, [W]],
@@ -317,8 +318,13 @@ function qwen4(dir) {
         ['mtp.fc_embedding.weight', [H, H]], ['mtp.fc_hidden.weight', [H, H]],
         ...attn(p, H, nHead, nKv, D, { qkNorm: true, gate: true }), ...indexer(p), ...sites(p), ...moe(p),
         ...mixer('mtp.hyper_connection_mixer'));
-    writeCheckpoint(dir, config, tensors, 77);
+    writeCheckpoint(dir, config, tensors, seed);
 }
+
+const qwen4Moe = (dir) => qwen4(dir, {
+    arch: 'Qwen4MoeForConditionalGeneration', modelType: 'qwen4_moe',
+    textType: 'qwen4_moe_text', seed: 78,
+});
 
 // Qwen3-Next: fused Gated DeltaNet projections, every FFN routed with a gated
 // shared expert, and the experts as transformers 5 stacks them.
@@ -351,7 +357,7 @@ function qwen3Next(dir) {
     writeCheckpoint(dir, config, tensors, 44);
 }
 
-export const FIXTURES = { llama, qwen2, 'qwen3-moe': qwen3Moe, 'qwen3.5': qwen35, 'qwen3.5-moe': qwen35Moe, 'qwen3-next': qwen3Next, qwen4 };
+export const FIXTURES = { llama, qwen2, 'qwen3-moe': qwen3Moe, 'qwen3.5': qwen35, 'qwen3.5-moe': qwen35Moe, 'qwen3-next': qwen3Next, qwen4, 'qwen4-moe': qwen4Moe };
 
 // Builds every fixture under `root`, returning { name: dir }.
 export function buildFixtures(root) {

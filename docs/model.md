@@ -250,10 +250,13 @@ Weight-format detail: a MoE block's routed tables live in their own
 manifest's `experts` section. The resident loader re-stacks records into the
 kernels' tables; the offload tiers read one expert as one contiguous record.
 
-## qwen4_exp (Qwen 4 / Flash-Next): QSA, hyper-connections, PLE
+## Qwen 4 (`qwen4_moe` and `qwen4_exp`): QSA, hyper-connections, PLE
 
-Three features on top of the hybrid MoE layout, each keyed off manifest
-fields, never a model name.
+Used by `Qwen/Qwen4-35B-A3B` (`qwen4_moe` / `qwen4_moe_text`, 40 layers, hidden
+2048, 256 experts, 8 active, sigmoid DeltaNet output gate) and
+`Qwen/Qwen3.8-Flash-Next` (`qwen4_exp` / `qwen4_exp_text`). Three features on
+top of the hybrid MoE layout, each keyed off manifest fields, never a model
+name.
 
 **QSA (`indexed_attention` layers, manifest `indexer`).** The gated
 full-attention block plus a sparse selection: a tiny MQA indexer projects
@@ -262,14 +265,28 @@ matmul). Raw keys are cached per position (`rawK`, f16); each complete block
 of `ratio` positions is pooled — f32 mean, k-norm, roped at the block's first
 position (`qsa_pool`). A row's block score is `sum over heads of
 relu(q · k) / sqrt(D)` (`qsa_score`), and the top `budget/ratio` blocks —
-f32-bit keys, −0/NaN flushed to 0, ties to the lower block id (`qsa_select`)
-— plus the incomplete tail become the row's selection list. Attention then
-runs the same three kernels in their gather variants over the list. While
+f32-bit keys, −0/NaN flushed to 0, ties to the lower block id (`qsa_select`,
+streaming bitonic top-K in 512-block chunks up to `QSA_BLOCKS_MAX = 8192`,
+covering 4K–32K contexts at `ratio = 4` in 8 KiB of workgroup storage) — plus
+the incomplete tail become the row's selection list. Attention then runs the
+same three kernels in their gather variants over the list. While
 `past + T ≤ budget + ratio − 1` the selection would name everything and the
 layer runs dense, which the gather-over-full-list bitwise test makes exact.
 `rawK`/`pooled` are per-session but position-addressed: rewinds overwrite,
 stale rows above the position are never read, speculation needs no replay;
 adoption copies them from the same snapshots the recurrent state uses.
+
+**Tokenizer and chat protocol (`qwen4`).** `Qwen/Qwen4-35B-A3B` ships its
+reference `tiktoken` vocabulary at the repo root and a compatible HF
+`tokenizer.json` + Jinja template under `tokenizer-compat/`. Both converters
+and the HF-direct loader fall back to `tokenizer-compat/`, and
+`web/model/tokenizer.js` implements `model.ignore_merges` (whole-piece vocab
+lookup before BPE merges) so token IDs match `tiktoken` bit for bit. The
+`qwen4` format (`web/prompt.js`, `cli/templates/qwen4.js`) follows
+`encoding_qwen4.py`: leading `Reasoning effort is set to high.|off.` system
+turn, tight `<think>` / `<think></think>` assistant prefill with no padding
+newlines, dedicated `<|im_start|>tool\n` turns for tool results, and segmented
+encoding so `<think>` inside user text stays ordinary text.
 
 **Hyper-connections (manifest `hc`).** The residual stream is `hc.count`
 parallel streams laid end to end: one row is `rowWidth = hidden × count`

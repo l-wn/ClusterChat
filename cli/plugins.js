@@ -12,6 +12,7 @@
 //              prints the full one (harnesses/opencode.js)
 
 import * as qwen from './templates/qwen.js';
+import * as qwen4 from './templates/qwen4.js';
 import * as chatml from './templates/chatml.js';
 import * as llama3 from './templates/llama3.js';
 import * as transcript from './templates/transcript.js';
@@ -20,6 +21,6 @@ import openai from './protocols/openai.js';
 import claudeCode from './harnesses/claude-code.js';
 import opencode from './harnesses/opencode.js';
 
-export const templates = [qwen, chatml, llama3, transcript];
+export const templates = [qwen, qwen4, chatml, llama3, transcript];
 export const protocols = [anthropic, openai];
 export const harnesses = [claudeCode, opencode];

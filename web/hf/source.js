@@ -78,7 +78,9 @@ export async function openModel(repo, { dtype = 'q8', model = repo.id, tokenizer
     if (errors.length) return { errors };
     const { manifest, files, warnings } = out;
     return {
-        errors: [], warnings, manifest, files, shards, dtype, repo, chatTemplate: tok.templateText ?? null,
+        errors: [], warnings, manifest, files, shards, dtype, repo,
+        chatTemplate: tok.templateText ?? null,
+        tokenizerPath: tok.tokenizerPath ?? 'tokenizer.json',
         // A file's bytes as an async iterator of chunks, or in one buffer.
         // `range` is { from, to } in bytes of the file, to exclusive.
         stream,
@@ -310,7 +312,7 @@ export function asSource(model, { ref, name, notice = null }) {
         manifest: async () => model.manifest,
         file: (file, range) => model.stream(file, range),
         buffer: (file, onBytes, range) => model.buffer(file, onBytes, range),
-        tokenizer: () => model.repo.json('tokenizer.json'),
+        tokenizer: () => model.repo.json(model.tokenizerPath ?? 'tokenizer.json'),
         chat: async () => model.chatTemplate,
         model,
     };

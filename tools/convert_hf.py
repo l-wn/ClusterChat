@@ -440,6 +440,44 @@ def indexer_tensors(sd, i, prefix=None):
 # values and the group must divide it; the table is dequantized on the CPU
 # (web/ple.js), so the GPU kernels' group-64 assumption does not apply.
 PLE_GROUP = 32
+PLE_PACK_ROWS = 65536
+_DROP_CACHE_THRESHOLD = 16 << 20  # 16 MiB: skip fsync/fadvise on tiny fixtures
+
+
+def _drop_file_cache(path_or_fd, length=0):
+    """Ask Linux to evict clean page-cache pages for a read-once or write-once
+    file. Streaming conversions of 35B+ checkpoints read >100 GB and write
+    >50 GB; without this, cgroup page cache fills RAM and trips systemd-oomd."""
+    if not hasattr(os, "posix_fadvise"):
+        return
+    try:
+        if isinstance(path_or_fd, int):
+            os.posix_fadvise(path_or_fd, 0, length, os.POSIX_FADV_DONTNEED)
+        else:
+            fd = os.open(path_or_fd, os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd, 0, length, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(fd)
+    except OSError:
+        pass
+
+
+def _flush_and_drop(f, written):
+    """Flush dirty writeback pages and evict them from the OS page cache once
+    `written` reaches _DROP_CACHE_THRESHOLD."""
+    if written < _DROP_CACHE_THRESHOLD:
+        return
+    f.flush()
+    fd = f.fileno()
+    try:
+        if hasattr(os, "fdatasync"):
+            os.fdatasync(fd)
+        else:
+            os.fsync(fd)
+    except OSError:
+        pass
+    _drop_file_cache(fd, f.tell())
 
 
 def _splitmix64(value):
@@ -487,21 +525,38 @@ def pack_ple_file(out_dir, sd, i, ple, dtype):
     rows = 0
     width = None
     filename = "ple.bin"
+    last_drop = 0
     with open(f"{out_dir}/{filename}", "wb") as f:
-        for key in keys:
-            arr = f32(sd[key])
-            width = arr.shape[1] if width is None else width
-            if arr.shape[1] != width:
-                raise ValueError(f"{key}: row width {arr.shape[1]}, expected {width}")
-            rows += arr.shape[0]
-            if dtype == "q8":
-                q, scale = quantize_q8(arr, group=PLE_GROUP)
-                # Interleave per row: the readers fetch one record at a time.
-                rec = np.concatenate(
-                    [q.view(np.uint8), scale.astype("<f4").view(np.uint8)], axis=1)
-                f.write(np.ascontiguousarray(rec).tobytes())
+        for idx, key in enumerate(keys, 1):
+            if hasattr(sd, "get_slice"):
+                sl = sd.get_slice(key)
+                n_rows, w = sl.get_shape()
             else:
-                f.write(np.ascontiguousarray(cast(arr, dtype)).tobytes())
+                sl = sd[key]
+                n_rows, w = sl.shape
+            width = w if width is None else width
+            if w != width:
+                raise ValueError(f"{key}: row width {w}, expected {width}")
+            rows += n_rows
+            for lo in range(0, n_rows, PLE_PACK_ROWS):
+                arr = f32(sl[lo:lo + PLE_PACK_ROWS])
+                if dtype == "q8":
+                    q, scale = quantize_q8(arr, group=PLE_GROUP)
+                    # Interleave per row: the readers fetch one record at a time.
+                    rec = np.concatenate(
+                        [q.view(np.uint8), scale.astype("<f4").view(np.uint8)], axis=1)
+                    f.write(np.ascontiguousarray(rec).tobytes())
+                else:
+                    f.write(np.ascontiguousarray(cast(arr, dtype)).tobytes())
+            if hasattr(sd, "consume"):
+                sd.consume(key)
+            pos = f.tell()
+            if pos - last_drop >= _DROP_CACHE_THRESHOLD:
+                _flush_and_drop(f, pos - last_drop)
+                last_drop = pos
+            if len(keys) >= 16 and (idx % 16 == 0 or idx == len(keys)):
+                print(f"  {filename}: shard {idx}/{len(keys)} ({pos / 1e9:.2f} GB)...")
+        _flush_and_drop(f, f.tell() - last_drop)
     row_bytes = width + 4 * width // PLE_GROUP if dtype == "q8" \
         else width * (2 if dtype == "f16" else 4)
     print(f"  {filename}: {rows} rows of {width}, {rows * row_bytes / 1e6:.2f} MB as {dtype}")
@@ -574,6 +629,7 @@ def pack_expert_file(out_dir, filename, experts, dtype):
             assert len(blob) <= record
             f.write(blob + b"\0" * (record - len(blob)))
             count += 1
+        _flush_and_drop(f, count * (record or 0))
     size = count * record
     print(f"  {filename}: {count} experts, {record} B records, {size / 1e6:.2f} MB")
     return {"file": filename, "experts": count, "record_bytes": record,
@@ -921,22 +977,33 @@ class Shards:
         self.consume(key)
         return t
 
+    def get_slice(self, key):
+        """Return a lazy safetensors slice handle for `key` (no deletion
+        bookkeeping: caller calls consume() after reading all chunks)."""
+        return self._handle(key).get_slice(self.orig.get(key, key))
+
     def slice(self, key, e):
         """Row `e` of a stacked tensor, reading only its bytes. No deletion
         bookkeeping: the caller consume()s the key after the last row."""
-        return self._handle(key).get_slice(self.orig.get(key, key))[e]
+        return self.get_slice(key)[e]
 
     def _handle(self, key):
         shard = self.where[key]
-        if shard not in self.handles:
-            self.handles[shard] = self.open(self.shard_paths[shard], framework="pt")
-        return self.handles[shard]
+        h = self.handles.pop(shard, None)
+        if h is None:
+            while len(self.handles) >= 4:
+                old = next(iter(self.handles))
+                self.handles.pop(old, None)
+                _drop_file_cache(self.shard_paths[old])
+            h = self.open(self.shard_paths[shard], framework="pt")
+        self.handles[shard] = h
+        return h
 
     def consume(self, key):
         """Mark one tensor fully read. One decrement per distinct tensor, so
         a re-read (the embedding is read for client.bin and again for the MTP
-        head) cannot delete a shard early."""
-        if not self.delete or key in self.read or key not in self.where:
+        head) cannot close or delete a shard early."""
+        if key in self.read or key not in self.where:
             return
         self.read.add(key)
         shard = self.where[key]
@@ -944,6 +1011,9 @@ class Shards:
         if self.left[shard] <= 0:
             self.handles.pop(shard, None)
             path = self.shard_paths[shard]
+            _drop_file_cache(path)
+            if not self.delete:
+                return
             try:
                 # The HF hub cache stores shards as symlinks into its blob
                 # dir; removing only the link would free nothing while
@@ -1372,6 +1442,36 @@ def q8_error(arr, q, scale, group=Q8_GROUP):
     return float(np.abs(back - arr).max() / denom) if denom else 0.0
 
 
+def is_qwen4(model_type):
+    """Every Qwen 4 family (experimental Flash-Next and release Qwen4 MoE)."""
+    s = str(model_type or "")
+    return s == "qwen4" or s.startswith("qwen4_")
+
+
+def load_tokenizer(model_id):
+    """Load the HF fast tokenizer, falling back to `tokenizer-compat/` when a
+    checkpoint ships its HF-format tokenizer.json + Jinja template there
+    (Qwen4's root uses tiktoken.model + custom Python code via auto_map)."""
+    if os.path.isdir(model_id):
+        compat = os.path.join(model_id, "tokenizer-compat")
+        if not os.path.exists(os.path.join(model_id, "tokenizer.json")) and os.path.exists(
+            os.path.join(compat, "tokenizer.json")
+        ):
+            return AutoTokenizer.from_pretrained(compat)
+    try:
+        tok = AutoTokenizer.from_pretrained(model_id)
+        if getattr(tok, "is_fast", False):
+            return tok
+    except Exception:                                        # noqa: BLE001
+        tok = None
+    try:
+        return AutoTokenizer.from_pretrained(model_id, subfolder="tokenizer-compat")
+    except Exception:                                        # noqa: BLE001
+        if tok is not None:
+            return tok
+        raise
+
+
 def chat_format(model_id):
     """Returns the prompt format the client should wrap a turn in.
 
@@ -1382,13 +1482,13 @@ def chat_format(model_id):
     question. So the format is written to the manifest here, where the
     tokenizer is available. web/prompt.js reads it.
 
-    ChatML, Qwen3's variant of it with a thinking mode, and Llama 3's
-    header-token format are recognized, because web/prompt.js implements those
-    wrappers. Anything else is reported and falls back to the transcript, as
-    for a base checkpoint.
+    ChatML, Qwen3's variant of it with a thinking mode, Qwen4's chat protocol,
+    and Llama 3's header-token format are recognized, because web/prompt.js
+    implements those wrappers. Anything else is reported and falls back to the
+    transcript, as for a base checkpoint.
     """
     try:
-        template = AutoTokenizer.from_pretrained(model_id).chat_template
+        template = load_tokenizer(model_id).chat_template
     except Exception as e:                                   # noqa: BLE001
         print(f"  WARNING: could not read the tokenizer ({e}); "
               f"assuming a base checkpoint")
@@ -1396,6 +1496,8 @@ def chat_format(model_id):
     if not template:
         return None
     if "<|im_start|>" in template:
+        if "<|im_start|>tool\\n" in template or "<|im_start|>tool\n" in template:
+            return "qwen4"
         # Qwen3's ChatML-shaped template also has a thinking mode
         # (enable_thinking), which plain ChatML (e.g. SmolLM2) lacks.
         # web/prompt.js needs to tell them apart to handle the reasoning
@@ -1494,6 +1596,7 @@ def pack_file(out_dir, filename, tensors, dtype="f32", force_f32=frozenset()):
                 }
                 offset += out.nbytes
             entries.append(entry)
+        _flush_and_drop(f, offset)
 
     extra = f", worst q8 error {worst * 100:.2f}% of max|w|" if dtype == "q8" else ""
     print(f"  {filename}: {len(tensors)} tensors, {offset / 1e6:.2f} MB{extra}")
@@ -1693,14 +1796,14 @@ def main():
     # Some configs list several EOS ids. The client compares against one.
     if isinstance(manifest["eos_token_id"], (list, tuple)):
         manifest["eos_token_id"] = manifest["eos_token_id"][0]
-    if fmt in ("chatml", "qwen", "llama3"):
+    if fmt in ("chatml", "qwen", "qwen4", "llama3"):
         # cfg.eos_token_id can list a different token first from the one the
         # chat template ends a turn with (Llama 3: <|end_of_text|> vs.
-        # <|eot_id|>; Qwen3.8-27B: <|endoftext|> vs. <|im_end|>). The
+        # <|eot_id|>; Qwen3.8-27B / Qwen4: <|endoftext|> vs. <|im_end|>). The
         # tokenizer's `eos_token` is the one the template uses. web/route.js's
         # `eos` is a single id compared with ===, so with the wrong id
         # generation would not stop at a turn boundary.
-        manifest["eos_token_id"] = AutoTokenizer.from_pretrained(args.model).eos_token_id
+        manifest["eos_token_id"] = load_tokenizer(args.model).eos_token_id
 
     # rot_dim: the client's partial rotary takes a dimension, not a fraction.
     # The fraction is in rope_parameters/rope_scaling (rope_settings()'s
@@ -1737,7 +1840,7 @@ def main():
         # read output_gate_type; chosen by it in qwen4_exp (falling back to
         # hidden_act), and the published Flash-Next sets "sigmoid". Written
         # only when it is not the kernels' default.
-        if str(getattr(cfg, "model_type", "")).startswith("qwen4_exp"):
+        if is_qwen4(getattr(cfg, "model_type", "")):
             gate_act = getattr(cfg, "output_gate_type", None) or getattr(cfg, "hidden_act", "silu")
             if gate_act not in ("silu", "swish", "sigmoid"):
                 sys.exit(f"output_gate_type {gate_act!r}: the gated norm kernel has silu and sigmoid")
@@ -1944,7 +2047,7 @@ def main():
         tok_dir = f"{out_dir}/tokenizer"
         if os.path.isdir(tok_dir):
             shutil.rmtree(tok_dir)
-        tok = AutoTokenizer.from_pretrained(args.model)
+        tok = load_tokenizer(args.model)
         tok.save_pretrained(tok_dir)
         if not os.path.exists(f"{tok_dir}/tokenizer.json"):
             print("  WARNING: no tokenizer.json (slow/SentencePiece tokenizer). "

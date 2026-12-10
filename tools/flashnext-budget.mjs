@@ -1,13 +1,14 @@
-// The Qwen3.8-Flash-Next VRAM dry-run: decides — before the 335 GB download —
-// what serve parameters fit the 6 GB RTX 3060, using the same split.js /
-// model.js accounting the engine's #capacity uses (web/engine.js), so the
-// answer is the engine's answer.
+// Qwen 4 VRAM dry-run: decides what serve parameters fit the local card, using
+// the same split.js / model.js accounting the engine's #capacity uses
+// (web/engine.js), so the answer is the engine's answer.
 //
-//   node tools/flashnext-budget.mjs
+//   node tools/flashnext-budget.mjs                                  # Flash-Next (default)
+//   node tools/flashnext-budget.mjs --config docs/qwen4moe-config.json
+//   node tools/flashnext-budget.mjs --config docs/qwen4moe-config.json --usable 5.3
 //
-// The dims come from the real HF config checked in at docs/qwen4exp-config.json
-// (fetched from Qwen/Qwen3.8-Flash-Next during planning), mapped to manifest
-// spelling with the converter's corrections applied:
+// The dims come from a checked-in HF config (default docs/qwen4exp-config.json;
+// docs/qwen4moe-config.json for Qwen4-35B-A3B), mapped to manifest spelling
+// with the converter's corrections applied:
 //   - the HF config spells the QSA layers 'full_attention'; internally they
 //     are 'indexed_attention' (convert_hf.py rewrites them) — without the
 //     rename the indexer weights and qsaStateBytes are undercounted;
@@ -25,7 +26,7 @@ import './stub-gpu.mjs';
 import { readFileSync } from 'node:fs';
 import {
     costDims, endBytes, offloadBlockBytes, blockWeightBytes, expertFileBytes,
-    kvRowBytes, recurrentStateBytes, replayLayerBytes, qsaStateBytes, pleRingBytes,
+    kvRowBytes, recurrentStateBytes, replayLayerBytes, qsaStateBytes, pleRingBytes, SPEC_COLS,
 } from '../web/split.js';
 import { scratchBytes, segScratchBytes } from '../web/model/model.js';
 import { COALESCE_WINDOW } from '../web/model/stage.js';
@@ -43,9 +44,15 @@ const eq = (name, a, b) => ok(name, JSON.stringify(a) === JSON.stringify(b),
 const GiB = 2 ** 30, MiB = 2 ** 20;
 const mib = (n) => `${(n / MiB).toFixed(0)} MiB`;
 
-// What the 6 GB card can actually give one tab: the compositor and the
-// driver keep some, and HANDOFF-qwen4-DE.md's live 30B run bore this out.
-const USABLE = 5.3 * GiB;
+const argv = process.argv.slice(2);
+const argVal = (flag, def) => {
+    const i = argv.indexOf(flag);
+    return i >= 0 && i + 1 < argv.length ? argv[i + 1] : def;
+};
+const CONFIG_PATH = argVal('--config', 'docs/qwen4exp-config.json');
+// What the card can actually give one tab: on a 6 GB card the compositor and
+// driver keep some (~5.3 GiB usable). Override with --usable <GiB>.
+const USABLE = Number(argVal('--usable', '5.3')) * GiB;
 // The engine requests min(2 GiB, adapter max) as maxBufferSize
 // (web/engine.js #boot) — no single allocation may exceed it.
 const MAX_BUFFER = 2 * GiB;
@@ -53,9 +60,9 @@ const MAX_BUFFER = 2 * GiB;
 // expertRam (disk mode's T1 cache, in system RAM — not part of the VRAM sum).
 const EXPERT_RAM_CAP = 4 * GiB;
 
-console.log('the dims, from docs/qwen4exp-config.json');
-const t = JSON.parse(readFileSync(new URL('../docs/qwen4exp-config.json', import.meta.url),
-                                  'utf8')).text_config;
+console.log(`the dims, from ${CONFIG_PATH}`);
+const rawCfg = JSON.parse(readFileSync(new URL(`../${CONFIG_PATH}`, import.meta.url), 'utf8'));
+const t = rawCfg.text_config ?? rawCfg;
 const manifest = {
     hidden: t.hidden_size, n_layer: t.num_hidden_layers,
     n_head: t.num_attention_heads, n_kv_head: t.num_key_value_heads,
@@ -90,11 +97,12 @@ const d = costDims(manifest);
 d.moe.nExpS = d.moe.nExp + (d.moe.sharedGate ? 1 : 0);
 d.ple.embed_dim = t.ple_embed_dim;
 {
-    eq('48 layers, 36 GDN : 12 QSA',
-        [d.n_layer, d.layer_types.filter((k) => k === 'linear_attention').length,
-         d.layer_types.filter((k) => k === 'indexed_attention').length], [48, 36, 12]);
+    const nGdn = d.layer_types.filter((k) => k === 'linear_attention').length;
+    const nQsa = d.layer_types.filter((k) => k === 'indexed_attention').length;
+    eq(`${d.n_layer} layers, ${nGdn} GDN : ${nQsa} QSA (3:1 mix)`,
+        [nGdn + nQsa, nGdn, nQsa], [d.n_layer, d.n_layer * 3 / 4, d.n_layer / 4]);
     eq('every layer routes (the dense FFN branch is never taken)',
-        d.moe.layers.size, 48);
+        d.moe.layers.size, d.n_layer);
     ok('the PLE layer is a GDN layer (its ring rides the recurrent state)',
         d.layer_types[d.ple.layer] === 'linear_attention', `layer ${d.ple.layer}`);
     const pleHeads = (t.ngram_size - 1) * t.heads_per_ngram;
@@ -114,7 +122,8 @@ const P_MIN = Math.max(d.moe.K, Math.ceil(d.moe.nExp / MOE_LAYERS));
 const SEL_BYTES = COALESCE_WINDOW * T_MAX * d.moe.K * 4;
 console.log(`\nper expert q8: ${(PER_EXPERT / MiB).toFixed(2)} MiB; shared layout needs `
     + `P >= ${P_MIN} (K=${d.moe.K}, ${d.moe.nExp} experts / ${MOE_LAYERS} layers)`);
-eq('the floor matches HANDOFF-qwen4-DE.md\'s P ~ 11', P_MIN, 11);
+ok('shared layout floor covers both K and ceil(nExp / nLayers)',
+    P_MIN >= d.moe.K && P_MIN * MOE_LAYERS >= d.moe.nExp, `P_MIN=${P_MIN}`);
 
 // --- one ladder rung: what a single all-positions peer pays ---
 // Mirrors #capacity (web/engine.js) with both ends (at=0-50 holds embed AND
@@ -149,7 +158,8 @@ function itemized({ ctx, sessions, slots, snaps }) {
         kv: kvRowBytes(d) * ctx * 2 * slots * nQsa,
         recurrent: recurrentStateBytes(d) * (sessions + snaps) * nGdn
             + pleRingBytes(d) * (sessions + snaps),
-        replay: replayLayerBytes(d) * slots * nGdn,
+        replay: replayLayerBytes(d, SPEC_COLS, false) * slots * (nGdn - 1)
+            + replayLayerBytes(d, SPEC_COLS, true) * slots,
         qsa: qsaStateBytes(d, ctx) * (sessions + snaps) * nQsa,
     };
 }

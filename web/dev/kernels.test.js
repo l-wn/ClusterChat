@@ -1982,6 +1982,42 @@ async function testQsa(device, r) {
             `got [${got.slice(0, 1 + got[0])}], want [${want.slice(0, 1 + want[0])}]`);
     }
 
+    // Long-context streaming top-K: 32K positions (nblk = 8191, K = 512, ratio = 4)
+    // crosses 16 streaming 512-block chunks, with deliberate ties and NaN/-0
+    // spanning chunk boundaries.
+    {
+        const lr = 4, lk = 512, lBcap = 8192, lStride = lk * lr + lr;
+        const lPast = 32766; // pos = 32766 -> nblk = 8191, nTail = 3
+        const lScores = new Float32Array(lBcap);
+        for (let b = 0; b < 8191; b++) {
+            const v = rng();
+            // Mix positive values, exact ties at 0.5, zeros, -0, and NaN across chunks.
+            if (b % 37 === 0) lScores[b] = 0.5;
+            else if (b % 23 === 0) lScores[b] = -0.0;
+            else if (b % 29 === 0) lScores[b] = NaN;
+            else lScores[b] = Math.max(0, v - 0.2);
+        }
+        // Put the highest scores in the very last chunk to verify late chunks win.
+        lScores[8190] = 99.0;
+        lScores[8189] = 50.0;
+        lScores[4096] = 75.0;
+        const sbIn = uploadF32(device, lScores);
+        const sbOut = makeStorage(device, lStride * 4);
+        submit(device, 'qsa_select 32K', (pass) =>
+            qsaSelect(device, pass, sbIn, sbOut, 1, lPast, lr, lk, lBcap, lStride));
+        const got = new Uint32Array((await readF32(device, sbOut, lStride * 4)).buffer);
+        const want = cpuQsaSelect(lScores, 1, lPast, lr, lk, lBcap, lStride);
+        let diffAt = -1;
+        if (got[0] !== want[0]) diffAt = 0;
+        else {
+            for (let j = 1; j <= want[0]; j++) {
+                if (got[j] !== want[j]) { diffAt = j; break; }
+            }
+        }
+        r.assert('qsa_select 32K (8191 blocks, K=512): exact match across streaming chunks',
+            diffAt < 0, diffAt >= 0 ? `diff at ${diffAt}: got ${got[diffAt]}, want ${want[diffAt]} (count ${got[0]} vs ${want[0]})` : '');
+    }
+
     // --- gather attention over the lists ---
     const D = 16, nHeads = 4, group = 2, nKV = nHeads / group, N_max = 14;
     const kvRows = randF32(N_max * nKV * D, rng);

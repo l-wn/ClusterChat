@@ -129,10 +129,11 @@ for (const [file, desc] of Object.entries(files)) {
 }
 fs.writeFileSync(path.join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
 
-// The tokenizer files the client reads, copied as the repo has them.
+// The tokenizer files the client reads, copied as the repo has them (falling
+// back to tokenizer-compat/ when a repo keeps its HF-format tokenizer there).
 fs.mkdirSync(path.join(outDir, 'tokenizer'), { recursive: true });
 for (const f of ['tokenizer.json', 'tokenizer_config.json', 'chat_template.jinja']) {
-    const text = await repo.text(f);
+    const text = await repo.text(f) ?? await repo.text(`tokenizer-compat/${f}`);
     if (text !== null) fs.writeFileSync(path.join(outDir, 'tokenizer', f), text);
 }
 await repo.close?.();

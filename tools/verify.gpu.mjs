@@ -28,6 +28,8 @@ const TARGETS = {
     'tiny-qwen4':     { weights: '/weights/tiny-qwen4-hf',     oracle: '/oracle/tiny-qwen4' },
     // The same with output_gate_type "sigmoid", as the published Flash-Next has (--gate sigmoid).
     'tiny-qwen4-sig': { weights: '/weights/tiny-qwen4-sig-hf', oracle: '/oracle/tiny-qwen4-sig' },
+    // Qwen4 MoE (transformers >= 5.26 qwen4_moe_text, sigmoid gate, PLE, n_pos = 1,048,576).
+    'tiny-qwen4-moe': { weights: '/weights/tiny-qwen4-moe-hf', oracle: '/oracle/tiny-qwen4-moe' },
 };
 const only = process.argv[2];
 const names = only ? [only] : Object.keys(TARGETS);
@@ -43,9 +45,11 @@ for (const name of names) {
     let done;
     const fin = new Promise((r) => { done = r; });
     const rows = [];
+    const tol = t.tolscale ?? 50;
+    const win = t.window ? `&window=${t.window}` : '';
     const tab = await chrome.tab(
         `http://127.0.0.1:${srv.port}/web/dev.html?weights=${t.weights}`
-            + `&stream=1&oracle=${t.oracle}&tolscale=50`,
+            + `&stream=1&oracle=${t.oracle}&tolscale=${tol}${win}`,
         { onConsole: (kind, text) => {
             if (/^\s*(PASS|FAIL)/.test(text)) rows.push(text);
             if (/all green|FAILURES above|cannot run on these kernels/.test(text)) done(text);

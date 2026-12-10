@@ -23,7 +23,7 @@
 // of tensors: fixed-size row records, read a row at a time and never uploaded
 // to a GPU, so it has its own recipe kind ('ple').
 
-import { checkConfig, withDefaults, VERIFIED_TYPES, LLAMA3_ROPE_KEYS } from './config.js';
+import { checkConfig, withDefaults, VERIFIED_TYPES, LLAMA3_ROPE_KEYS, isQwen4 } from './config.js';
 
 export const Q8_GROUP = 64;
 export const EXPERT_ALIGN = 4096;
@@ -311,7 +311,7 @@ export function checkSupported(cfg, keys, dims, dtype) {
         }
         if (ple.layers.length !== 1) errs.push(`ple_layer_ids names ${ple.layers.length} layers; one is supported`);
     }
-    if (String(type).startsWith('qwen4_exp')) {
+    if (isQwen4(type)) {
         const gate = cfg.output_gate_type || cfg.hidden_act || 'silu';
         if (!['silu', 'swish', 'sigmoid'].includes(gate)) errs.push(`output_gate_type '${gate}': the gated norm kernel has silu and sigmoid`);
     }
@@ -772,9 +772,9 @@ export function describe(config, keys, { model, dtype = 'q8', tok = {}, mtpVocab
     if (indexer) manifest.indexer = indexer;
     if (hybrid) {
         // The gate on the Gated DeltaNet's output norm. Hardcoded to silu in
-        // every family but qwen4_exp, whose config chooses; written only when
+        // every family but Qwen 4, whose config chooses; written only when
         // it is not the kernels' default.
-        if (String(cfg.model_type).startsWith('qwen4_exp') && (cfg.output_gate_type || cfg.hidden_act) === 'sigmoid') {
+        if (isQwen4(cfg.model_type) && (cfg.output_gate_type || cfg.hidden_act) === 'sigmoid') {
             manifest.gated_norm_act = 'sigmoid';
         }
         manifest.layer_types = layerTypes;
@@ -987,7 +987,13 @@ export function describe(config, keys, { model, dtype = 'q8', tok = {}, mtpVocab
 // a User:/Assistant: transcript.
 export function chatFormat(template) {
     if (!template) return null;
-    if (template.includes('<|im_start|>')) return template.includes('enable_thinking') ? 'qwen' : 'chatml';
+    if (template.includes('<|im_start|>')) {
+        // Qwen4 puts tool results in their own <|im_start|>tool\n turn (and
+        // tight <think> with no padding newline). Checked before 'qwen' since
+        // Qwen4's compat template also mentions enable_thinking.
+        if (template.includes('<|im_start|>tool\\n') || template.includes('<|im_start|>tool\n')) return 'qwen4';
+        return template.includes('enable_thinking') ? 'qwen' : 'chatml';
+    }
     if (template.includes('<|start_header_id|>') && template.includes('<|eot_id|>')) return 'llama3';
     return null;
 }

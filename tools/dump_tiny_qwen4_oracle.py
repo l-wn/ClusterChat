@@ -44,15 +44,19 @@ from dump_tiny_moe_oracle import (PROMPT, DECODE_STEPS, make_tokenizer,
 SEED = 11
 
 
-def make_model(variant, vocab, seed=0, gate=None):
-    from transformers.models.qwen4_exp import Qwen4ExpTextConfig
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
+def make_model(variant, vocab, seed=0, gate=None, family="qwen4_exp", n_pos=4096):
+    if family == "qwen4_moe":
+        from transformers.models.qwen4_moe import Qwen4MoeTextConfig as TextConfig
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeForCausalLM as ModelCls
+    else:
+        from transformers.models.qwen4_exp import Qwen4ExpTextConfig as TextConfig
+        from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM as ModelCls
 
     n_layer = 8
-    cfg = Qwen4ExpTextConfig(
+    cfg = TextConfig(
         vocab_size=vocab, hidden_size=64, num_hidden_layers=n_layer,
         num_attention_heads=4, num_key_value_heads=2, head_dim=16,
-        intermediate_size=128, max_position_embeddings=4096,
+        intermediate_size=128, max_position_embeddings=n_pos,
         tie_word_embeddings=False, initializer_range=0.1,
         # (i+1) % 4 == 0 -> indexed, the 3:1 mix of the real checkpoint.
         layer_types=["linear_attention" if (i + 1) % 4 else "full_attention"
@@ -77,7 +81,7 @@ def make_model(variant, vocab, seed=0, gate=None):
             "make_ngram_vocab_size_divisible_by": 4, "split_ngram_parts": 2}
            if variant == "full" else {}),
     )
-    model = Qwen4ExpForCausalLM(cfg)
+    model = ModelCls(cfg)
     shape_weights(model, seed)
     return model
 
@@ -225,13 +229,17 @@ def indexer_margin(model, full_ids):
     inputs, using the module's own submodules. Causal text-only, so visible
     positions at query q are 0..q."""
     import math
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb
+    if getattr(model.config, "model_type", "").startswith("qwen4_moe"):
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import apply_rotary_pos_emb
+    else:
+        from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb
 
     gaps = []
     hooks = []
 
-    def hook(mod, args, _out):
-        hidden_states, position_embeddings = args[0], args[1]
+    def hook(mod, args, kwargs, _out):
+        hidden_states = args[0] if args else kwargs["hidden_states"]
+        position_embeddings = args[1] if len(args) > 1 else kwargs["position_embeddings"]
         full_cos, full_sin = position_embeddings
         bsz, T, _ = hidden_states.shape
         shape = (bsz, T, -1, mod.index_head_dim)
@@ -245,10 +253,11 @@ def indexer_margin(model, full_ids):
                                  unsqueeze_dim=2)
         R = mod.compress_ratio
         rsq = math.sqrt(mod.index_head_dim)
+        block_topk = getattr(mod, "block_topk", mod.token_budget // R)
         for b in range(bsz):
             for t in range(T):
                 nblk = (t + 1) // R
-                k = mod.block_topk
+                k = block_topk
                 if nblk <= k:
                     continue
                 grp = raw[b, :nblk * R].view(nblk, R, -1)
@@ -274,7 +283,7 @@ def indexer_margin(model, full_ids):
     for blk in model.model.layers:
         attn = getattr(blk, "self_attn", None)
         if attn is not None:
-            hooks.append(attn.indexer.register_forward_hook(hook, with_kwargs=False))
+            hooks.append(attn.indexer.register_forward_hook(hook, with_kwargs=True))
     model(full_ids, use_cache=False)
     for h in hooks:
         h.remove()
@@ -284,13 +293,18 @@ def indexer_margin(model, full_ids):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--variant", default="full", choices=("qsa", "full"))
-    # The published Flash-Next gates its DeltaNet output norm with a sigmoid
-    # (output_gate_type), where the family's default is its hidden_act, silu.
+    ap.add_argument("--family", default="qwen4_exp", choices=("qwen4_exp", "qwen4_moe"))
+    # The published Flash-Next / Qwen4-35B-A3B gates its DeltaNet output norm with
+    # a sigmoid (output_gate_type), where the family's default is its hidden_act, silu.
     ap.add_argument("--gate", default=None, choices=("silu", "sigmoid"))
+    ap.add_argument("--n-pos", type=int, default=4096)
     ap.add_argument("--seed", type=int, default=SEED)
     args = ap.parse_args()
 
-    slug = ("tiny-qwen4" if args.variant == "full" else "tiny-qwen4-qsa") + ("-sig" if args.gate == "sigmoid" else "")
+    base = "tiny-qwen4-moe" if args.family == "qwen4_moe" else (
+        "tiny-qwen4" if args.variant == "full" else "tiny-qwen4-qsa")
+    slug = base + ("-qsa" if args.family == "qwen4_moe" and args.variant == "qsa" else "") + (
+        "-sig" if args.gate == "sigmoid" and args.family != "qwen4_moe" else "")
     src_dir = f"weights/.hf-{slug}"
     out_dir = f"weights/{slug}-hf"
     oracle = f"oracle/{slug}"
@@ -309,7 +323,7 @@ def main():
     MIN_MARGIN = 5e-3
     for seed in range(args.seed, args.seed + 120):
         torch.manual_seed(seed)
-        model = make_model(args.variant, vocab, seed, args.gate).eval().float()
+        model = make_model(args.variant, vocab, seed, args.gate, args.family, args.n_pos).eval().float()
         gen = model.generate(ids, attention_mask=torch.ones_like(ids),
                              max_new_tokens=DECODE_STEPS, do_sample=False,
                              pad_token_id=model.config.eos_token_id)
@@ -328,7 +342,7 @@ def main():
     else:
         sys.exit("no seed in range gave wide margins and a varied walk")
 
-    print(f"Saving random-init qwen4_exp ({args.variant}, seed {seed}) to {src_dir}/")
+    print(f"Saving random-init {args.family} ({args.variant}, seed {seed}) to {src_dir}/")
     model.save_pretrained(src_dir)
     tok.save_pretrained(src_dir)
 

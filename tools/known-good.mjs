@@ -23,6 +23,7 @@ import { familyOf } from '../web/hf/verdict.js';
 
 const SEEDS = [
     'Qwen/Qwen3-4B-Instruct-2507',
+    'Qwen/Qwen4-35B-A3B',
     'Qwen/Qwen3-30B-A3B-Instruct-2507',
     'Qwen/Qwen3.5-4B',
     'Qwen/Qwen3-0.6B',

@@ -1,10 +1,19 @@
-# Runbook: Qwen3.8-Flash-Next q8, live (Milestone E)
+# Runbook: Qwen 4 q8, live (Qwen4-35B-A3B & Flash-Next)
 
-The disk choreography, serve parameters and success bar for bringing up
-Flash-Next (48 layers, 512-expert MoE, K=10, QSA + hyper-connections + PLE)
-on one peer with experts on OPFS disk. The offline half of E — the `'shared'`
-expert-region mode, the VRAM dry run, this file and `tools/liveflash.mjs` —
-is done and tested against fixtures; what remains needs the 335 GB download.
+The disk choreography, serve parameters and success bar for bringing up a
+Qwen 4 checkpoint on one peer with experts on OPFS disk:
+
+- **Qwen4-35B-A3B** (`docs/qwen4moe-config.json`): 40 layers, 256-expert MoE,
+  K=8, hidden 2048, QSA + hyper-connections + PLE (`57.4 GiB` total as q8:
+  `31.9 GiB` experts, `21.5 GiB` `ple.bin`, `1.9 GiB` resident blocks,
+  `1.0 GiB` embeddings + head, `1.1 GiB` MTP). **Fits a 6 GB card (`~5.3 GiB`
+  usable)** at `ctx 4096, sessions 2, slots 2, snaps 2`: base `3828 MiB` +
+  shared expert cache `1530 MiB` (`P = 12` slots/layer, floor `8`) = `5358 MiB`
+  (`69 MiB` headroom). Check with
+  `node tools/flashnext-budget.mjs --config docs/qwen4moe-config.json` and run
+  with `node tools/liveflash.mjs` (default model `qwen4-35b-a3b`).
+- **Qwen3.8-Flash-Next** (`docs/qwen4exp-config.json`): 48 layers, 512-expert
+  MoE, K=10, QSA + hyper-connections + PLE (`node tools/liveflash.mjs --model qwen3.8-flash-next`).
 
 ## The card (read this first)
 

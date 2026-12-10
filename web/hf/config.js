@@ -43,9 +43,12 @@ const READ = new Set([
     // the converter reads; these only produced them.
     'ngram_vocab_size_base', 'make_ngram_vocab_size_divisible_by', 'split_ngram_parts',
     // The draft head's own sub-config. The head is converted and not run.
-    'mtp',
+    'mtp', 'num_mtp_layers', 'mtp_layer_types',
 ]);
 const READ_PATTERNS = [/^indexer_/, /^ple_/];
+
+// Every Qwen 4 family (experimental Flash-Next and release Qwen4 MoE).
+export const isQwen4 = (type) => /^qwen4(?:_|$)/.test(String(type ?? ''));
 
 const slidingWindow = (cfg) => {
     const sw = cfg.sliding_window;
@@ -78,9 +81,9 @@ const MUST = {
     // silu in the gated norm, and has no MTP head. The kernels do what it
     // does, so a checkpoint that says otherwise was trained as something else.
     attn_output_gate: only([true], 'attn_output_gate: the full-attention kernel always applies the output gate'),
-    // qwen4_exp does read it, and both of its values have a kernel (the
+    // Qwen 4 reads it, and both of its values have a kernel (the
     // manifest's gated_norm_act).
-    output_gate_type: (v, cfg) => (String(cfg.model_type).startsWith('qwen4_exp')
+    output_gate_type: (v, cfg) => (isQwen4(cfg.model_type)
         ? only(['silu', 'swish', 'sigmoid'], 'output_gate_type: the gated norm kernel has silu and sigmoid')(v)
         : only(['swish', 'silu'], "output_gate_type: this family's gated norm is silu whatever the config says")(v)),
     mtp_use_dedicated_embeddings: only([false],
@@ -230,13 +233,18 @@ export const FAMILY_DEFAULTS = {
     qwen3_5_moe_text: { ...COMMON, ...HYBRID, num_key_value_heads: 2, num_experts: 256, num_experts_per_tok: 8,
                         moe_intermediate_size: 512, shared_expert_intermediate_size: 512, norm_topk_prob: true },
 };
-// Qwen 4 (experimental; Flash-Next): the hybrid with hyper-connections, the
-// QSA indexer and PLE. Its class turns hyper-connections on by default.
+// Qwen 4 (experimental Flash-Next and release Qwen4 MoE): the hybrid with
+// hyper-connections, the QSA indexer and PLE. Its class turns
+// hyper-connections on by default; qwen4_moe also defaults indexer_*.
 FAMILY_DEFAULTS.qwen4_exp_text = { ...COMMON, ...HYBRID, num_key_value_heads: 2, num_experts: 512,
     num_experts_per_tok: 10, moe_intermediate_size: 512, shared_expert_intermediate_size: 512,
     norm_topk_prob: true, hc_count: 4, hc_lowrank: 320, ple_embed_dim: 2048, ple_conv_kernel_size: 4,
     ngram_size: 3, heads_per_ngram: 8, seed: 1234 };
 FAMILY_DEFAULTS.qwen4_exp = FAMILY_DEFAULTS.qwen4_exp_text;
+FAMILY_DEFAULTS.qwen4_moe_text = { ...FAMILY_DEFAULTS.qwen4_exp_text,
+    indexer_n_heads: 4, indexer_kv_heads: 1, indexer_head_dim: 256,
+    indexer_budget: 2048, indexer_compress_ratio: 4 };
+FAMILY_DEFAULTS.qwen4_moe = FAMILY_DEFAULTS.qwen4_moe_text;
 FAMILY_DEFAULTS.qwen3_5 = FAMILY_DEFAULTS.qwen3_5_text;
 FAMILY_DEFAULTS.qwen3_5_moe = FAMILY_DEFAULTS.qwen3_5_moe_text;
 

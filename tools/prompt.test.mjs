@@ -26,6 +26,7 @@ console.log('\nchatFormat: manifest.chat_format maps to the right format');
 {
     eq('chatml', chatFormat({ chat_format: 'chatml' }), 'chatml');
     eq('qwen', chatFormat({ chat_format: 'qwen' }), 'qwen');
+    eq('qwen4', chatFormat({ chat_format: 'qwen4' }), 'qwen4');
     eq('llama3', chatFormat({ chat_format: 'llama3' }), 'llama3');
     eq('unknown string falls back to transcript', chatFormat({ chat_format: 'bogus' }), 'transcript');
     eq('missing field falls back to transcript', chatFormat({}), 'transcript');
@@ -81,6 +82,32 @@ console.log('\nwrapTurn(\'qwen\'), thinking off: no reasoning instructions, pre-
         + `<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n`);
 }
 
+console.log('\nwrapTurn(\'qwen4\'): reasoning effort line, tight <think>, separate system turn');
+{
+    eq('first turn, thinking on, no custom system (matches README-tokenizer.md golden)',
+        wrapTurn('qwen4', 'Write a Python function. <think>', { first: true, system: '', thinking: true }),
+        '<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n'
+        + '<|im_start|>user\nWrite a Python function. <think><|im_end|>\n'
+        + '<|im_start|>assistant\n<think>');
+    eq('first turn, thinking on, default system: two system turns',
+        wrapTurn('qwen4', 'hi', { first: true, thinking: true }),
+        '<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n'
+        + `<|im_start|>system\n${QWEN_SYSTEM}<|im_end|>\n`
+        + '<|im_start|>user\nhi<|im_end|>\n'
+        + '<|im_start|>assistant\n<think>');
+    eq('first turn, thinking off: effort off + tight closed <think></think>',
+        wrapTurn('qwen4', 'hi', { first: true, thinking: false, system: '' }),
+        '<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n'
+        + '<|im_start|>user\nhi<|im_end|>\n'
+        + '<|im_start|>assistant\n<think></think>');
+    eq('later turn, thinking on: closes previous turn, no system turns',
+        wrapTurn('qwen4', 'again', { first: false, thinking: true }),
+        '<|im_end|>\n<|im_start|>user\nagain<|im_end|>\n<|im_start|>assistant\n<think>');
+    eq('later turn, thinking off: tight closed <think></think>',
+        wrapTurn('qwen4', 'again', { first: false, thinking: false }),
+        '<|im_end|>\n<|im_start|>user\nagain<|im_end|>\n<|im_start|>assistant\n<think></think>');
+}
+
 console.log('\nwrapTurn(\'llama3\'): no thinking block');
 {
     eq('first turn opens with the llama3 default system prompt',
@@ -98,14 +125,16 @@ console.log('\nstopRe: qwen shares chatml\'s markers, think tags are not a stop 
     ok('qwen matches <|im_end|>', stopRe('qwen').test('<|im_end|>'));
     ok('qwen does NOT stop on <think>', !stopRe('qwen').test('<think>'));
     ok('qwen does NOT stop on </think>', !stopRe('qwen').test('</think>'));
+    ok('qwen4 matches <|im_start|> and <|im_end|>', stopRe('qwen4').test('<|im_start|>') && stopRe('qwen4').test('<|im_end|>'));
+    ok('qwen4 does NOT stop on <think> or </think>', !stopRe('qwen4').test('<think>') && !stopRe('qwen4').test('</think>'));
     ok('llama3 matches <|eot_id|>', stopRe('llama3').test('<|eot_id|>'));
     ok('llama3 does not match chatml\'s markers', !stopRe('llama3').test('<|im_end|>'));
 }
 
 console.log('\nformats are a registry');
 {
-    ok('the four built-ins are registered', ['transcript', 'chatml', 'qwen', 'llama3'].every((n) => formatNames().includes(n)));
-    ok('only qwen offers a reasoning toggle', hasThinking('qwen') && !hasThinking('chatml') && !hasThinking('nope'));
+    ok('the five built-ins are registered', ['transcript', 'chatml', 'qwen', 'qwen4', 'llama3'].every((n) => formatNames().includes(n)));
+    ok('qwen and qwen4 offer a reasoning toggle', hasThinking('qwen') && hasThinking('qwen4') && !hasThinking('chatml') && !hasThinking('nope'));
     const mistral = { model: 'm/Mistral', chat_format: null };
     const template = "{{ bos_token }}{% for m in messages %}[INST] {{ m.content }} [/INST]{% endfor %}";
     eq('a template nothing speaks falls back to the transcript', chatFormat(mistral, template), 'transcript');
