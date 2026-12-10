@@ -563,7 +563,8 @@ npm run test:gpu    # real peers in headless Chrome, needs a GPU
 
 GNU Affero General Public License v3.0. See [`LICENSE`](LICENSE). Under
 [`NOTICE`](NOTICE), any deployment must keep a visible credit to ClusterChat
-in its interface.
+in its interface. Contributions are accepted under the
+[Contributor License Agreement](CLA.md).
 
 The demo's privacy notice, terms and code of conduct (`site/privacy.html`,
 `site/terms.html`) are written for that deploy and its operator. Replace them
