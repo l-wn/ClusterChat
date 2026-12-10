@@ -260,7 +260,10 @@ export function makeCluster({ engine, template, info, sampling = {}, count: toke
         let shown = '';     // what the client was sent, which the next request sends back
         const onAbort = () => engine.stop();
         req.signal?.addEventListener('abort', onAbort);
-        const opts = { ...sampling, temp: req.temperature ?? sampling.temp,
+        const opts = { ...sampling,
+                       temp: req.temperature ?? sampling.temp,
+                       ...(req.topP != null ? { topP: req.topP } : {}),
+                       ...(req.presencePenalty != null ? { pres: req.presencePenalty } : {}),
                        maxTokens: req.maxTokens ?? Infinity, chat: true, thinking: false };
         const done = runTurn(engine, null, opts, {
             prompt, parts, turnRe: stopRe(template.format),

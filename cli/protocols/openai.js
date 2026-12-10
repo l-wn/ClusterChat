@@ -24,6 +24,8 @@ function toCore(body, signal) {
         messages,
         maxTokens: body.max_completion_tokens ?? body.max_tokens ?? null,
         temperature: body.temperature ?? null,
+        topP: body.top_p ?? null,
+        presencePenalty: body.presence_penalty ?? null,
         signal,
     };
 }

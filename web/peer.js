@@ -19,7 +19,7 @@ import { positions, coverage, holders, holding, filling, describeRange, storedBy
          positionBytes as splitPositionBytes, missingBytes as splitMissingBytes } from './split.js';
 import { resolveExperts, moeRows } from './moe-settings.js';
 import { defaultExpertRam, UPLOAD_COST } from './model/experts.js';
-import { chatFormat, stopRe, hasThinking, chatNotice } from './prompt.js';
+import { chatFormat, stopRe, hasThinking, chatNotice, samplingDefaults } from './prompt.js';
 import { setToken as setHubToken } from './hf/repo.js';
 import { runTurn } from './turn.js';
 import { makeMessage } from './message.js';
@@ -888,6 +888,10 @@ function runs(depths, pred) {
 export async function boot(gpuConsent = Promise.resolve({ contribute: true, limit: '' })) {
     cacheDom();
     wireEvents();
+    ui.thinking?.addEventListener('change', applySamplingPreset);
+    for (const k of ['temp', 'topp', 'topk', 'rep', 'freq', 'pres']) {
+        ui[k]?.addEventListener('input', () => { samplingEdited = true; });
+    }
     const gpuReady = detectGpu({ ceilingStore, hardwareStore })
         .then((r) => { applyDrawerGpu(r); return r; });
 
@@ -975,6 +979,7 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
     attach();
     render();
     ui.thinkingLabel.hidden = !hasThinking(CHAT);
+    applySamplingPreset();
     // Notices and prompt warnings returned from the source already opened in
     // the serving worker — applied synchronously before the composer opens.
     if (notice) note(notice);
@@ -2187,8 +2192,22 @@ async function saveTurn(user, reply) {
     renderList();
 }
 
+let samplingEdited = false;
+function applySamplingPreset() {
+    if (samplingEdited) return;
+    const preset = samplingDefaults(CHAT, ui.thinking.checked);
+    if (!preset) return;
+    ui.temp.value = String(preset.temp);
+    ui.topp.value = String(preset.topP);
+    ui.topk.value = String(preset.topK);
+    ui.rep.value = String(preset.rep);
+    ui.freq.value = String(preset.freq);
+    ui.pres.value = String(preset.pres);
+}
+
 const options = () => ({
     temp: Number(ui.temp.value),
+    topP: Number(ui.topp.value),
     topK: Number(ui.topk.value),
     // The head peer samples but holds no token ids, so the router turns these
     // four settings into a summary before the job is sent (web/route.js).

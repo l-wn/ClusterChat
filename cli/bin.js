@@ -10,6 +10,7 @@ import * as ui from './ui.js';
 import { parseTarget, join, downloads } from './join.js';
 import { cacheSize, clearCache, DIR as CACHE_DIR } from './cache.js';
 import { makeCluster } from './core.js';
+import { samplingDefaults } from '../web/prompt.js';
 import { listen } from './http.js';
 import { protocols, harnesses } from './plugins.js';
 import { claudeEnv, resolveClaudeSpawn } from './harnesses/claude-code.js';
@@ -32,7 +33,7 @@ const hostUrl = (host, port) => `http://${host.includes(':') ? `[${host}]` : hos
 
 // The page's defaults (web/chat.html), without the repetition penalties,
 // which fight code that repeats on purpose. A request's temperature wins.
-const SAMPLING = { temp: 0.7, topK: 40, rep: 1, freq: 0, pres: 0, ngram: 0, prof: 0, spec: true };
+const SAMPLING = { temp: 0.7, topP: 1, topK: 40, rep: 1, freq: 0, pres: 0, ngram: 0, prof: 0, spec: true };
 
 const HELP = `clusterchat ${VERSION}: join a ClusterChat cluster from your terminal.
 Lend your GPU, use the cluster from your coding agent, or both.
@@ -229,8 +230,10 @@ async function connect(args) {
                 else if (what === 'linked') s.done('linked', `${gpuText()} ${c.dim(`· ${d.seconds.toFixed(1)} s`)}`);
                 else if (what === 'unlinked') s.warn('linked', 'no link to the GPUs yet. Requests are refused until there is one.');
             } }).catch((err) => { s.fail('joined', err.message); throw Object.assign(err, { shown: true }); });
+        const preset = j.template ? samplingDefaults(j.template.format, false) : null;
+        const clusterSampling = preset ? { ...SAMPLING, ...preset } : SAMPLING;
         session = { ...j, cluster: bridge ? makeCluster({ engine: j.engine, template: j.template, info: j.info,
-                                                          sampling: SAMPLING, onPrepare: promptDump() }) : null };
+                                                          sampling: clusterSampling, onPrepare: promptDump() }) : null };
         lender = makeLender(j.engine, { log: gpuLog, downloads, onLit: () => ui.wake(LIGHT_MS + 200),
                                         experts: j.experts });
         const net = j.engine.net;

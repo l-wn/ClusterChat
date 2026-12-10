@@ -148,7 +148,8 @@ export const penalized = (opts) =>
 // `eos` is skipped: after the first turn the end-of-turn id is in the history,
 // and penalizing it would make a long reply less likely to stop.
 export function jobOpts(opts, ctx, eos) {
-    const base = { temp: opts.temp, topK: opts.topK, rep: opts.rep, freq: opts.freq, pres: opts.pres };
+    const base = { temp: opts.temp, topK: opts.topK, ...(opts.topP != null && { topP: opts.topP }),
+                   rep: opts.rep, freq: opts.freq, pres: opts.pres };
     if (!penalized(opts)) return base;
     const scored = (opts.rep ?? 1) !== 1 || opts.freq > 0 || opts.pres > 0;
     return { ...base, ...penaltyState(ctx, {

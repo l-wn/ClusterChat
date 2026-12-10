@@ -1535,7 +1535,7 @@ export class Engine {
     }
 
     // Shared setup: the prompt's ids, the budget, and which limit applies.
-    async #prepare(text, { temp, topK, rep, freq, pres, ngram, maxTokens = Infinity, prof = 0,
+    async #prepare(text, { temp, topK, topP, rep, freq, pres, ngram, maxTokens = Infinity, prof = 0,
                            spec = false, allowSpecial = false, parts = null }) {
         this.#stopRequested = false;
         this.#router.resetRepairs();
@@ -1544,7 +1544,7 @@ export class Engine {
         // the token ids and the head has the logits row.
         // `spec`: the head drafts and verifies (closed loop only; see
         // route.js feed()).
-        const opts = { temp, topK, rep, freq, pres, ngram, prof, spec };
+        const opts = { temp, topK, ...(topP != null && { topP }), rep, freq, pres, ngram, prof, spec };
         const samples = [];
         this.#lastProfile = { level: prof, samples };
         const promptIds = parts ? await encode(parts) : await encode(text, { allowSpecial });

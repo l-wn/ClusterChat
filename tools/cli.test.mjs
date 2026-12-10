@@ -12,6 +12,7 @@ globalThis.crypto ??= webcrypto;
 
 import { readFileSync } from 'node:fs';
 import * as qwen from '../cli/templates/qwen.js';
+import * as qwen4 from '../cli/templates/qwen4.js';
 import * as chatml from '../cli/templates/chatml.js';
 import { makeCluster, ApiError } from '../cli/core.js';
 import { listen } from '../cli/http.js';
@@ -1345,6 +1346,41 @@ console.log('\nIssue #30 & #34: shell quoting, Windows claude launcher, and ANSI
         }).join('\n');
         ok('Issue #34: promptBox renders hostile GPU/terms strings without hanging',
             pb.length > 0 && !pb.includes('\x1b]') && !pb.includes('\x1b[2J'), JSON.stringify(pb));
+    }
+
+    console.log('\n--- qwen4 CLI template (encoding_qwen4.py) ---');
+    {
+        const { resolveTemplate } = await import('../cli/join.js');
+        eq('resolveTemplate resolves qwen4', resolveTemplate({ model: 'Qwen/Qwen4-35B-A3B', chat_format: 'qwen4' }).format, 'qwen4');
+        eq('qwen4 open is tight <think></think>', qwen4.open, '<|im_start|>assistant\n<think></think>');
+
+        const tools = [{ name: 'read', description: 'Read a file', schema: { type: 'object', properties: { path: { type: 'string' }, limit: { type: 'integer' } } } }];
+        const msgs = [
+            { role: 'user', text: 'Check foo.py <think>' },
+            { role: 'assistant', text: '', calls: [
+                { id: 'c1', name: 'read', args: { path: 'a.py', limit: 10 } },
+                { id: 'c2', name: 'read', args: { path: 'b.py', limit: 20 } },
+            ] },
+            // Out of order tool results: qwen4 template reorders to match calls order (c1 then c2)
+            { role: 'tool', callId: 'c2', text: 'B' },
+            { role: 'tool', callId: 'c1', text: 'A' },
+        ];
+        const rendered = qwen4.render(msgs, { tools, system: 'Be brief.', first: true });
+        ok('qwen4 render starts with Reasoning effort is set to off. + tools in first system turn',
+            rendered.startsWith('<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n'));
+        ok('qwen4 render puts custom system prompt in a second system turn',
+            rendered.includes('<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\n'));
+        ok('qwen4 render puts tool results in dedicated <|im_start|>tool turns, reordered by callId',
+            rendered.includes('<|im_start|>tool\nA\n<|im_end|>\n<|im_start|>tool\nB\n<|im_end|>\n')
+            && !rendered.includes('<tool_response>'));
+        ok('qwen4 render ends on tight assistant <think></think>',
+            rendered.endsWith('<|im_start|>assistant\n<think></think>'));
+
+        const p = qwen4.parser(tools);
+        p.feed('Reading now.\n<tool_call>\n<function=read>\n<parameter=path>\nfoo.py\n</parameter>\n<parameter=limit>\n10\n</parameter>\n</function>\n</tool_call>');
+        const res = p.end();
+        eq('qwen4 parser parses tool call with schema-typed args',
+            res.calls, [{ name: 'read', args: { path: 'foo.py', limit: 10 } }]);
     }
 }
 

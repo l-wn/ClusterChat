@@ -13,7 +13,7 @@ import { loadManifest, loadWeights, dimsFromManifest, activeWeights } from './mo
 import { forwardIds } from './model/generate.js';
 import { penaltyState, sampleFromLogitsRow } from './model/sampling.js';
 import { encode, createStreamDecoder } from './model/tokenizer.js';
-import { chatFormat, wrapTurnParts, stopRe, hasThinking } from './prompt.js';
+import { chatFormat, wrapTurnParts, stopRe, hasThinking, samplingDefaults } from './prompt.js';
 import { splitReasoning } from './turn.js';
 import { makeMessage } from './message.js';
 
@@ -102,6 +102,10 @@ function setBusy(busy) {
 
 export async function boot() {
     cacheDom();
+    ui.thinking.addEventListener('change', applySamplingPreset);
+    for (const k of ['temp', 'topp', 'topk', 'rep', 'freq', 'pres']) {
+        ui[k]?.addEventListener('input', () => { samplingEdited = true; });
+    }
 
     if (!navigator.gpu) throw new Error('This browser has no WebGPU. Use Chrome or Edge.');
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
@@ -142,6 +146,7 @@ export async function boot() {
     CHAT = chatFormat(manifest);
     TURN_RE = stopRe(CHAT);
     ui.thinkingLabel.hidden = !hasThinking(CHAT);
+    applySamplingPreset();
 
     const problems = checkDims(d);
     if (problems.length) {
@@ -220,9 +225,23 @@ function newChat() {
 
 // --- Generation ---
 
+let samplingEdited = false;
+function applySamplingPreset() {
+    if (samplingEdited) return;
+    const preset = samplingDefaults(CHAT, ui.thinking.checked);
+    if (!preset) return;
+    ui.temp.value = String(preset.temp);
+    ui.topp.value = String(preset.topP);
+    ui.topk.value = String(preset.topK);
+    ui.rep.value = String(preset.rep);
+    ui.freq.value = String(preset.freq);
+    ui.pres.value = String(preset.pres);
+}
+
 function options() {
     return {
         temp: Number(ui.temp.value),
+        topP: Number(ui.topp.value),
         topK: Number(ui.topk.value),
         rep: Number(ui.rep.value),
         freq: Number(ui.freq.value),

@@ -64,7 +64,7 @@ const PEN_CAP = 1.5;
 // what route.js's jobOpts() builds (PEN_TOP ids, and a ban at most as long as
 // the context).
 export const LIMITS = {
-    temp: [0, 2], topK: [0, 200], rep: [1, 2], freq: [0, 2], pres: [0, 2],
+    temp: [0, 2], topK: [0, 200], topP: [0, 1], rep: [1, 2], freq: [0, 2], pres: [0, 2],
     pen: 64, ban: 4096,
 };
 
@@ -84,6 +84,7 @@ export function clampSampling(opts = {}, vocab = Infinity) {
     const out = {
         temp: rawTemp < TEMP_MIN ? 0 : rawTemp,
         topK: Math.trunc(num(opts.topK, LIMITS.topK, 0)),
+        topP: num(opts.topP, LIMITS.topP, 1),
         rep: num(opts.rep, LIMITS.rep, 1.0),
         freq: num(opts.freq, LIMITS.freq, 0),
         pres: num(opts.pres, LIMITS.pres, 0),
@@ -157,7 +158,7 @@ export function candidatesFor(opts, vocab) {
 // The sampler. `vals` are the logits of the tokens `ids` (null: of every
 // token, `vals` is the whole row), in ascending token order.
 function sampleCore(vals, ids, opts, vocab) {
-    const { temp, topK, rep, freq, pres, pen, ban } = clampSampling(opts, vocab);
+    const { temp, topK, topP, rep, freq, pres, pen, ban } = clampSampling(opts, vocab);
     const adjusted = new Float32Array(vals.length);
     for (let i = 0; i < vals.length; i++) {
         const v = vals[i];
@@ -252,6 +253,30 @@ function sampleCore(vals, ids, opts, vocab) {
         }
     }
     if (!(sum > 0) || !Number.isFinite(sum) || lastValid < 0) return firstUnbanned();
+
+    // Nucleus (top-p) sampling: retain the smallest prefix of descending
+    // probabilities whose cumulative mass reaches topP * sum (always at least
+    // one token). Ties break by lower token id (ascending index order).
+    if (topP < 1) {
+        const active = [];
+        for (let i = 0; i < weights.length; i++) if (weights[i] > 0) active.push(i);
+        active.sort((a, b) => (weights[b] - weights[a]) || (a - b));
+        const target = topP * sum;
+        let keptSum = 0;
+        let keep = 0;
+        for (let i = 0; i < active.length; i++) {
+            keptSum += weights[active[i]];
+            keep = i + 1;
+            if (keptSum >= target) break;
+        }
+        const r = Math.random() * keptSum;
+        let cum = 0;
+        for (let i = 0; i < keep; i++) {
+            cum += weights[active[i]];
+            if (r < cum) return token(active[i]);
+        }
+        return token(active[keep - 1]);
+    }
 
     const r = Math.random() * sum;
     let cum = 0;

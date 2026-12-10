@@ -237,5 +237,60 @@ console.log('\nsampleFromCandidates: the raw top-M give the full row\'s token');
         candidatesFor({ temp: 0.7, topK: 40, ban: Array.from({ length: TOPK_MAX }, (_, i) => i) }, 1e6), null);
 }
 
+console.log('\ntopP (nucleus sampling)');
+{
+    eq('clampSampling defaults topP to 1 and clamps [0, 1]',
+        [clampSampling({}).topP, clampSampling({ topP: 0.95 }).topP,
+         clampSampling({ topP: -0.5 }).topP, clampSampling({ topP: 1.5 }).topP,
+         clampSampling({ topP: NaN }).topP],
+        [1, 0.95, 0, 1, 1]);
+    eq('candidatesFor with topK + topP still uses GPU top-M candidates',
+        candidatesFor({ temp: 1.0, topK: 20, topP: 0.95 }, 248320), 20);
+    eq('candidatesFor with topP only (topK=0) needs the whole row',
+        candidatesFor({ temp: 1.0, topK: 0, topP: 0.95 }, 248320), null);
+
+    // Logits [10, 8, 0, 0]: at temp=1, probs ~ [0.8808, 0.1192, ~4e-5, ~4e-5].
+    // With topP = 0.5, only token 0 survives (cum = 0.8808 >= 0.5).
+    const r = row([10, 8, 0, 0]);
+    const real = Math.random;
+    let only0 = true;
+    for (const u of [0, 0.25, 0.5, 0.75, 0.999999]) {
+        Math.random = () => u;
+        if (sampleFromLogitsRow(r, { temp: 1, topP: 0.5 }) !== 0) only0 = false;
+    }
+    Math.random = real;
+    ok('topP=0.5 keeps only token 0 when its probability is 0.88', only0);
+
+    // With topP = 0.95, tokens 0 and 1 survive (0.8808 + 0.1192 = 0.9999 >= 0.95),
+    // and tokens 2, 3 are excluded even at u = 0.999999.
+    const seen = new Set();
+    for (const u of [0, 0.5, 0.89, 0.99, 0.999999]) {
+        Math.random = () => u;
+        seen.add(sampleFromLogitsRow(r, { temp: 1, topP: 0.95 }));
+    }
+    Math.random = real;
+    eq('topP=0.95 samples from {0, 1} and excludes low-mass tail {2, 3}',
+        [...seen].sort((a, b) => a - b), [0, 1]);
+
+    // sampleFromCandidates with topK + topP matches sampleFromLogitsRow bit-for-bit.
+    const V = 64;
+    const big = new Float32Array(V);
+    for (let i = 0; i < V; i++) big[i] = Math.sin(i * 3.17) * 4;
+    const byVal = Array.from({ length: V }, (_, i) => i).sort((a, b) => big[b] - big[a]);
+    const opts = { temp: 0.7, topK: 20, topP: 0.8, pres: 1.5, pen: [[byVal[0], 1], [byVal[1], 2]] };
+    const M = candidatesFor(opts, V);
+    const top = byVal.slice(0, M);
+    let match = true;
+    for (const u of [0.01, 0.2, 0.5, 0.85, 0.99]) {
+        Math.random = () => u;
+        const want = sampleFromLogitsRow(big, opts);
+        Math.random = () => u;
+        const got = sampleFromCandidates(top, top.map((i) => big[i]), opts, V);
+        if (got !== want) match = false;
+    }
+    Math.random = real;
+    ok('sampleFromCandidates matches sampleFromLogitsRow with Qwen4 non-thinking preset (temp/topK/topP/pres)', match);
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
