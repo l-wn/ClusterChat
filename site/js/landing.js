@@ -508,6 +508,175 @@ async function checkGpu(line) {
     line.textContent = "This browser can chat, but can't lend its graphics card. For that, use Chrome, Edge or Safari 26.";
 }
 
+// --- Recent private clusters ---
+//
+// The chat page remembers the private clusters this browser joined, in
+// localStorage under the key below (web/recents.js writes it; this reads
+// it again as a classic script). With any remembered, the hero's "Start a
+// private cluster" becomes a split button: resume the latest, or pick one.
+
+const RECENTS_KEY = 'clusterchat.recents.v1';
+const RECENT_HASH_RE = /^#mesh=[A-Za-z0-9_-]{22}(?:&model=[^&#\s"<>]*)?(?:&experts=[a-z]+)?(?:&expertVram=\d{1,3}(?:\.\d)?)?$/;
+const RECENT_TAG_RE = /^[0-9a-f]{6}$/;
+
+function readRecents() {
+    let raw;
+    try { raw = JSON.parse(localStorage.getItem(RECENTS_KEY) || '[]'); } catch (e) { return []; }
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((e) => e && typeof e.hash === 'string' && RECENT_HASH_RE.test(e.hash)
+            && typeof e.tag === 'string' && RECENT_TAG_RE.test(e.tag))
+        .sort((a, b) => (Number(b.lastUsed) || 0) - (Number(a.lastUsed) || 0));
+}
+
+function forgetRecent(tag) {
+    try {
+        const raw = JSON.parse(localStorage.getItem(RECENTS_KEY) || '[]');
+        if (Array.isArray(raw)) localStorage.setItem(RECENTS_KEY, JSON.stringify(raw.filter((e) => e?.tag !== tag)));
+    } catch (e) { /* not kept */ }
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function relativeTime(ts, now = Date.now()) {
+    const s = Math.max(0, (now - ts) / 1000);
+    if (s < 60) return 'just now';
+    if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+    if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+    if (s < 2 * 86400) return 'Yesterday';
+    if (s < 7 * 86400) return `${Math.floor(s / 86400)}d ago`;
+    const d = new Date(ts);
+    return `${MONTHS[d.getMonth()]} ${d.getDate()}`;
+}
+
+const nameOf = (e) => String(e.modelName || 'private cluster').slice(0, 80);
+
+function mountRecents(start) {
+    let split = null, main = null, toggle = null, menu = null;
+
+    const items = () => [...menu.querySelectorAll('a, button.cluster-forget')];
+    const isOpen = () => !!menu && !menu.hidden;
+    const open = (on, focusFirst = false) => {
+        if (!menu) return;
+        menu.hidden = !on;
+        toggle.setAttribute('aria-expanded', String(on));
+        if (on && focusFirst) menu.querySelector('a')?.focus();
+    };
+
+    function unwrap() {
+        if (!split) return;
+        split.replaceWith(start);
+        split = main = toggle = menu = null;
+    }
+
+    function build() {
+        split = document.createElement('div');
+        split.className = 'split';
+        main = document.createElement('a');
+        main.className = 'btn btn-primary split-main';
+        toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'btn btn-primary split-toggle';
+        toggle.setAttribute('aria-haspopup', 'menu');
+        toggle.setAttribute('aria-expanded', 'false');
+        toggle.setAttribute('aria-controls', 'heroClusterMenu');
+        toggle.setAttribute('aria-label', 'Your recent private clusters');
+        toggle.innerHTML = '<svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5 6 7.5l3-3"/></svg>';
+        menu = document.createElement('div');
+        menu.className = 'cluster-menu';
+        menu.id = 'heroClusterMenu';
+        menu.setAttribute('role', 'menu');
+        menu.hidden = true;
+        split.append(main, toggle, menu);
+        start.replaceWith(split);
+
+        toggle.addEventListener('click', (e) => { e.stopPropagation(); open(!isOpen(), e.detail === 0); });
+        toggle.addEventListener('keydown', (e) => {
+            if (e.key === 'ArrowDown') { e.preventDefault(); open(true, true); }
+        });
+        menu.addEventListener('keydown', (e) => {
+            const list = items();
+            const i = list.indexOf(document.activeElement);
+            if (e.key === 'ArrowDown') { e.preventDefault(); list[(i + 1) % list.length]?.focus(); }
+            else if (e.key === 'ArrowUp') { e.preventDefault(); list[(i - 1 + list.length) % list.length]?.focus(); }
+        });
+    }
+
+    function render() {
+        const list = readRecents();
+        if (!list.length) { unwrap(); return; }
+        const wasOpen = isOpen();
+        if (!split) build();
+        const top = list[0];
+        main.href = `/chat${top.hash}`;
+        main.textContent = `Resume ${nameOf(top)}`;
+        main.title = `Resume ${nameOf(top)} · ${top.tag}`;
+
+        menu.replaceChildren();
+        const label = document.createElement('div');
+        label.className = 'cluster-menu-label';
+        label.textContent = 'Recent clusters';
+        menu.append(label);
+        for (const e of list) {
+            const row = document.createElement('div');
+            row.className = 'cluster-row';
+            const go = document.createElement('a');
+            go.href = `/chat${e.hash}`;
+            go.setAttribute('role', 'menuitem');
+            const name = document.createElement('span');
+            name.className = 'cluster-name';
+            name.textContent = nameOf(e);
+            const meta = document.createElement('span');
+            meta.className = 'cluster-meta';
+            meta.textContent = `${e.tag} · ${relativeTime(Number(e.lastUsed) || 0)}`;
+            go.append(name, meta);
+            if (e.from) {
+                const by = document.createElement('span');
+                by.className = 'cluster-from';
+                by.textContent = `Invited by ${String(e.from).slice(0, 32)}`;
+                go.append(by);
+            }
+            const forget = document.createElement('button');
+            forget.type = 'button';
+            forget.className = 'cluster-forget';
+            forget.textContent = '×';
+            forget.title = 'Forget this cluster on this browser';
+            forget.setAttribute('aria-label', `Forget ${nameOf(e)} ${e.tag}`);
+            forget.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                forgetRecent(e.tag);
+                render();
+                if (split) toggle.focus(); else start.focus();
+            });
+            row.append(go, forget);
+            menu.append(row);
+        }
+        const sep = document.createElement('hr');
+        sep.className = 'cluster-sep';
+        const fresh = document.createElement('a');
+        fresh.className = 'cluster-new';
+        fresh.href = '/create';
+        fresh.setAttribute('role', 'menuitem');
+        fresh.textContent = '+ Start a new private cluster';
+        menu.append(sep, fresh);
+        open(wasOpen);
+    }
+
+    document.addEventListener('click', (e) => {
+        if (isOpen() && !split.contains(e.target)) open(false);
+    });
+    // Escape closes it wherever focus is: on the toggle after a mouse click,
+    // or in the menu.
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && isOpen()) { e.preventDefault(); open(false); toggle.focus(); }
+    });
+    window.addEventListener('storage', (e) => { if (e.key === RECENTS_KEY || e.key === null) render(); });
+    // Back from the chat page through the bfcache: the list may have changed.
+    window.addEventListener('pageshow', (e) => { if (e.persisted) render(); });
+    render();
+}
+
+const heroStart = document.getElementById('heroStart');
+if (heroStart) mountRecents(heroStart);
+
 const line = document.getElementById('gpucheck');
 if (line) checkGpu(line);
 

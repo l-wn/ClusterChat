@@ -324,7 +324,13 @@ function renderLend() {
     createDanger.setHighWarning(lend);
     $('create').classList.toggle('danger-cta', overSafe || highWarn);
     $('createMini').classList.toggle('danger-cta', overSafe || highWarn);
-    $('create').textContent = overSafe ? `Create cluster (lend ${lend} GB · risky)` : 'Create cluster';
+    // The button says what it commits: a cluster started with no GPU waits
+    // empty until others join.
+    // Until the GPU is known, no claim either way.
+    $('create').textContent = !gpu ? 'Create cluster'
+        : overSafe ? `Create cluster & lend ${lend} GB (risky)`
+        : lend ? `Create cluster & lend ${lend} GB` : 'Create cluster (without GPU)';
+    $('createMini').textContent = gpu && lend ? `Create · ${lend} GB` : 'Create';
 
     const each = PER_PERSON_GB - cache;
     const rest = Math.max(0, shared - Math.max(0, lend - cache));
@@ -376,7 +382,7 @@ $('expert').addEventListener('input', () => {
 
 const createGpuCard = mountHardwareCard($('createGpu'), {
     hardwareStore,
-    onPick: () => refreshCreateGpu({ fromPick: true }),
+    onPick: () => { $('zeroNudge').hidden = true; refreshCreateGpu(); },
 });
 const createDanger = mountDangerZone($('createDanger'), {
     onToggle: (checked) => {
@@ -406,8 +412,10 @@ function maybeAutoSelectModel(report) {
     }
 }
 
-function applyCreateGpu(report, { fromPick = false } = {}) {
-    const wasMasked = !!gpu?.needsHardwarePick;
+// Set once the visitor moves the slider: from then on it is their choice.
+let userMovedLend = false;
+
+function applyCreateGpu(report) {
     gpu = report;
     createGpuCard.update(report);
     createDanger.update(report);
@@ -426,11 +434,12 @@ function applyCreateGpu(report, { fromPick = false } = {}) {
         const hi = unlocked ? report.hardMaxGb : report.safeMaxGb;
         $('lend').disabled = false;
         $('lend').max = String(hi);
-        // Keep lending opt-in (starts at 0 / "Nothing"); only clamp down if
-        // the current value exceeds the updated ceiling.
-        // Picking a tier to unlock a masked GPU is a choice to lend, so it
-        // starts at the safe limit rather than "Nothing".
-        if (fromPick && wasMasked && Number($('lend').value) === 0) {
+        // A GPU that can lend starts at its safe limit, so a new cluster
+        // does not start empty by accident; the button names the amount.
+        // It follows the safe limit (a new tier pick included) until the
+        // visitor moves it; then their choice, even 0, is kept and only
+        // clamped down if it exceeds the new ceiling.
+        if (!userMovedLend && report.safeMaxGb > 0) {
             $('lend').value = String(report.safeMaxGb);
         } else if (Number($('lend').value) > hi) {
             $('lend').value = String(hi);
@@ -440,12 +449,16 @@ function applyCreateGpu(report, { fromPick = false } = {}) {
     render();
 }
 
-function refreshCreateGpu(opts = {}) {
-    detectGpu({ ceilingStore, hardwareStore }).then((r) => applyCreateGpu(r, opts));
+function refreshCreateGpu() {
+    detectGpu({ ceilingStore, hardwareStore }).then(applyCreateGpu);
 }
 
 $('lend').max = String(DEFAULT_GB);
-$('lend').addEventListener('input', renderLend);
+$('lend').addEventListener('input', () => {
+    userMovedLend = true;
+    $('zeroNudge').hidden = true;
+    renderLend();
+});
 $('name').addEventListener('input', render);
 render();
 refreshCreateGpu();
@@ -763,9 +776,17 @@ $('link').addEventListener('blur', () => setTimeout(closeList, 0));
     render();
 })();
 
-function create() {
-    const secret = newSecret();
+function create({ confirmedZero = false } = {}) {
     const lend = $('lend').disabled ? 0 : Number($('lend').value);
+    // A browser that hides its GPU can't lend until a tier is picked. Say
+    // so once, rather than start a cluster that waits empty.
+    if (lend === 0 && gpu?.needsHardwarePick && !confirmedZero) {
+        $('zeroNudge').hidden = false;
+        $('createGpu').scrollIntoView({ behavior: 'smooth', block: 'center' });
+        $('createGpu').querySelector('button, select, input')?.focus({ preventScroll: true });
+        return;
+    }
+    const secret = newSecret();
     const store = (fn) => { try { fn(); } catch { /* not kept */ } };
     store(() => sessionStorage.setItem(creatorKey(secret), '1'));
     store(() => sessionStorage.setItem(joinedKey(secret), '1'));
@@ -791,8 +812,9 @@ function create() {
     location.href = `/chat#mesh=${secret}${state.model !== LEGACY_MODEL ? `&model=${model}` : ''}`
         + (MOE[state.model] ? `&experts=auto${state.expert ? `&expertVram=${state.expert}` : ''}` : '');
 }
-$('create').addEventListener('click', create);
-$('createMini').addEventListener('click', create);
+$('create').addEventListener('click', () => create());
+$('createMini').addEventListener('click', () => create());
+$('zeroGo').addEventListener('click', () => create({ confirmedZero: true }));
 
 // A model handed over from the landing page's picker (/create?model=owner/name):
 // put it in the box and check it, as picking it from the search here would.

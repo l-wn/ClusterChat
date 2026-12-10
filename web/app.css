@@ -113,6 +113,20 @@ header .model {
 .menu button:hover, .menu a:hover { background: var(--surface); border-color: transparent; color: var(--ink); }
 /* Leaving is last and marked, so it is not reached by accident. */
 .menu .danger { color: var(--err); }
+/* Recent private clusters (recents.js), above the menu's actions. */
+.menu { max-width: min(22rem, calc(100vw - 24px)); }
+.menu-label { padding: 8px 10px 4px; font: 500 10px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.menu-sep { border: 0; border-top: 1px solid var(--rule); margin: 5px 4px; }
+.menu .recent { display: flex; align-items: center; gap: 2px; border-radius: var(--r); }
+.menu .recent:hover { background: var(--surface); }
+.menu .recent .recent-go { flex: 1; min-width: 0; display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.menu .recent .recent-go:hover { background: none; }
+.menu .recent span.recent-go { padding: 9px 10px; font: 400 var(--t-sm)/1 var(--sans); cursor: default; }
+.menu .recent-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.menu .recent.here .recent-name { font-weight: 600; }
+.menu .recent-meta { flex: none; font: 400 var(--t-xs)/1 var(--mono); color: var(--muted); }
+.menu .recent .recent-forget { flex: none; width: 28px; padding: 6px 0; text-align: center; color: var(--faint); font-size: 16px; }
+.menu .recent .recent-forget:hover { color: var(--err); background: none; }
 
 /* --- Buttons --- */
 

@@ -24,7 +24,8 @@ import { setToken as setHubToken } from './hf/repo.js';
 import { runTurn } from './turn.js';
 import { makeMessage } from './message.js';
 import { summarize, formatLine, formatText } from './profile.js';
-import { readInvite, inviteModel, inviteExperts, inviteExpertVram, openRoom, inviteUrl, shellQuote, cleanName, NAME_MAX, nameKey, creatorKey, chatsKey, sessionsKey, snapsKey, ctxKey } from './room.js';
+import { readInvite, inviteModel, inviteExperts, inviteExpertVram, inviteFrom, openRoom, inviteUrl, shellQuote, cleanName, NAME_MAX, nameKey, creatorKey, chatsKey, sessionsKey, snapsKey, ctxKey } from './room.js';
+import { RECENTS_KEY, loadRecents, saveRecent, removeRecent, findRecent, canonicalHash, relativeTime } from './recents.js';
 import { saveChoice, allowDangerReload, consumeDangerReload } from './welcome.js';
 import { lendSlider, limitGb, DEFAULT_GB } from './lend.js';
 import { PROBLEMS, classify, report, ContextFullError } from './errors.js';
@@ -55,6 +56,9 @@ let secret = null;
 // The room this tab joined (null before boot or after a bad link), and
 // whether this tab lends its GPU (the welcome dialog's answer).
 let room = null;
+// This private cluster as remembered from an earlier visit (recents.js), or
+// null. It brings back a creator's limits once the tab that set them is gone.
+let savedRecent = null;
 let lending = false;
 
 // Stored bytes of each position of the model, from the manifest, for the
@@ -912,6 +916,12 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
         setStatus('bad invite link', 'err');
         return;
     }
+    savedRecent = room.private ? findRecent(room.tag) : null;
+    // Remembered as soon as someone chooses to join (at once for the tab
+    // that started it), named from the link until the manifest says better.
+    // A damaged link or a closed welcome is never kept.
+    // A name already known from the manifest is never replaced by the link's.
+    if (room.private) gpuConsent.then(() => rememberCluster(savedRecent?.modelName || linkModelName()), () => {});
     showMesh(room);
     showSide();
     const storeReady = openStore(room);
@@ -1038,6 +1048,8 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
     downloadWhat('Waiting');
     ui.dlDetail.textContent = 'for your answer about lending your GPU';
     const consent = await gpuConsent;
+    // Now with the model's own name.
+    if (room.private) rememberCluster(modelName);
     await gpuReady;
     // Re-read the hardware: the welcome popup may have saved a GPU tier or
     // chip while it was open, which the report taken at load cannot see.
@@ -1257,7 +1269,7 @@ function showMesh(r) {
                  'with its link can join, and only their computers run your chats.'
         : 'The public demo: anyone can join, and their computers may run your chats. ' +
           "Don't send anything personal.";
-    ui.newmesh.hidden = !r || priv;
+    ui.newmesh.hidden = !r;
     ui.invite.hidden = !priv;
     // With no cluster at all (a damaged invite) this is the way back, so it
     // is offered there too, as an arrival rather than an exit.
@@ -1266,6 +1278,7 @@ function showMesh(r) {
     ui.leave.textContent = priv ? 'Leave this cluster' : 'Go to the public demo';
     ui.leave.classList.toggle('danger', priv);
     ui.chatsMesh.textContent = !r ? 'no cluster' : priv ? `private ${r.tag}` : 'public demo';
+    renderRecentsMenu();
 }
 
 // Add the mesh's limit on replies at once to its pill, once the welcome has
@@ -1281,15 +1294,20 @@ function showChatLimit() {
 // The limit on replies at once chosen when this tab created its private mesh,
 // kept in sessionStorage so the tab's reload and reconnects send it again.
 // Null for an invitee and in the global mesh.
+// A tab opened later falls back to what this browser remembered when it
+// started the cluster (recents.js).
 function creatorNumber(s, key) {
     if (!s) return null;
     try {
         const n = Number(sessionStorage.getItem(key(s)));
-        return Number.isInteger(n) && n >= 1 ? n : null;
-    } catch {
-        return null;
-    }
+        if (Number.isInteger(n) && n >= 1) return n;
+    } catch { /* storage blocked */ }
+    if (!savedRecent?.createdByMe) return null;
+    return savedRecent.config?.[CONFIG_FIELD.get(key)] ?? null;
 }
+const CONFIG_FIELD = new Map([[chatsKey, 'chats'], [sessionsKey, 'sessions'], [snapsKey, 'snaps'], [ctxKey, 'ctx']]);
+const startedHere = () => { try { return sessionStorage.getItem(creatorKey(secret)) === '1'; } catch { return false; } };
+const isCreator = () => startedHere() || !!savedRecent?.createdByMe;
 const creatorChats = (s) => creatorNumber(s, chatsKey);
 // The chats each peer keeps in memory, chosen and kept the same way.
 const creatorSessions = (s) => creatorNumber(s, sessionsKey);
@@ -1332,6 +1350,8 @@ function wireEvents() {
     });
     ui.invite.addEventListener('click', copyInvite);
     wireMeshMenu();
+    renderRecentsMenu();
+    window.addEventListener('storage', (e) => { if (e.key === RECENTS_KEY || e.key === null) renderRecentsMenu(); });
 
     ui.send.addEventListener('click', () => submitPrompt());
     ui.stop.addEventListener('click', () => { engine.stop(); ui.stop.disabled = true; });
@@ -1380,6 +1400,92 @@ function wireMeshMenu() {
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape' && !ui.meshMenu.hidden) { e.stopImmediatePropagation(); show(false); }
     });
+}
+
+// --- Recent private clusters ---
+//
+// Kept in localStorage (recents.js) so someone can come back to a cluster
+// without its link. The top of the cluster chip's menu lists them.
+
+// The model's name as the invite link gives it, before its manifest loads.
+function linkModelName() {
+    let id = null;
+    try { id = inviteModel(location.hash); } catch { /* not an invite */ }
+    if (!id) return 'Qwen3.8-27B';
+    // hf:Owner/Name@<commit>:q8 → Name
+    return String(id).replace(/^[a-z]+:/, '').split('/').pop().replace(/[@:].*$/, '');
+}
+
+function rememberCluster(modelName) {
+    const hash = canonicalHash(location.hash);
+    if (!hash) return;
+    const mine = startedHere();
+    const config = mine ? { chats: creatorChats(secret), sessions: creatorSessions(secret),
+                            snaps: creatorSnaps(secret), ctx: creatorCtx(secret) } : null;
+    saveRecent({ hash, tag: room.tag, modelName, from: inviteFrom(location.hash), createdByMe: mine, config });
+    savedRecent = findRecent(room.tag);
+    renderRecentsMenu();
+}
+
+function renderRecentsMenu() {
+    const box = ui.recentsMenu;
+    if (!box) return;
+    const list = loadRecents();
+    box.replaceChildren();
+    box.hidden = !list.length;
+    if (!list.length) return;
+    const label = document.createElement('div');
+    label.className = 'menu-label';
+    label.textContent = 'Recent clusters';
+    box.append(label);
+    for (const e of list) {
+        const here = room?.private && e.tag === room.tag;
+        const row = document.createElement('div');
+        row.className = `recent${here ? ' here' : ''}`;
+        const go = document.createElement(here ? 'span' : 'a');
+        go.className = 'recent-go';
+        if (here) go.setAttribute('aria-current', 'page');
+        else {
+            go.href = `${location.pathname}${e.hash}`;
+            go.setAttribute('role', 'menuitem');
+            go.addEventListener('click', (ev) => {
+                if (state.busy && !confirm('A reply is still being written. Leave it and switch clusters?')) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                }
+            });
+        }
+        go.title = `${e.modelName || 'Private cluster'} · ${e.tag}${e.from ? ` · invited by ${e.from}` : ''}`;
+        const name = document.createElement('span');
+        name.className = 'recent-name';
+        name.textContent = e.modelName || 'Private cluster';
+        const meta = document.createElement('span');
+        meta.className = 'recent-meta';
+        meta.textContent = here ? `${e.tag} · this one` : `${e.tag} · ${relativeTime(e.lastUsed)}`;
+        go.append(name, meta);
+        const forget = document.createElement('button');
+        forget.type = 'button';
+        forget.className = 'recent-forget';
+        forget.textContent = '×';
+        forget.setAttribute('aria-label', `Forget ${e.modelName || 'cluster'} ${e.tag}`);
+        forget.title = 'Forget this cluster on this browser';
+        forget.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            const at = [...box.querySelectorAll('.recent-forget')].indexOf(forget);
+            removeRecent(e.tag);
+            if (here) savedRecent = null;
+            renderRecentsMenu();
+            // Focus stays in the open menu: the next ×, else the first action.
+            const left = [...box.querySelectorAll('.recent-forget')];
+            (left[Math.min(at, left.length - 1)]
+                ?? [ui.newmesh, ui.leave].find((el) => !el.hidden))?.focus();
+        });
+        row.append(go, forget);
+        box.append(row);
+    }
+    const sep = document.createElement('hr');
+    sep.className = 'menu-sep';
+    box.append(sep);
 }
 
 const settingFields = () => ui.settings.querySelectorAll('input, select');
@@ -2058,7 +2164,7 @@ function wireSide() {
 function shareCard() {
     const card = document.createElement('section');
     card.className = 'share';
-    const creator = (() => { try { return sessionStorage.getItem(creatorKey(secret)) === '1'; } catch { return false; } })();
+    const creator = isCreator();
     // Rounded up: a limit of this many GB has to claim all of it.
     const whole = wholeModel();
     const gb = whole ? Math.ceil(whole.total / 2 ** 30) : null;

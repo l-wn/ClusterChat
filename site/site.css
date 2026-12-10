@@ -122,7 +122,7 @@ p { margin: 0; }
   min-height: max(440px, calc(100svh - 300px));
   text-align: center; padding: 56px 0 48px;
 }
-.hero { position: relative; overflow: hidden; }
+.hero { position: relative; overflow-x: clip; }
 .hero > .wrap { position: relative; z-index: 1; }
 /* The network canvas (js/landing.js), faded out behind the headline. It is
    pinned to the screen and sits behind the whole page (z-index -1, with no
@@ -166,6 +166,54 @@ p { margin: 0; }
 .hero .btn { height: 52px; padding: 0 24px; font-size: 16px; }
 /* Hero: the two actions side by side; the private cluster leads by colour. */
 .hero .actions { margin-top: 28px; }
+/* Above #gpucheck, so the recent-clusters menu is not covered. */
+.hero .actions { position: relative; z-index: 5; }
+
+/* "Resume <model>" with a menu of the other recent private clusters
+   (js/landing.js). Shown only when this browser remembers one. */
+.split { position: relative; display: inline-flex; max-width: 100%; }
+.hero .split-main {
+  max-width: min(24ch, calc(100vw - 88px)); display: block; line-height: 50px;
+  border-right: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  border-top-right-radius: 0; border-bottom-right-radius: 0;
+}
+.hero .split-toggle {
+  width: 44px; padding: 0; justify-content: center;
+  border-left: 1px solid rgba(255, 255, 255, .28);
+  border-top-left-radius: 0; border-bottom-left-radius: 0;
+}
+.split-toggle svg { transition: transform .15s var(--ease); }
+.split-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+.cluster-menu {
+  position: absolute; top: calc(100% + 8px); left: 0;
+  min-width: 100%; width: max-content; max-width: min(24rem, calc(100vw - 32px));
+  padding: 6px; text-align: left;
+  background: var(--bg); border: 1px solid var(--rule-strong); border-radius: var(--r-lg);
+  box-shadow: 0 16px 40px rgba(11, 11, 12, .14), 0 2px 6px rgba(11, 11, 12, .06);
+}
+.cluster-menu-label { padding: 8px 10px 6px; font: 500 10px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.cluster-row { display: flex; align-items: center; border-radius: var(--r); }
+.cluster-row:hover, .cluster-row:focus-within { background: var(--surface); }
+.cluster-row a {
+  flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 16px; row-gap: 3px;
+  padding: 9px 10px; color: var(--ink); text-decoration: none; font-size: var(--t-sm);
+}
+.cluster-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.cluster-meta { font: 400 var(--t-xs)/1.4 var(--mono); color: var(--muted); }
+.cluster-from { grid-column: 1 / -1; font-size: var(--t-xs); color: var(--muted); }
+.cluster-forget {
+  flex: none; width: 30px; height: 30px; margin-right: 4px;
+  border: 0; border-radius: var(--r); background: none; color: var(--faint);
+  font-size: 18px; line-height: 1; cursor: pointer;
+}
+.cluster-forget:hover, .cluster-forget:focus-visible { color: var(--err); }
+.cluster-sep { border: 0; border-top: 1px solid var(--rule); margin: 6px 4px; }
+.cluster-new { display: block; padding: 9px 10px; border-radius: var(--r); color: var(--ink); text-decoration: none; font-size: var(--t-sm); font-weight: 500; }
+.cluster-new:hover, .cluster-new:focus-visible { background: var(--surface); }
+@media (max-width: 520px) {
+  .cluster-menu { left: 50%; transform: translateX(-50%); min-width: min(20rem, calc(100vw - 32px)); }
+}
 .gpucheck { margin: 20px auto 0; max-width: 34rem; min-height: 3em; font: 400 var(--t-xs)/1.5 var(--mono); color: var(--warn); }
 
 /* The demo's band: full width, a step darker than the page. */
