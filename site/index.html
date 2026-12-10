@@ -112,8 +112,8 @@
         </div>
         <div class="surface-switch">
           <div class="surface-list" role="tablist" aria-label="Ways to use a cluster" aria-orientation="vertical">
-            <div class="surface-item is-active">
-              <h3><button class="surface-tab" type="button" role="tab" id="st-0" aria-selected="true" aria-controls="sp-0">Browser chat</button></h3>
+            <div class="surface-item">
+              <h3><button class="surface-tab" type="button" role="tab" id="st-0" aria-selected="false" aria-controls="sp-0" tabindex="-1">Browser chat</button></h3>
               <div class="surface-detail"><div>
                 <p>Chat and lend your GPU from a tab. Nothing to install in Chrome, Edge or Safari&nbsp;26.</p>
                 <div class="surface-more"><a class="surface-link" href="/chat">Try the public demo <span aria-hidden="true">→</span></a></div>
@@ -126,8 +126,8 @@
                 <div class="surface-more"><code class="surface-cmd"><span class="cmd">npx clusterchat@latest connect '&lt;invite link&gt;'</span></code></div>
               </div></div>
             </div>
-            <div class="surface-item">
-              <h3><button class="surface-tab" type="button" role="tab" id="st-2" aria-selected="false" aria-controls="sp-2" tabindex="-1">Coding agents</button></h3>
+            <div class="surface-item is-active">
+              <h3><button class="surface-tab" type="button" role="tab" id="st-2" aria-selected="true" aria-controls="sp-2">Coding agents</button></h3>
               <div class="surface-detail"><div>
                 <p>Claude Code, opencode, or anything that speaks the OpenAI or Anthropic API, with a KV prefix cache the whole team&nbsp;shares.</p>
                 <div class="surface-more"><code class="surface-cmd"><span class="cmd">npx clusterchat@latest connect '&lt;invite link&gt;'</span><span class="cmd">npx clusterchat@latest claude</span></code></div>
@@ -142,7 +142,7 @@
             </div>
           </div>
           <div class="surface-stage">
-            <div role="tabpanel" id="sp-0" aria-labelledby="st-0" class="surface-screen"><div class="stage" aria-hidden="true">
+            <div role="tabpanel" id="sp-0" aria-labelledby="st-0" hidden class="surface-screen"><div class="stage" aria-hidden="true">
               <div class="sheet sheet-browser">
                 <div class="sh-bar"><span class="k-faint">● ● ●</span>&nbsp;&nbsp;clusterchat.io/chat</div>
                 <div class="sh-view"><div class="chat-log">
@@ -157,7 +157,7 @@
               </div>
             </div></div>
             <div role="tabpanel" id="sp-1" aria-labelledby="st-1" hidden class="surface-screen ascii-screen"><pre class="ascii" data-scene="terminal" aria-hidden="true"></pre></div>
-            <div role="tabpanel" id="sp-2" aria-labelledby="st-2" hidden class="surface-screen ascii-screen"><div class="term-oc"><pre class="ascii" data-scene="opencode" aria-hidden="true"></pre></div></div>
+            <div role="tabpanel" id="sp-2" aria-labelledby="st-2" class="surface-screen ascii-screen"><div class="term-oc"><pre class="ascii" data-scene="opencode" aria-hidden="true"></pre></div></div>
             <div role="tabpanel" id="sp-3" aria-labelledby="st-3" hidden class="surface-screen"><div class="stage stage-hf">
               <div class="mini-create is-up">
                 <label class="mc-search"><img src="hf-logo.svg" alt="" width="28" height="28" /><span class="visually-hidden">Search Hugging Face models</span><input class="mc-input" type="text" value="Qwen/Qwen4-35B-A3B" placeholder="Search, or paste a link: Qwen3-30B…" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="false" aria-controls="mcList" aria-autocomplete="list" /><span class="mc-caret" aria-hidden="true" hidden></span></label>
