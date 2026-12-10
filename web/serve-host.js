@@ -252,10 +252,12 @@ export function install(post) {
 
     function sendSnapshot(type, detail) {
         if (type !== 'change') {
-            // This event carries a fresh snapshot, so a change waiting behind
-            // it has nothing left to say.
-            if (coalescing != null) { clearTimeout(coalescing); coalescing = null; }
-            lastChange = Date.now();
+            // Do not cancel a pending coalesced `change` or push back
+            // `lastChange`: non-`change` events (such as `grow`, `progress`,
+            // or `status: covered`) carry a fresh snapshot, but the page only
+            // runs its full refresh() on `change` / `grow`. Cancelling a
+            // coalesced `change` when `status: covered` arrives right after a
+            // roster update would leave the UI stuck on the pre-coverage view.
             post({ t: 'ev', type, detail, snap: snap() });
             return;
         }

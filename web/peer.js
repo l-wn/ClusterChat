@@ -281,6 +281,9 @@ function handleEngineEvent(type, detail) {
                 default:
                     console.info(detail.text);
             }
+            if (engine?.net && detail.code !== 'worker-failed' && detail.code !== 'gpu-lost') {
+                refresh();
+            }
             break;
         // A rebuild of the context from this chat's token ids. The message
         // depends on the reason (route.js's rebuild()).

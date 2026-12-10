@@ -438,8 +438,10 @@ console.log('\nIssues #11, #39, #51: Real serve-host + EngineClient integration'
     const prevFetch = globalThis.fetch;
     const prevLoc = globalThis.location;
     globalThis.location = { origin: 'http://localhost:8000', protocol: 'http:', host: 'localhost:8000' };
+    let lastWS = null;
     globalThis.WebSocket = class {
         constructor() {
+            lastWS = this;
             this.readyState = 1;
             this._ls = {};
             queueMicrotask(() => {
@@ -715,6 +717,51 @@ console.log('\nIssues #11, #39, #51: Real serve-host + EngineClient integration'
             await new Promise((r) => setTimeout(r, 10));
             eq('Issue #53: Engine.drop() destroys GPUDevice', destroyed, 1);
             eq('Issue #53: Engine.drop() does not emit spurious gpu-lost status', lostEvents, 0);
+        }
+
+        // Regression: a non-change event (e.g. progress or status:covered)
+        // must never suppress or cancel a pending coalesced `change` event.
+        {
+            const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+            Object.defineProperty(globalThis, 'navigator', {
+                value: { gpu: { requestAdapter: () => new Promise(() => {}) } },
+                configurable: true,
+            });
+            try {
+                const seen = [];
+                const c = new EngineClient({
+                    wire: 'bc',
+                    onEvent: (type) => seen.push({ type, covered: c.net?.coverage?.covered ?? null }),
+                });
+                await c.connect({ server: 'ws://stub' });
+                const ws = lastWS;
+                // Wait past CHANGE_MS so the next roster triggers an immediate change.
+                await new Promise((r) => setTimeout(r, 130));
+                seen.length = 0;
+                const pushRoster = (peers) => {
+                    const data = JSON.stringify({ type: 'roster', peers });
+                    for (const fn of ws._ls.message ?? []) fn({ data });
+                };
+                // 1. Immediate change (3/4 covered).
+                pushRoster([{ id: 1, lo: 0, hi: 3, have: 3, ready: true }]);
+                await new Promise((r) => setTimeout(r, 10));
+                // 2. Second change within CHANGE_MS (4/4 covered) -> coalesced.
+                pushRoster([{ id: 1, lo: 0, hi: 4, have: 4, ready: true }]);
+                // 3. Intervening non-change event (`progress` emitted by serve()) within CHANGE_MS.
+                // requestAdapter hangs so serve() never reaches its `finally` change emit.
+                const serveP = c.serve();
+                serveP.catch(() => {});
+                await new Promise((r) => setTimeout(r, 160));
+                const changes = seen.filter((e) => e.type === 'change');
+                const progress = seen.filter((e) => e.type === 'progress');
+                ok('non-change event does not cancel pending coalesced change',
+                    progress.length >= 1 && changes.length === 2 && changes[1].covered === 4,
+                    JSON.stringify(seen));
+                c.drop();
+            } finally {
+                if (prevNav) Object.defineProperty(globalThis, 'navigator', prevNav);
+                else delete globalThis.navigator;
+            }
         }
 
         // Ceilings forwarding, snapshot fields, and OPFS cacheUsage/clearCache bridge commands.
