@@ -1,6 +1,6 @@
 {
   "name": "clusterchat",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Join a ClusterChat cluster from your terminal: lend your GPU, use it from Claude Code, opencode and other coding agents, or both.",
   "license": "AGPL-3.0-only",
   "homepage": "https://clusterchat.io",
