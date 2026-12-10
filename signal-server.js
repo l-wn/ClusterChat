@@ -380,9 +380,18 @@ const MESH_SNAPS = count(process.env.MESH_SNAPS, SNAP_SLOTS);
 const MAX_PRIVATE_SESSIONS = count(process.env.MAX_PRIVATE_SESSIONS, 32);
 const MAX_PRIVATE_SNAPS = count(process.env.MAX_PRIVATE_SNAPS, DEFAULT_MAX_PRIVATE_SNAPS);
 
-// The context window of every chat in the global mesh, and the cap on a
-// private one's: see geometry() above.
-const MESH_CTX = DEMO_MODEL.meshCtx;
+// The context window, chats in memory, and shared prefixes of the global mesh
+// (the public demo). When the demo runs `checkpoint.json`'s `demo` model, its
+// `demoSessions` / `demoSnaps` / `demoCtx` keep the demo small enough for one
+// visitor's 8 GB card without changing what private clusters or launch-mode
+// 27B demos reserve. Explicit DEMO_* env vars always win.
+const demoDefaults = !process.env.WEIGHTS_URL && DEMO_MODEL.id != null && DEMO_MODEL.id === checkpoint?.demo;
+const DEMO_SESSIONS = count(process.env.DEMO_SESSIONS,
+    demoDefaults ? count(checkpoint?.demoSessions, MESH_SESSIONS) : MESH_SESSIONS);
+const DEMO_SNAPS = count(process.env.DEMO_SNAPS,
+    demoDefaults ? count(checkpoint?.demoSnaps, MESH_SNAPS) : MESH_SNAPS);
+const MESH_CTX = DEMO_MODEL.ctxFor(count(process.env.DEMO_CTX,
+    demoDefaults ? count(checkpoint?.demoCtx, DEMO_MODEL.meshCtx) : DEMO_MODEL.meshCtx));
 const MAX_PRIVATE_CTX = MESH_MODEL.maxPrivateCtx;
 
 // How long a new socket has to send its `join`.
@@ -420,7 +429,7 @@ function makeRoom(model, label, maxChats, sessions, snaps, ctx, maxPeople = Infi
 const GLOBAL = 'global';
 const rooms = new Map([[GLOBAL,
     // Its id stays null: the welcome's `model` is null in the global mesh.
-    makeRoom({ ...DEMO_MODEL, id: null }, '', MAX_CHATS, MESH_SESSIONS, MESH_SNAPS, MESH_CTX, MAX_PEOPLE)]]);
+    makeRoom({ ...DEMO_MODEL, id: null }, '', MAX_CHATS, DEMO_SESSIONS, DEMO_SNAPS, MESH_CTX, MAX_PEOPLE)]]);
 
 // One id counter for all rooms: monotonic and never reused. A browser keys
 // links by peer id, so an id must never refer to a later peer, even after a
@@ -560,9 +569,9 @@ console.log(`  chats at once: ${Number.isFinite(MAX_CHATS) ? MAX_CHATS : 'no lim
 console.log(`  people chatting: ${Number.isFinite(MAX_PEOPLE) ? MAX_PEOPLE : 'no limit'} in the global mesh, `
     + `a spot freed after ${PEOPLE_IDLE_MS >= 60000
         ? `${Math.round(PEOPLE_IDLE_MS / 60000)} min` : `${PEOPLE_IDLE_MS / 1000} s`} idle`);
-console.log(`  chats in memory per peer: ${MESH_SESSIONS} in the global mesh, `
+console.log(`  chats in memory per peer: ${DEMO_SESSIONS} in the global mesh, `
     + `at most ${MAX_PRIVATE_SESSIONS} in a private one`);
-console.log(`  shared prefixes per peer: ${MESH_SNAPS} in the global mesh, `
+console.log(`  shared prefixes per peer: ${DEMO_SNAPS} in the global mesh, `
     + `at most ${MAX_PRIVATE_SNAPS} in a private one`);
 console.log(`  context: ${MESH_CTX} tokens in the global mesh, at most ${MAX_PRIVATE_CTX} in a private one`);
 if (OWN_TURN) console.log(`  TURN: ${TURN_URLS.join(', ')} (a credential per peer)`);

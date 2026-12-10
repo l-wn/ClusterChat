@@ -2501,7 +2501,7 @@ console.log('\nthe public demo runs checkpoint.json\'s demo, DEMO_MODEL, or WEIG
         writeFileSync(join(dir, 'weights', d, 'manifest.json'), JSON.stringify(m));
     }
     writeFileSync(join(dir, 'checkpoint.json'), JSON.stringify({
-        url: '/weights/big', demo: 'small-m',
+        url: '/weights/big', demo: 'small-m', demoSessions: 4, demoSnaps: 2,
         models: [{ id: LEGACY_MODEL, name: 'Big', url: '/weights/big' },
                  { id: 'small-m', name: 'Small', url: '/weights/small' }],
     }));
@@ -2509,7 +2509,8 @@ console.log('\nthe public demo runs checkpoint.json\'s demo, DEMO_MODEL, or WEIG
     // One server per case: the demo model is read once at import.
     const serve = async (port, extra, check) => {
         const env = { ...process.env, PORT: String(port), CHECKPOINT: join(dir, 'checkpoint.json'), ...extra };
-        for (const k of ['N_LAYER', 'MANIFEST', 'MIN_BLOCKS', 'WEIGHTS_URL', 'DEMO_MODEL']) {
+        for (const k of ['N_LAYER', 'MANIFEST', 'MIN_BLOCKS', 'WEIGHTS_URL', 'DEMO_MODEL',
+                         'DEMO_SESSIONS', 'DEMO_SNAPS', 'DEMO_CTX', 'MAX_PRIVATE_SESSIONS']) {
             if (!(k in extra)) delete env[k];
         }
         const proc = spawn('node', ['signal-server.js'], {
@@ -2539,22 +2540,25 @@ console.log('\nthe public demo runs checkpoint.json\'s demo, DEMO_MODEL, or WEIG
         }
     };
 
-    await serve(8111, {}, async (welcome, out) => {
+    await serve(8111, { MESH_SESSIONS: '16' }, async (welcome, out) => {
         const global = await welcome(null);
         eq('the demo runs checkpoint.json\'s demo', global.weightsUrl, '/weights/small');
         eq('on that model\'s line', [global.blocks, global.positions], [12, 14]);
         eq('and still says it is the global mesh (no model id)', global.model, null);
+        eq('and uses demoSessions and demoSnaps', [global.sessions, global.snaps], [4, 2]);
         const priv = await welcome((await openRoom(newSecret())).joinToken);
         eq('a private link naming no model still runs url', priv.weightsUrl, '/weights/big');
         eq('with its depth', priv.blocks, 40);
+        eq('and keeps MESH_SESSIONS for private clusters', priv.sessions, 16);
         ok('the boot log names the demo model', /public demo: small-m \(\/weights\/small\)/.test(out()), out());
         ok('and the signaling line describes it', /signaling on .*the-small-one, 12 blocks/.test(out()), out());
     });
 
-    await serve(8112, { DEMO_MODEL: LEGACY_MODEL }, async (welcome, out) => {
+    await serve(8112, { MESH_SESSIONS: '16', DEMO_MODEL: LEGACY_MODEL }, async (welcome, out) => {
         const global = await welcome(null);
         eq('DEMO_MODEL overrides the file', global.weightsUrl, '/weights/big');
         eq('with the global checkpoint\'s depth', global.blocks, 40);
+        eq('and falls back to MESH_SESSIONS when not on the file\'s demo', global.sessions, 16);
         ok('the boot log says where it came from', /public demo: .*from DEMO_MODEL/.test(out()), out());
     });
 
