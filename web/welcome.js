@@ -283,7 +283,7 @@ export function askWelcome() {
     // lender starts from their saved finite limit (clamped to safeMaxGb once
     // GPU detection resolves; legacy saved `limit: ''` clamps to safeMaxGb).
     const wantsSavedLend = !!(saved && saved.contribute);
-    const savedGb = wantsSavedLend ? limitGb(saved.limit) : 0;
+    const savedGb = wantsSavedLend ? limitGb(saved.limit) : null;
     const start = wantsSavedLend ? (savedGb ?? DEFAULT_GB) : 0;
     const slider = lendSlider({
         bar: $('lendBar'), fill: $('lendYou'), handle: $('lendHandle'), out: $('lendOut'),

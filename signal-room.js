@@ -118,7 +118,8 @@ export class Room {
     // at once are not both given the same hole.
     #place(id) {
         const me = this.peers.get(id);
-        const r = assign(this.#others(id), me.cap, this.positions, this.minBlocks);
+        const r = assign(this.#others(id), me.cap, this.positions, this.minBlocks,
+                         { spread: !!me.grows });
         me.lo = r?.lo ?? null;
         me.hi = r?.hi ?? null;
         // A new range holds nothing. `have` rises only when the peer reports it.
@@ -232,6 +233,9 @@ export class Room {
             me.cap = Number.isFinite(rawCap)
                 ? Math.max(0, Math.min(this.positions, Math.floor(rawCap)))
                 : 0;
+            // grows: the claim will grow from here. A client that does not
+            // say grows exactly when it claims the floor.
+            me.grows = typeof m.grows === 'boolean' ? m.grows : me.cap === this.minBlocks;
             // A requested range (a reconnecting peer keeping the weights in
             // its VRAM, or `?at=`) is granted if valid. Otherwise the peer is
             // placed normally.

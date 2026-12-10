@@ -408,7 +408,7 @@ console.log('\nfloorBlocks: the same byte budget on models of different weight')
 
 // --- place: fill first, then raise r ---
 
-console.log('\nplace: an empty network fills left to right');
+console.log('\nplace: an empty network fills the left end, the right end, then the middle');
 {
     const L = 30, n = 10;
     const peers = [];
@@ -418,7 +418,7 @@ console.log('\nplace: an empty network fills left to right');
         peers.push({ id, ...r, ready: true });
         got.push([r.lo, r.hi]);
     }
-    eq('three ten-block peers land on thirds', got, [[0, 10], [10, 20], [20, 30]]);
+    eq('three ten-block peers land on thirds', got, [[0, 10], [20, 30], [10, 20]]);
     ok('and the model is covered', covers(peers, L));
     eq('at r = 1', minDepth(peers, L), 1);
 }
@@ -486,8 +486,8 @@ console.log('\nplace: a one-wide claim spreads instead of stacking');
 {
     // A one-position claim on an otherwise empty line ties everywhere. With
     // "lowest lo wins", each claim would be placed next to the last, and two
-    // adjacent peers would then grow over each other's ranges. Bisecting the
-    // widest tied run spreads them out.
+    // adjacent peers would then grow over each other's ranges. The ends first,
+    // then bisecting the widest tied run, spreads them out.
     const L = 16;
     const peers = [];
     const got = [];
@@ -497,7 +497,7 @@ console.log('\nplace: a one-wide claim spreads instead of stacking');
         got.push(lo);
     }
     eq('four single positions land spread across the line, not sequentially',
-        got, [7, 11, 3, 13]);
+        got, [0, 15, 7, 11]);
     ok('none of them land next to a position already claimed',
         got.every((lo, i) => got.slice(0, i).every((prev) => Math.abs(lo - prev) > 1)));
 
@@ -511,6 +511,28 @@ console.log('\nplace: a one-wide claim spreads instead of stacking');
         solo.push(P(id, lo, lo + 1));
     }
     ok('L one-wide peers still cover the whole line', covers(solo, L));
+}
+
+console.log('\nplace: growing claims wider than one spread out too');
+{
+    // qwen3.5-4b-q8: 34 positions, a floor of two. Before, the second peer
+    // took 2–3, next to the first, and both grew right over the same blocks.
+    const grow = (L, n, k) => {
+        const peers = [];
+        for (let id = 0; id < k; id++) {
+            const lo = place(peers, n, L, { spread: true });
+            peers.push(P(id, lo, lo + n));
+        }
+        return peers.map((p) => [p.lo, p.hi]);
+    };
+    eq('two-wide growers on 34 positions: left, right, then the middles',
+        grow(34, 2, 5), [[0, 2], [32, 34], [16, 18], [8, 10], [24, 26]]);
+    eq('one-wide growers on 66 positions: left, right, then the middles',
+        grow(66, 1, 5), [[0, 1], [65, 66], [32, 33], [48, 49], [16, 17]]);
+    eq('a fixed-size claim takes the same two ends',
+        [place([], 2, 34), place([P(0, 0, 2)], 2, 34)], [0, 32]);
+    eq('but packs an interior gap from its edge',
+        place([P(0, 0, 2), P(1, 32, 34)], 2, 34), 2);
 }
 
 console.log('\nassign: a peer being re-placed must not see its own range');
@@ -712,7 +734,7 @@ eq('a peer holding everything holds every block', blockRange(0, 32, 30), [0, 30]
         net.push({ id: i, ...r, ready: true });
     }
     eq('four two-wide peers tile an eight-position line',
-        net.map((p) => [p.lo, p.hi]), [[0, 2], [2, 4], [4, 6], [6, 8]]);
+        net.map((p) => [p.lo, p.hi]), [[0, 2], [6, 8], [2, 4], [4, 6]]);
     ok('and the embedding has a holder that is not the head\'s', covers(net, N)
         && holders(net, EMBED)[0] !== holders(net, headPos(L))[0]);
 }

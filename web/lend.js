@@ -20,7 +20,7 @@ export function limitGb(limit) {
 export function previewRange(claims, held, L, floor, n) {
     const f = Math.min(Math.max(1, floor || 1), L);
     if (n < f) return null;
-    let lo = place(claims, f, L), hi = lo + f, side = 'left';
+    let lo = place(claims, f, L, { spread: true }), hi = lo + f, side = 'left';
     while (hi - lo < n) {
         const canLeft = lo > 0, canRight = hi < L;
         if (!canLeft && !canRight) break;

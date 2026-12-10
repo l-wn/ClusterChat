@@ -833,6 +833,15 @@ console.log('\nMesh.ready: retries a failed or hung first connect, never gives u
         m.ws.emit('message', { data: JSON.stringify({ type: 'assign', lo: 10, hi: 22 }) });
         eq('and the range comes back', await p, [10, 22]);
         eq('and is remembered', m.range, [10, 22]);
+
+        // grows: false goes out too. Left out, the server would guess a fixed
+        // claim of exactly the floor was a growing one.
+        for (const grows of [false, true]) {
+            const q = m.claim(12, null, { grows });
+            eq(`a claim says grows: ${grows}`, m.ws.sent.at(-1), { type: 'capacity', cap: 12, grows });
+            m.ws.emit('message', { data: JSON.stringify({ type: 'assign', lo: 10, hi: 22 }) });
+            await q;
+        }
     }
     {
         const m = new Mesh({});
@@ -1236,16 +1245,16 @@ eq('the first peer takes the embedding and the blocks behind it',
 const b = connect();
 const wb = await b.next((m) => m.type === 'welcome');
 b.send({ type: 'capacity', cap: 10 });
-eq('the second is placed after it, even though the first is still unready',
-    range(await b.next(isAssign)), [10, 20]);
+eq('the second takes the far end, even though the first is still unready',
+    range(await b.next(isAssign)), [22, 32]);
 
-// Twelve, not ten: the line is two longer than the model, and the last peer
-// must reach the head or nothing can sample.
+// Twelve, not ten: the line is two longer than the model, and the gap left
+// between the two ends is twelve positions wide.
 const c = connect();
 const wc = await c.next((m) => m.type === 'welcome');
 c.send({ type: 'capacity', cap: 12 });
-eq('and the third covers the rest, head included',
-    range(await c.next(isAssign)), [20, 32]);
+eq('and the third covers the gap between them',
+    range(await c.next(isAssign)), [10, 22]);
 
 // A peer under the floor is a client. It is in the roster and is linked, but
 // holds nothing.
@@ -1303,7 +1312,7 @@ d.msgs.length = 0;                       // otherwise `next` would return its fi
 d.send({ type: 'capacity', cap: 0 });
 eq('an unready peer can hand its range back', range(await d.next(isAssign)), [null, null]);
 
-// Restores a[0,10) b[10,20) c[20,32), so the hole below is the only one.
+// Restores a[0,10) c[10,22) b[22,32), so the hole below is the only one.
 big.msgs.length = 0;
 big.send({ type: 'capacity', cap: 0 });
 await big.next(isAssign);
@@ -1316,11 +1325,11 @@ const we = await e.next((m) => m.type === 'welcome');
 e.msgs.length = 0;
 e.send({ type: 'capacity', cap: 10 });
 eq("a departed peer's positions are the first place the next peer goes",
-    range(await e.next(isAssign)), [10, 20]);
+    range(await e.next(isAssign)), [22, 32]);
 {
-    const seen = (await e.next((m) => m.type === 'roster' && m.peers.some((p) => p.id === we.id && p.lo === 10)))
+    const seen = (await e.next((m) => m.type === 'roster' && m.peers.some((p) => p.id === we.id && p.lo === 22)))
         .peers.find((p) => p.id === we.id);
-    eq('the roster shows it holding them, unready', [seen.lo, seen.hi, seen.ready], [10, 20, false]);
+    eq('the roster shows it holding them, unready', [seen.lo, seen.hi, seen.ready], [22, 32, false]);
 }
 
 // --- `have`: the holding, relayed ---
@@ -1667,6 +1676,36 @@ console.log('\nsignal-server: TURN credentials');
         createHmac('sha1', 'testsecret').update(ta?.username ?? '').digest('base64'));
     a.close();
     b.close();
+}
+
+console.log('\nsignal-server: growing claims spread out, fixed ones pack');
+{
+    // Each case gets its own room on the global model: 32 positions, floor 10.
+    // Three peers claim the floor. A growing claim takes the middle of the gap
+    // the first two leave, so it grows outward. A fixed one packs from the
+    // gap's edge.
+    const third = async (msg) => {
+        const token = (await openRoom(newSecret())).joinToken;
+        const got = [];
+        const peers = [];
+        for (let i = 0; i < 3; i++) {
+            const p = connect(token);
+            await p.next((m) => m.type === 'welcome');
+            p.send(msg);
+            got.push(range(await p.next(isAssign)));
+            peers.push(p);
+        }
+        for (const p of peers) p.close();
+        return got;
+    };
+    eq('growers take the left end, the right end, then the middle',
+        await third({ type: 'capacity', cap: 10, grows: true }), [[0, 10], [22, 32], [11, 21]]);
+    eq('fixed claims take the two ends, then pack the gap from its edge',
+        await third({ type: 'capacity', cap: 10, grows: false }), [[0, 10], [22, 32], [10, 20]]);
+    eq('a client that does not say counts a floor claim as growing',
+        await third({ type: 'capacity', cap: 10 }), [[0, 10], [22, 32], [11, 21]]);
+    eq('and a wider one as fixed',
+        await third({ type: 'capacity', cap: 11 }), [[0, 11], [21, 32], [10, 21]]);
 }
 
 console.log('\nsignal-server: rooms are disjoint');

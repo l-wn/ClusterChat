@@ -712,12 +712,18 @@ export class Mesh {
     // `at` requests an exact range: used on reconnect to keep weights already
     // in VRAM, and by `?at=` in peer.js. The server falls back to placement if
     // the range is invalid, so the caller must validate it.
-    claim(cap, at = null) {
+    //
+    // `grows` tells the server whether the claim will grow (#growClaim() in
+    // engine.js), so a grower is placed away from other growers. It is sent
+    // when it is a boolean, false included: left out, the server guesses
+    // from the size, and a fixed claim of exactly the floor would pass as
+    // growing.
+    claim(cap, at = null, { grows } = {}) {
         this.#reclaiming = null;
         this.#pendingShrink = null;
         this.#pendingGrow = null;
         this.#ws(at ? { type: 'capacity', cap, lo: at[0], hi: at[1] }
-                    : { type: 'capacity', cap });
+                    : { type: 'capacity', cap, ...(typeof grows === 'boolean' && { grows }) });
         return new Promise((resolve, reject) => {
             const timer = setTimeout(
                 () => reject(new Error(`the signaling server did not answer a capacity of ${cap} blocks`)),

@@ -1034,7 +1034,13 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
     // honored only when Danger Zone was explicitly confirmed for this session.
     downloadWhat('Waiting');
     ui.dlDetail.textContent = 'for your answer about lending your GPU';
-    const [consent, detected] = await Promise.all([gpuConsent, gpuReady]);
+    const consent = await gpuConsent;
+    await gpuReady;
+    // Re-read the hardware: the welcome popup may have saved a GPU tier or
+    // chip while it was open, which the report taken at load cannot see.
+    // probeHardware() is memoized, so this only re-classifies.
+    const detected = await detectGpu({ ceilingStore, hardwareStore });
+    applyDrawerGpu(detected);
     const { experts = null, expertGb = null, dangerConfirmed = false } = consent;
     let contribute = !!consent.contribute;
     const reloadToken = consumeDangerReload();
@@ -1084,6 +1090,7 @@ export async function boot(gpuConsent = Promise.resolve({ contribute: true, limi
     }
     lending = true;
     lendingSince = Date.now();
+    showLending();
     // StorageManager.persist() is [Exposed=Window] in the Storage spec, so it
     // must be requested on the main thread (not inside serve-worker.js).
     persistStorage();

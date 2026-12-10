@@ -454,7 +454,11 @@ export class Engine {
                     throw new Error(`${why} is below the cluster's ${net.minBlocks}-position minimum`);
                 }
             }
-            const range = await net.claim(cap, at);
+            // A claim that will grow is placed apart from other growers (the
+            // left end, the right end, then the middle of the widest gap).
+            // An offloading tab never grows, so it is placed as fixed-size.
+            const range = await net.claim(cap, at, {
+                grows: !at && blocks == null && vram == null && !this.#offload });
             if (!range) {
                 throw new Error(`this tab offered ${cap} blocks and the network's minimum is ` +
                     `${net.minBlocks}`);

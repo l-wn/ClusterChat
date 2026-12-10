@@ -376,7 +376,7 @@ $('expert').addEventListener('input', () => {
 
 const createGpuCard = mountHardwareCard($('createGpu'), {
     hardwareStore,
-    onPick: () => refreshCreateGpu(),
+    onPick: () => refreshCreateGpu({ fromPick: true }),
 });
 const createDanger = mountDangerZone($('createDanger'), {
     onToggle: (checked) => {
@@ -406,7 +406,8 @@ function maybeAutoSelectModel(report) {
     }
 }
 
-function applyCreateGpu(report) {
+function applyCreateGpu(report, { fromPick = false } = {}) {
+    const wasMasked = !!gpu?.needsHardwarePick;
     gpu = report;
     createGpuCard.update(report);
     createDanger.update(report);
@@ -427,7 +428,11 @@ function applyCreateGpu(report) {
         $('lend').max = String(hi);
         // Keep lending opt-in (starts at 0 / "Nothing"); only clamp down if
         // the current value exceeds the updated ceiling.
-        if (Number($('lend').value) > hi) {
+        // Picking a tier to unlock a masked GPU is a choice to lend, so it
+        // starts at the safe limit rather than "Nothing".
+        if (fromPick && wasMasked && Number($('lend').value) === 0) {
+            $('lend').value = String(report.safeMaxGb);
+        } else if (Number($('lend').value) > hi) {
             $('lend').value = String(hi);
         }
         $('createMax').textContent = unlocked ? `${hi} GB max (risky)` : `${report.safeMaxGb} GB safe`;
@@ -435,8 +440,8 @@ function applyCreateGpu(report) {
     render();
 }
 
-function refreshCreateGpu() {
-    detectGpu({ ceilingStore, hardwareStore }).then((r) => applyCreateGpu(r));
+function refreshCreateGpu(opts = {}) {
+    detectGpu({ ceilingStore, hardwareStore }).then((r) => applyCreateGpu(r, opts));
 }
 
 $('lend').max = String(DEFAULT_GB);

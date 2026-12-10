@@ -745,17 +745,18 @@ export function size(cap, L, floor) {
 // trade one uncovered position for three shallow ones, and a network with one
 // hole cannot run.
 //
-// Ties go to the lowest `lo`, so equal peers joining an empty line are placed
-// edge to edge from position 0. A one-wide claim is the exception: it goes in
-// the middle of the widest run of tied positions, so peers that join close
-// together do not grow into the same stretch (engine.js's #growClaim() then
-// grows each peer toward its less covered neighbour). Only width one bisects.
-// Splitting a gap with a wider claim can leave remainders that need one more
-// peer to cover than filling from an edge would (tools/split.test.mjs checks
-// this exhaustively).
+// Ties are broken by the widest run of tied `lo`s: a run touching position 0
+// takes 0, else a run reaching the right end takes `L - n`, so the first two
+// equal peers on an empty line take opposite ends and an auto-growing pair
+// grows toward each other (engine.js's #growClaim()) instead of over each
+// other. An interior run takes its middle when the claim grows (`spread`) or
+// is one wide, so the next grower splits the widest gap. A fixed-size wider
+// claim takes the lowest tied `lo` instead: splitting a gap with it can leave
+// remainders that need one more peer to cover than filling from an edge
+// would (tools/split.test.mjs checks this exhaustively).
 //
 // O(L · n log n).
-export function place(peers, n, L) {
+export function place(peers, n, L, { spread = false } = {}) {
     n = Math.max(1, Math.min(n, L));
     const d = depths(peers, L);
 
@@ -771,7 +772,7 @@ export function place(peers, n, L) {
             ties.push(lo);
         }
     }
-    if (ties.length === 1 || n > 1) return ties[0];
+    if (ties.length === 1) return ties[0];
 
     let bestStart = ties[0], bestLen = 1, runStart = ties[0], runLen = 1;
     for (let i = 1; i < ties.length; i++) {
@@ -784,7 +785,10 @@ export function place(peers, n, L) {
         }
     }
     if (runLen > bestLen) { bestLen = runLen; bestStart = runStart; }
-    return bestStart + Math.floor((bestLen - 1) / 2);
+    if (bestStart === 0) return 0;
+    if (bestStart + bestLen - 1 === L - n) return L - n;
+    if (spread || n === 1) return bestStart + Math.floor((bestLen - 1) / 2);
+    return ties[0];
 }
 
 const lexLess = (a, b) => {
@@ -794,9 +798,9 @@ const lexLess = (a, b) => {
 
 // `peers` must not include the peer being assigned. Otherwise a peer being
 // re-placed would avoid its own range.
-export function assign(peers, cap, L, floor) {
+export function assign(peers, cap, L, floor, opts) {
     const n = size(cap, L, floor);
     if (!n) return null;
-    const lo = place(peers, n, L);
+    const lo = place(peers, n, L, opts);
     return { lo, hi: lo + n };
 }

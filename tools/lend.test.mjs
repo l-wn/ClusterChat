@@ -3,7 +3,7 @@
 //
 //   node tools/lend.test.mjs
 
-import { lendSlider, limitGb, MAX_GB, DEFAULT_GB } from '../web/lend.js';
+import { lendSlider, limitGb, previewRange, MAX_GB, DEFAULT_GB } from '../web/lend.js';
 import { askWelcome, allowDangerReload, consumeDangerReload } from '../web/welcome.js';
 import { resetProbeCache } from '../web/gpu-detect.js';
 
@@ -131,6 +131,22 @@ eq('"8gb"', limitGb('8gb'), 8);
 eq('"8 GiB"', limitGb('8 GiB'), 8);
 eq('blank is reported as null', limitGb(''), null);
 eq('and so is nonsense', limitGb('lots'), null);
+
+console.log('\npreviewRange places a growing claim the way the server does');
+{
+    // qwen3.5-4b-q8: 34 positions, a floor of two. The preview has to match
+    // the server's placement: the left end first, then the right end, not
+    // positions 2–3 next to the first peer.
+    const L = 34, held = new Array(L).fill(0);
+    const J = JSON.stringify;
+    eq('the first peer starts at the left end', J(previewRange([], held, L, 2, 2)), J([0, 2]));
+    eq('the second starts at the right end',
+        J(previewRange([{ lo: 0, hi: 2 }], held, L, 2, 2)), J([32, 34]));
+    eq('the third starts in the middle of the gap',
+        J(previewRange([{ lo: 0, hi: 2 }, { lo: 32, hi: 34 }], held, L, 2, 2)), J([16, 18]));
+    eq('and a second peer lending more grows left from the right end',
+        J(previewRange([{ lo: 0, hi: 2 }], held, L, 2, 6)), J([28, 34]));
+}
 
 console.log('\nwelcome.js: clamps legacy saved "No limit" to safeMaxGb, locks masked browsers, cleans up cluster listener');
 {
