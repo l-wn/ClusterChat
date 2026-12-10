@@ -21,11 +21,13 @@
 // tier before unlocking the lending slider (chatting without lending stays
 // open).
 //
-// It shows each time a tab arrives at a cluster, and not when that tab
-// reloads: answering marks the cluster joined for the tab (joinedKey, in
-// sessionStorage). The create page marks its new cluster joined itself. The
-// last answer is kept in localStorage (KEY) as the slider's starting point,
-// and the Contribute drawer changes it with saveChoice().
+// It shows each time a tab arrives at a private cluster, and not when that
+// tab reloads. The public demo never shows it: the tab joins without lending,
+// and lending starts from the Contribute drawer. Answering marks the cluster
+// joined for the tab (joinedKey, in sessionStorage). The create page marks
+// its new cluster joined itself. The last answer is kept in localStorage
+// (KEY) as the slider's starting point, and the Contribute drawer changes it
+// with saveChoice().
 
 import { readInvite, inviteFrom, inviteExperts, inviteExpertVram } from './room.js';
 import { depths, holding } from './split.js';
@@ -110,6 +112,19 @@ export function askWelcome() {
         return Promise.resolve({ contribute: !!saved.contribute, limit: saved.limit ?? '',
                                  experts: saved.experts ?? null, expertGb: saved.expertGb ?? null,
                                  fromReload: true, dangerConfirmed: false });
+    }
+    // The public demo opens straight into the chat, without lending: a
+    // stranger following the link sees what it is before being asked for
+    // anything. Lending is the Contribute button's (the Your GPU drawer),
+    // which saves its choice and reloads, so the tab is marked joined here
+    // and the saved choice is reset to "not lending" first, so a choice
+    // remembered from another tab or cluster does not open the GPU on that
+    // reload unasked. The terms are linked under the composer instead.
+    if (!secret) {
+        saveChoice({ contribute: false });
+        try { sessionStorage.setItem(joinedKey(null), '1'); } catch { /* skipped again on reload */ }
+        return Promise.resolve({ contribute: false, limit: '', experts: saved?.experts ?? null,
+                                 expertGb: saved?.expertGb ?? null, fromReload: false, dangerConfirmed: false });
     }
 
     const $ = (id) => document.getElementById(id);

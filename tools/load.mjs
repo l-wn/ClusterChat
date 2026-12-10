@@ -137,7 +137,20 @@ const call = (fn, arg) => `(${fn})(${JSON.stringify(arg ?? null)})`;
 // Answer the setup screen (web/welcome.js): move the slider to zero to only
 // chat, or to 4 GB to lend, then press "Join and chat". The screen is not
 // shown when this browser profile has answered it before.
+//
+// The public demo skips the screen and joins without lending, so a
+// contributor there saves the lending choice the Contribute drawer would and
+// reloads, which joins lending (web/welcome.js's reload path).
 const answerWelcome = (contribute) => {
+    if (contribute && !/(^|[#&])mesh=/.test(location.hash)
+        && sessionStorage.getItem('chattorrent:lent') !== '1') {
+        localStorage.setItem('chattorrent.welcome.v1',
+            JSON.stringify({ v: 1, agreed: true, contribute: true, limit: '4gb' }));
+        sessionStorage.setItem('chattorrent:joined:public', '1');
+        sessionStorage.setItem('chattorrent:lent', '1');
+        location.reload();
+        return;
+    }
     if (!document.getElementById('welcome').open) return;
     const key = (k) => document.getElementById('lendHandle')
         .dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true }));

@@ -6,6 +6,9 @@
 import { lendSlider, limitGb, previewRange, MAX_GB, DEFAULT_GB } from '../web/lend.js';
 import { askWelcome, allowDangerReload, consumeDangerReload } from '../web/welcome.js';
 import { resetProbeCache } from '../web/gpu-detect.js';
+import { webcrypto } from 'node:crypto';
+import { newSecret } from '../web/room.js';
+globalThis.crypto ??= webcrypto;
 
 let pass = 0, fail = 0;
 const eq = (name, got, want) => {
@@ -191,7 +194,7 @@ console.log('\nwelcome.js: clamps legacy saved "No limit" to safeMaxGb, locks ma
         return node;
     };
 
-    const runWelcome = async ({ renderer, savedEntry }) => {
+    const runWelcome = async ({ renderer, savedEntry, hash = `#mesh=${newSecret()}` }) => {
         resetProbeCache();
         const byId = {};
         for (const id of ['welcome', 'previewBar', 'moeRows', 'moeAdv', 'lobbyName', 'lobbyInvite',
@@ -240,7 +243,7 @@ console.log('\nwelcome.js: clamps legacy saved "No limit" to safeMaxGb, locks ma
             navigator: globalThis.navigator,
         };
         globalThis.document = mockDoc;
-        globalThis.location = { hash: '', search: '' };
+        globalThis.location = { hash, search: '' };
         globalThis.localStorage = { getItem: (k) => ls.get(k) ?? null, setItem: (k, v) => ls.set(k, v) };
         globalThis.sessionStorage = { getItem: (k) => ss.get(k) ?? null, setItem: (k, v) => ss.set(k, v) };
         Object.defineProperty(globalThis, 'navigator', {
@@ -251,7 +254,7 @@ console.log('\nwelcome.js: clamps legacy saved "No limit" to safeMaxGb, locks ma
             const answerP = askWelcome();
             // Let async detectGpu() resolve.
             await new Promise((r) => setTimeout(r, 10));
-            return { byId, docListeners, mockDoc, answerP, restore: () => {
+            return { byId, docListeners, mockDoc, answerP, ls, ss, restore: () => {
                 globalThis.document = prev.document;
                 globalThis.location = prev.location;
                 globalThis.localStorage = prev.localStorage;
@@ -317,6 +320,28 @@ console.log('\nwelcome.js: clamps legacy saved "No limit" to safeMaxGb, locks ma
             const answer = await ctx.answerP;
             eq('joining without picking GPU resolves as chat-only (contribute: false)', answer.contribute, false);
             eq('interactive join marks fromReload=false', answer.fromReload, false);
+        } finally {
+            ctx.restore();
+        }
+    }
+
+    // Case 2b: The public demo skips the screen and joins chat-only, even
+    // for a browser that lent before, and marks the tab joined so the
+    // Contribute drawer's reload keeps its choice.
+    {
+        const ctx = await runWelcome({
+            renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 Direct3D11 vs_5_0 ps_5_0, D3D11)',
+            savedEntry: { v: 1, agreed: true, contribute: true, limit: '6gb' },
+            hash: '',
+        });
+        try {
+            eq('public demo does not open the dialog', ctx.byId.welcome.open, false);
+            const answer = await ctx.answerP;
+            eq('public demo joins without lending', answer.contribute, false);
+            eq('public demo marks the tab joined', ctx.ss.get('chattorrent:joined:public'), '1');
+            const kept = JSON.parse(ctx.ls.get('chattorrent.welcome.v1'));
+            eq('public demo resets the saved choice to not lending', kept.contribute, false);
+            eq('public demo keeps the remembered limit', kept.limit, '6gb');
         } finally {
             ctx.restore();
         }
