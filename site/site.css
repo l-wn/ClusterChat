@@ -68,8 +68,24 @@ p { margin: 0; }
 .site-header nav a:hover, .site-header nav a[aria-current="page"] { color: var(--ink); }
 
 .site-footer { border-top: 1px solid var(--rule); margin-top: auto; }
-.site-footer .wrap { padding-top: 24px; padding-bottom: 28px; }
-.site-footer nav { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 24px; font-size: var(--t-sm); color: var(--faint); }
+.site-footer .wrap {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 24px;
+  padding-top: 24px; padding-bottom: 28px;
+}
+/* The footer bookends the header: the mark and name on the left, the
+   links on the right. */
+.site-footer .foot-brand { font-size: var(--t-sm); }
+.site-footer .foot-by { font-weight: 400; color: var(--faint); }
+/* The home page's sign-off, just above the footer, centred. */
+.signoff {
+  padding: 120px 0 128px; text-align: center;
+  /* No background: it sits over the network (fixed behind the page);
+     the fade to it is at the bottom of .surfaces. */
+}
+.signoff h2 { font-size: clamp(24px, 2.6vw, 32px); letter-spacing: -0.03em; line-height: 1.1; }
+.signoff p { margin-top: 8px; color: var(--muted); }
+.signoff .signoff-go { margin-top: 14px; }
+.site-footer nav { display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: var(--t-sm); color: var(--faint); }
 .site-footer nav a { color: var(--muted); text-decoration: none; }
 .site-footer nav a:hover { color: var(--ink); }
 
@@ -118,28 +134,54 @@ p { margin: 0; }
   -webkit-mask-image: radial-gradient(ellipse 46% 52% at 50% 50%, transparent 35%, #000 100%);
   mask-image: radial-gradient(ellipse 46% 52% at 50% 50%, transparent 35%, #000 100%);
 }
-.hero h1 { font-size: clamp(44px, 7.4vw, 104px); letter-spacing: -0.04em; line-height: .98; font-weight: 600; }
-.lede { margin: 28px auto 0; font-size: clamp(17px, 1.6vw, 21px); line-height: 1.5; color: var(--muted); max-width: 46rem; }
-/* The first two sentences on one line, the third under them; wrapping
-   normally on narrow screens. */
-@media (min-width: 820px) { .lede-line { display: block; white-space: nowrap; } }
+.hero h1 { text-wrap: balance; font-size: clamp(44px, 7.4vw, 104px); letter-spacing: -0.04em; line-height: .98; font-weight: 600; }
+.lede { margin: 26px auto 0; font-size: clamp(18px, 1.6vw, 21px); line-height: 1.45; color: var(--ink-2); max-width: 56rem; }
+.landing .lede { text-wrap: balance; }
+@media (max-width: 640px) { .landing .lede br { display: none; } }
+.hero-caps {
+  list-style: none;
+  margin: 22px auto 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px 0;
+}
+/* One quiet line between the lede and the buttons: no boxes, the items
+   parted by middle dots (the dot sits inside its li, so its right margin
+   is less the li's 8px gap). On phones they stack, and the dots go. */
+.hero-caps li {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--t-sm);
+  line-height: 1.2;
+  color: var(--muted);
+}
+.hero-caps li + li::before { content: "·"; margin: 0 6px 0 14px; color: var(--faint); }
+@media (max-width: 520px) { .hero-caps { flex-direction: column; align-items: center; } .hero-caps li + li::before { display: none; } }
+.hero-caps img, .hero-caps svg { flex: none; display: block; color: var(--ink); }
+.hero-caps strong { font-weight: 600; color: var(--ink); }
 .actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-top: 40px; }
 .hero .btn { height: 52px; padding: 0 24px; font-size: 16px; }
-/* Hero: the private cluster is the main action, the demo sits under it. */
-.hero .actions { flex-direction: column; align-items: center; margin-top: 28px; }
-.hero .btn-primary { height: 56px; padding: 0 28px; font-size: 17px; }
-.hero .btn:not(.btn-primary) { height: 42px; padding: 0 18px; font-size: var(--t-sm); }
+/* Hero: the two actions side by side; the private cluster leads by colour. */
+.hero .actions { margin-top: 28px; }
 .gpucheck { margin: 20px auto 0; max-width: 34rem; min-height: 3em; font: 400 var(--t-xs)/1.5 var(--mono); color: var(--warn); }
 
 /* The demo's band: full width, a step darker than the page. */
 .demo-section {
   background: var(--surface);
-  border-top: 1px solid var(--rule);
   padding: 36px 0 clamp(64px, 9vw, 120px);
 }
-.demo-head { text-align: center; margin-bottom: 24px; }
-.eyebrow { font: 500 var(--t-xs)/1 var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--signal-ink); margin-bottom: 10px; }
-.demo-head h2 { font-size: clamp(22px, 2.4vw, 30px); letter-spacing: -0.02em; line-height: 1.15; }
+/* Section heads: left-aligned, on the same edge as what they head (the
+   demo frame, the tab rail); only the hero and the closing band centre.
+   A clear step down from the hero, and above the tabs under it. */
+.demo-head, .surfaces-head { margin-bottom: 36px; }
+.demo-head h2, .surfaces-head h2 {
+  max-width: 22ch;
+  font-size: clamp(28px, 3.4vw, 42px); letter-spacing: -0.03em; line-height: 1.1;
+  text-wrap: balance;
+}
 
 /* The GitHub star links: a button in the header and a closing band under
    the demo. */
@@ -150,11 +192,310 @@ p { margin: 0; }
 .star-btn .star { width: 10px; height: 10px; fill: var(--signal); }
 .star-btn .star-count { font-size: 11px; }
 .star-btn .star-sep { width: 1px; height: 1.1em; margin: 0 6px; background: var(--rule-strong); }
-.oss { text-align: center; padding: clamp(56px, 8vw, 96px) 0; border-top: 1px solid var(--rule); }
-.oss h2 { font-size: clamp(22px, 2.4vw, 30px); letter-spacing: -0.02em; line-height: 1.15; }
-.oss-line { margin: 14px auto 0; max-width: 34rem; color: var(--muted); }
-.oss .star-cta { margin-top: 28px; height: 52px; padding: 0 24px; font-size: 16px; }
-.star-cta .gh { width: 20px; height: 20px; fill: currentColor; }
+
+/* The four ways in, under the demo: a list on the left picks which one
+   the stage on the right shows (tabs, js/surfaces.js). The active item
+   has a violet edge and shows its way to start. On narrow screens the
+   stage sits above the list. */
+/* Solid white through the switcher, then a steep fade in the bottom
+   padding, so the network shows behind the sign-off below. Fading to
+   transparent white, not `transparent`, avoids a grey band in Safari. */
+.surfaces {
+  --pad-b: clamp(56px, 8vw, 96px);
+  padding: clamp(56px, 8vw, 96px) 0 var(--pad-b);
+  background: linear-gradient(
+    to bottom,
+    var(--bg) 0,
+    var(--bg) calc(100% - var(--pad-b)),
+    rgba(255, 255, 255, 0) calc(100% - var(--pad-b) + 32px)
+  );
+}
+.surfaces-sub { margin: 14px 0 0; max-width: 46ch; font-size: var(--t-md); line-height: 1.5; color: var(--muted); text-wrap: pretty; }
+.surface-switch {
+  display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  gap: clamp(24px, 4vw, 48px); align-items: stretch;
+}
+.surface-list { display: flex; flex-direction: column; justify-content: center; }
+.surface-item {
+  padding: 14px 0 14px 24px;
+  border-left: 2px solid var(--rule);
+  cursor: pointer;
+  transition: border-color .2s var(--ease);
+}
+.surface-item.is-active { border-left-color: var(--signal); cursor: default; }
+.surface-tab {
+  padding: 0; border: 0; background: none; cursor: pointer;
+  font: 600 clamp(20px, 2vw, 26px)/1.15 var(--sans); letter-spacing: -0.02em;
+  color: var(--faint); text-align: left;
+  transition: color .2s var(--ease);
+}
+.surface-item:hover .surface-tab, .is-active .surface-tab { color: var(--ink); }
+.surface-tab:focus-visible { outline: 2px solid var(--signal); outline-offset: 3px; border-radius: 2px; }
+/* Only the active item opens to its line and its way to start; the
+   others are their name alone. The open is animated by rows 0fr → 1fr. */
+.surface-detail {
+  display: grid; grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows .35s var(--ease), opacity .3s var(--ease);
+}
+.surface-detail > div { overflow: hidden; }
+.is-active .surface-detail { grid-template-rows: 1fr; opacity: 1; }
+.surface-item p { margin-top: 10px; font-size: var(--t-base); color: var(--muted); line-height: 1.6; max-width: 34rem; }
+.surface-more { margin-top: 14px; padding-bottom: 2px; }
+@media (prefers-reduced-motion: reduce) { .surface-detail { transition: none; } }
+.surface-stage {
+  display: grid; min-height: 400px;
+  border: 1px solid var(--rule); border-radius: var(--r-lg);
+  background: var(--surface); overflow: hidden;
+}
+.surface-screen { display: flex; min-width: 0; }
+.surface-screen[hidden] { display: none; }
+/* With JavaScript the four screens share one grid cell and crossfade, both
+   at once (js/surfaces.js select()), on the accordion's beat: the old one
+   drifts away and the new one glides in from the other side, the way the
+   tab list moved (--y and --s, set per screen). The inactive ones are
+   inert and hidden once faded. */
+.surface-stage.is-stacked .surface-screen {
+  grid-area: 1 / 1;
+  opacity: 0; visibility: hidden; pointer-events: none;
+  transform: translateY(var(--y, 0)) scale(var(--s, 1));
+  transition: opacity .32s var(--ease), transform .32s var(--ease), visibility 0s .32s;
+}
+.surface-stage.is-stacked .surface-screen.is-active {
+  opacity: 1; visibility: visible; pointer-events: auto; transform: none;
+  transition: opacity .32s var(--ease), transform .32s var(--ease), visibility 0s;
+}
+.surface-stage.is-stacked .surface-screen.is-set { transition: none; }
+@media (prefers-reduced-motion: reduce) {
+  .surface-stage.is-stacked .surface-screen { transform: none; transition: none; }
+}
+@media (max-width: 860px) {
+  .surface-switch { grid-template-columns: minmax(0, 1fr); }
+  .surface-stage { order: -1; min-height: 300px; }
+}
+/* The browser card: a sheet tilted away from the viewer, as if a camera
+   looks down on it. js/surfaces.js types each question into the box,
+   sends it up into the chat and streams the answer; the newest lines
+   stay at the bottom, so the chat climbs as it grows. */
+.stage {
+  width: 100%;
+  perspective: 1100px; perspective-origin: 50% 0%;
+  overflow: hidden;
+  display: flex; justify-content: center;
+}
+.sheet {
+  position: relative;
+  width: 80%; height: 300px; margin-top: 44px;
+  display: flex; flex-direction: column;
+  border: 1px solid var(--rule-strong); border-radius: 6px;
+  background: var(--bg); color: var(--ink);
+  font: 400 13px/1.5 var(--mono);
+  transform: rotateX(22deg); transform-origin: 50% 0%;
+  box-shadow: 0 18px 30px -18px rgba(11, 11, 12, .25);
+}
+.sheet .k-dim { color: var(--muted); }
+.sheet .k-faint { color: var(--faint); }
+.sheet .k-sig { color: var(--signal); }
+.sheet .k-ok { color: var(--ok); }
+.sh-bar, .sh-compose { flex: none; display: flex; align-items: center; padding: 6px 10px; white-space: nowrap; overflow: hidden; }
+.sh-bar { border-bottom: 1px solid var(--rule); color: var(--muted); }
+.sh-compose { border-top: 1px solid var(--rule); }
+.sh-right { margin-left: auto; padding-left: 8px; }
+.sh-view {
+  flex: 1; overflow: hidden; padding: 0 10px;
+  display: flex; flex-direction: column; justify-content: flex-end;
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 22%, #000 85%, transparent);
+          mask-image: linear-gradient(to bottom, transparent, #000 22%, #000 85%, transparent);
+}
+.sh-view p { margin: 0 0 7px; }
+.chat-log { padding: 6px 0 2px; }
+.sh-input { white-space: pre; }
+
+/* The rig and the agent: text-mode animations (js/surfaces.js), 30
+   columns, the type scaled to the panel's width so a scene always fits. */
+.ascii-screen {
+  container-type: inline-size;
+  align-items: center; justify-content: center;
+  padding: 0 12px;
+}
+.ascii {
+  margin: 0;
+  font-family: var(--mono); font-weight: 400;
+  font-size: min(15px, calc((100cqi - 24px) / 18.4));
+  line-height: 1.25;
+  white-space: pre;
+  color: var(--ink);
+}
+.ascii .k-dim { color: var(--muted); }
+.ascii .k-faint { color: var(--faint); }
+.ascii .k-sig { color: var(--signal); }
+.ascii .k-ok { color: var(--ok); }
+.ascii .k-warn { color: var(--warn); }
+.ascii .k-b { font-weight: 600; }
+
+/* Coding agents: an opencode session, in opencode's dark theme. */
+.term-oc {
+  padding: 16px 20px;
+  background: #141517;
+  border: 1px solid #262626; border-radius: 6px;
+  box-shadow: 0 18px 30px -18px rgba(11, 11, 12, .35);
+}
+.term-oc .ascii { color: #eeeeee; font-size: min(14px, calc((100cqi - 64px) / 18.4)); }
+.ascii .oc-dim { color: #808080; }
+.ascii .oc-tool { color: #5c9cf5; }
+.ascii .oc-accent { color: #fab283; }
+.ascii .oc-add { color: #7fd88f; }
+.ascii .oc-del { color: #e06c75; }
+.ascii .oc-b { font-weight: 600; }
+
+/* Hugging Face: a small copy of the create page's picker (web/create.*),
+   in its colours: search, pick, and the memory it needs. */
+/* Hugging Face: a small copy of the create page's picker (web/create.*),
+   in its colours. Its search bar starts large in the middle of the stage
+   and slides to the top as soon as there is something typed, making room
+   for the results under it. The caret is drawn (.mc-caret), thick and
+   blinking, at the input's cursor (js/surfaces.js places it). */
+.stage-hf { align-items: flex-start; padding: 18px 24px 18px; perspective: none; }
+.mini-create {
+  --drop: 146px;
+  width: min(540px, 100%); font: 400 13px/1.4 var(--sans); color: var(--ink);
+  transform: translateY(var(--drop));
+  transition: transform .55s var(--ease);
+}
+.mini-create.is-up { transform: none; }
+@media (max-width: 860px) { .mini-create { --drop: 84px; } }
+.mc-search {
+  position: relative;
+  display: flex; align-items: center; gap: 14px;
+  height: 64px; padding: 0 20px;
+  background: var(--bg); border: 1.5px solid var(--rule-strong); border-radius: 12px;
+  box-shadow: 0 12px 32px -18px rgba(11, 11, 12, .3);
+  cursor: text;
+  transition: border-color .2s var(--ease), box-shadow .2s var(--ease);
+}
+.mc-search img { flex: none; width: 28px; height: 28px; }
+.mc-search:focus-within { border-color: var(--signal); box-shadow: 0 0 0 4px var(--signal-soft), 0 12px 32px -18px rgba(11, 11, 12, .3); }
+.mc-input {
+  flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; outline: 0; background: none;
+  font: 400 19px var(--mono); color: var(--ink);
+  caret-color: transparent;
+}
+.mc-input::placeholder { font-family: var(--sans); font-size: 17px; color: var(--faint); }
+.mc-caret {
+  position: absolute; top: 50%; left: 0;
+  width: 3px; height: 28px; margin-top: -14px; border-radius: 1px;
+  background: var(--signal);
+  pointer-events: none;
+  animation: mc-blink 1.05s steps(1) infinite;
+}
+.mc-caret[hidden] { display: none; }
+@keyframes mc-blink { 50% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .mc-caret { animation: none; } .mini-create { transition: none; } }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.mc-list {
+  margin: 4px 0 0; padding: 4px; list-style: none;
+  background: var(--bg); border: 1px solid var(--rule); border-radius: var(--r);
+  box-shadow: 0 10px 24px -12px rgba(11, 11, 12, .25);
+}
+.mc-list li { display: flex; align-items: center; gap: 10px; padding: 7px 8px; border-radius: 3px; cursor: pointer; }
+.mc-list li.on, .mc-list li[aria-selected="true"] { background: var(--signal-soft); }
+.mc-list .mc-badge.likely { color: var(--signal-ink); }
+.mc-list .mc-badge.original { color: var(--muted); }
+.mc-list .mc-badge.no { color: var(--faint); }
+.mc-list .mc-empty { color: var(--muted); cursor: default; }
+/* What a picked model needs, from the known-good list (web/hf/known-good.json:
+   the create page's tile figure, before chat memory), and the way on. */
+.mc-result { margin-top: 12px; padding: 16px; background: var(--bg); border: 1px solid var(--rule); border-radius: var(--r-lg); }
+.mc-result .mc-sub { margin-top: 4px; color: var(--muted); font-size: 12px; }
+.mc-result .mc-note { margin-top: 10px; font-size: 12.5px; color: var(--muted); }
+.mc-result .mc-note b { color: var(--ok); font-weight: 600; }
+.mc-go {
+  display: inline-flex; align-items: center; height: 34px; margin-top: 14px; padding: 0 14px;
+  border-radius: var(--r); background: var(--signal); color: var(--on-signal);
+  font-size: 13px; font-weight: 600; text-decoration: none;
+}
+.mc-go:hover { background: var(--signal-hover); color: var(--on-signal); }
+.mc-result .mc-warn b { color: var(--warn); }
+.mc-alt {
+  margin: 4px 4px 0 0; padding: 3px 10px; border: 1px solid var(--rule-strong); border-radius: 999px;
+  background: var(--bg); font: 500 12px var(--sans); color: var(--ink); cursor: pointer;
+}
+.mc-alt:hover { border-color: var(--signal); color: var(--signal-ink); }
+.mc-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 600; white-space: nowrap; }
+.mc-owner { color: var(--muted); font-weight: 400; }
+.mc-meta { margin-left: auto; color: var(--faint); font-size: 11px; white-space: nowrap; }
+.mc-badge { flex: none; font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; color: var(--ok); }
+.mc-reading { margin: 10px 2px 0; color: var(--muted); font-size: 12px; }
+.mc-box { margin-top: 12px; padding: 16px; background: var(--bg); border: 1px solid var(--rule); border-radius: var(--r-lg); }
+.mc-label { font: 500 10.5px/1 var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.mc-head { display: flex; align-items: baseline; justify-content: space-between; margin-top: 8px; }
+.mc-head b { font-weight: 600; font-size: 15px; }
+.mc-total { font-weight: 600; font-size: 13px; color: var(--muted); }
+.mc-num { font-size: 26px; letter-spacing: -0.02em; color: var(--ink); font-variant-numeric: tabular-nums; }
+.mc-track { display: flex; height: 10px; margin-top: 10px; border-radius: 3px; overflow: hidden; background: var(--surface); }
+.mc-track span { display: block; height: 100%; }
+.mini-create .seg-base { background: var(--ink); }
+.mini-create .seg-ctx { background: var(--signal); }
+.mini-create .seg-snap { background: #b48cf0; }
+.mini-create .seg-cache { background: #1f8a7a; }
+.mc-lines { margin: 12px 0 0; padding: 0; list-style: none; font-size: 12px; }
+.mc-lines li { display: flex; align-items: center; gap: 8px; padding: 2px 0; }
+.mc-lines i { flex: none; width: 8px; height: 8px; border-radius: 2px; }
+.mc-lines small { color: var(--faint); font-size: 11px; }
+.mc-lines span { margin-left: auto; font-variant-numeric: tabular-nums; }
+.mc-lines .mc-off { margin-top: 4px; padding-top: 6px; border-top: 1px dashed var(--rule-strong); color: var(--muted); }
+.mc-lines .mc-off i { border: 1px dashed var(--muted); }
+.mc-fit { margin-top: 12px; font-size: 12.5px; color: var(--muted); }
+.mc-fit b { color: var(--ok); font-weight: 600; }
+/* The breakdown card's entrance (js/surfaces.js play()): the card fades and
+   rises in; while the model is read its bar shimmers; then the lines open
+   under it (grid rows 0fr to 1fr, so the height animates), each segment
+   grows to its share one after another, and each line fades up in turn.
+   Only transform, opacity, width and grid rows move. */
+.mc-result { opacity: 0; transform: translateY(8px) scale(.985); transform-origin: 50% 0;
+  transition: opacity .45s var(--ease), transform .55s var(--ease); }
+.mc-result.is-shown { opacity: 1; transform: none; }
+.mc-result .mc-track span { width: 0; transition: width .9s cubic-bezier(.22, 1, .36, 1); }
+.mc-track.is-loading {
+  background: linear-gradient(90deg, var(--surface) 0%, var(--signal-soft) 40%, var(--surface) 80%) 0 0 / 250% 100%;
+  animation: mc-shimmer 1.3s linear infinite;
+}
+@keyframes mc-shimmer { from { background-position: 100% 0; } to { background-position: -150% 0; } }
+.mc-grow { display: grid; grid-template-rows: 0fr; transition: grid-template-rows .7s cubic-bezier(.22, 1, .36, 1); }
+.mc-grow.is-open { grid-template-rows: 1fr; }
+.mc-grow-in { min-height: 0; overflow: hidden; }
+.mc-grow-in .mc-lines li, .mc-grow-in > :not(.mc-lines) {
+  opacity: 0; transform: translateY(6px);
+  transition: opacity .45s var(--ease), transform .55s cubic-bezier(.22, 1, .36, 1);
+}
+.mc-grow-in .mc-lines li.is-in, .mc-grow-in > .is-in { opacity: 1; transform: none; }
+.mc-bad { color: var(--warn); font-weight: 600; }
+.mc-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; }
+.mc-foot .mc-fit, .mc-foot .mc-go { margin-top: 0; }
+.mc-foot .mc-go { flex: none; }
+@media (prefers-reduced-motion: reduce) {
+  .mc-result, .mc-result .mc-track span, .mc-grow, .mc-grow-in .mc-lines li, .mc-grow-in > :not(.mc-lines) { transition: none; }
+  .mc-track.is-loading { animation: none; }
+}
+
+.surface-link { font-size: var(--t-sm); font-weight: 600; color: var(--signal-ink); text-decoration: none; }
+.surface-link:hover { text-decoration: underline; }
+.surface-cmd {
+  display: block; align-self: stretch;
+  margin-top: auto;
+  padding: 9px 11px;
+  font: 400 12px/1.4 var(--mono);
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: var(--r);
+  overflow-wrap: anywhere;
+}
+/* One command per block, each after a faint prompt; a wrapped command
+   hangs under its first line. */
+.surface-cmd .cmd { display: block; padding-left: 2ch; text-indent: -2ch; }
+.surface-cmd .cmd::before { content: "$ "; color: var(--faint); }
+.surface-cmd .cmd + .cmd { margin-top: 6px; }
 
 /* Steps, proof points and the honesty callout, on the about page */
 .callout {
@@ -222,7 +563,7 @@ p { margin: 0; }
   border: 1px solid var(--ink); border-radius: 0 0 var(--r-lg) var(--r-lg);
   background: var(--rule); overflow: hidden;
 }
-.dframe { display: flex; flex-direction: column; min-width: 0; min-height: 380px; background: var(--bg); transition: opacity .25s var(--ease), filter .7s var(--ease); }
+.dframe { display: flex; flex-direction: column; min-width: 0; min-height: 310px; background: var(--bg); transition: opacity .25s var(--ease), filter .7s var(--ease); }
 .dframe.waiting { opacity: .25; }
 .dframe.closed { opacity: .35; filter: grayscale(1); }
 .dframe-bar { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--rule); font-size: var(--t-sm); font-weight: 600; }
@@ -240,6 +581,7 @@ p { margin: 0; }
 .demo-captions li { font-size: var(--t-sm); color: var(--faint); border-top: 2px solid var(--rule); padding-top: 10px; transition: color .4s var(--ease), border-color .4s var(--ease); }
 .demo-captions li::before { content: attr(data-n); display: block; font: 500 var(--t-xs)/1 var(--mono); margin-bottom: 8px; }
 .demo-captions li.now { color: var(--ink); border-top-color: var(--signal); }
+.demo-captions b { font-weight: 600; }
 .demo.static .demo-captions li { color: var(--ink-2); }
 
 /* --- Plain pages (about, privacy, terms, 404) --- */
@@ -286,6 +628,7 @@ p { margin: 0; }
 @media (max-width: 760px) {
   .site-header .wrap { gap: 16px; }
   .site-header nav { gap: 16px; }
+  .hero .actions { flex-direction: column; }
   .hero .btn { width: 100%; justify-content: center; }
   .demo-top { grid-template-columns: 1fr auto; }
   .demo-top .label { display: none; }

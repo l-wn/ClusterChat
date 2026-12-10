@@ -43,6 +43,7 @@ const PER_PERSON_GB = 8;
 // manifests load (or if they cannot).
 const SIZES = {
     'qwen3.8-27b': { '4096_4': 30.1, '4096_12': 31.2, '4096_24': 33, '4096_48': 36.5, '8192_4': 30.4, '8192_12': 31.5, '8192_24': 33.3, '8192_48': 36.8, '16384_4': 31, '16384_12': 32.1, '16384_24': 33.9, '16384_48': 37.4, '32768_4': 32.2, '32768_12': 33.3, '32768_24': 35.1, '32768_48': 38.6 },
+    'qwen4-35b-a3b': { '4096_4': 6.5, '4096_12': 7.1, '4096_24': 7.9, '4096_48': 9.7, '8192_4': 6.7, '8192_12': 7.4, '8192_24': 8.4, '8192_48': 10.5, '16384_4': 7.2, '16384_12': 8, '16384_24': 9.4, '16384_48': 12, '32768_4': 8.1, '32768_12': 9.4, '32768_24': 11.3, '32768_48': 15.2 },
     'qwen3.5-4b': { '4096_4': 6.1, '4096_12': 6.5, '4096_24': 7.1, '4096_48': 8.3, '8192_4': 6.3, '8192_12': 6.7, '8192_24': 7.2, '8192_48': 8.4, '16384_4': 6.6, '16384_12': 7, '16384_24': 7.6, '16384_48': 8.7, '32768_4': 7.2, '32768_12': 7.6, '32768_24': 8.2, '32768_48': 9.4 },
 };
 // GiB of chat memory (the KV cache) inside each model's smallest SIZES entry:
@@ -50,7 +51,7 @@ const SIZES = {
 // weights. The model's own figure is that entry less this, so the model tile
 // and the "Model weights" line show weights alone and the chat length line
 // carries all of the chat memory. Worked out with SIZES, by sizesOf().
-const CHAT0 = { 'qwen3.8-27b': 2.4, 'qwen3.5-4b': 0.9 };
+const CHAT0 = { 'qwen3.8-27b': 2.4, 'qwen4-35b-a3b': 1.1, 'qwen3.5-4b': 0.9 };
 const chat0 = (id) => CHAT0[id] ?? 0;
 
 // MoE models' expert figures, in GiB, by id: `cache`, what each person
@@ -58,7 +59,9 @@ const chat0 = (id) => CHAT0[id] ?? 0;
 // cache, the working memory and an end table: budget.js's `fixed`; the SIZES
 // above include one person's), and `off`, the experts kept in RAM or on disk
 // across the group. A dense model has no entry.
-const MOE = {};
+const MOE = {
+    'qwen4-35b-a3b': { cache: 2, off: 31.9, fixed0: 1, pieces: 1, auto: 2, minGb: 2 },
+};
 
 // What the signaling server says (/sources.json): which models may be brought
 // by link, and how many chats each computer keeps in memory in a new private
@@ -87,6 +90,7 @@ const cacheOf = (id) => {
 // entry here gets its name only.
 const BLURBS = {
     'qwen3.8-27b': { sub: 'Our strongest. Best for coding and agents.', tag: 'Recommended' },
+    'qwen4-35b-a3b': { sub: 'Sparse 35B MoE (3B active). Experts offload to disk or RAM.' },
     'qwen3.5-4b': { sub: 'Light and quick. One laptop can run it.' },
 };
 const CTX_WORDS = { 4096: 'Quick questions', 8192: 'Everyday chat', 16384: 'Long documents', 32768: 'Whole codebases' };
@@ -96,7 +100,7 @@ const CAPS = [
     { v: 2, name: '2', sub: 'chats' }, { v: 4, name: '4', sub: 'chats' }, { v: 8, name: '8', sub: 'chats' },
 ];
 
-// Every model offered: { id, name, sub, tag }. The two known ones until
+// Every model offered: { id, name, sub, tag }. The two hosted ones until
 // checkpoint.json says otherwise.
 let models = [
     { id: 'qwen3.8-27b', name: 'Qwen3.8-27B', ...BLURBS['qwen3.8-27b'] },
@@ -784,3 +788,11 @@ function create() {
 }
 $('create').addEventListener('click', create);
 $('createMini').addEventListener('click', create);
+
+// A model handed over from the landing page's picker (/create?model=owner/name):
+// put it in the box and check it, as picking it from the search here would.
+const handed = new URLSearchParams(location.search).get('model');
+if (handed) {
+    $('link').value = handed;
+    bring();
+}

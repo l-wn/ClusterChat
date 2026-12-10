@@ -31,13 +31,14 @@
 
   <main>
     <p class="eyebrow">About</p>
-    <h1>An AI chat your group runs together.</h1>
-    <p class="lede">ClusterChat runs a large open AI model, Qwen3.8 27B, on the graphics cards of the people using it. There's no data centre behind it. Everyone in a cluster lends part of their GPU, and together their browsers run one model that each of them can chat with.</p>
+    <h1>An AI chat your group — or your own machines — run together.</h1>
+    <p class="lede">ClusterChat runs open AI models — ready-to-run defaults or compatible Hugging Face repos — across the graphics cards of everyone connected. There's no data centre behind it. Cluster a group of friends, a team, or just your own desktop and laptop to run one model that each of you can chat with or point coding agents at.</p>
 
     <ul class="facts">
-      <li><strong>Everyone gets their own chat.</strong> Conversations are separate, and several can run at the same time.</li>
+      <li><strong>Straight from 🤗 Hugging Face.</strong> Start with a ready-to-run default like Qwen3.8-27B or Qwen3.5-4B, or search and paste any compatible Hugging Face repo — including Qwen 3/3.5/3.8/4 MoE models with RAM/disk offloading and Llama 3.x.</li>
+      <li><strong>Browser chat and coding agents.</strong> Everyone gets their own chat in a browser tab, or connects Claude Code, opencode and any OpenAI-compatible tool with one terminal command and shared KV prefix caching.</li>
       <li><strong>Nobody has to stay.</strong> There's no host. Each piece of the model can be held by more than one computer, so when someone leaves, the others carry on and pick up what they held.</li>
-      <li><strong>Nothing to install.</strong> It runs in a browser tab.</li>
+      <li><strong>Nothing to install.</strong> Open a link in a browser tab, or lend a GPU and bridge agents from a terminal with <code>npx clusterchat@latest</code>.</li>
     </ul>
 
     <h2>How it works</h2>
@@ -119,7 +120,7 @@
     <p>People come and go, so the cluster rearranges itself. A new computer starts with a few pieces and takes on more while it's idle, up to the limit its owner chose. You can also join just to chat, without lending anything.</p>
 
     <h2>Private clusters and the public demo</h2>
-    <p>A private cluster is for a group: friends, a lab, a club. Only people with its link can join, and only their computers run its chats. Start one from the <a href="/">home page</a> and share the link. Up to 64 people can join, and whoever starts it chooses how many replies can run at once.</p>
+    <p>A private cluster works for a group (friends, a lab, a club), a team running coding agents, or just your own 2+ machines (for example, lending your home desktop GPU and chatting or coding from a laptop anywhere). Only people with the link can join, and only their computers run its chats. Start one at <a href="/create">/create</a>, pick a ready-to-run model or bring one straight from Hugging Face, and bookmark the invite link to keep your cluster — reopening it later spins it back up with your saved chats intact. Up to 64 people can join, and whoever starts it chooses how many replies can run at once.</p>
     <p>The public demo is a cluster anyone can join. It's there to try ClusterChat, so don't send it anything personal.</p>
     <aside class="callout" aria-label="Privacy">
       <p class="callout-label">Privacy</p>
@@ -141,7 +142,7 @@
     <p>In a world where AI is dominated by large, private data centres, or really expensive GPUs, ClusterChat aims to bring control back and make private AI more affordable.</p>
     <ul>
       <li><strong>A more democratic AI.</strong> No company gatekeeps AI, deciding who can use what and how. The model is run by the people using it, the code is open source, and anybody can host their own private instance.</li>
-      <li><strong>A more accessible AI.</strong> It's free, with no account or subscription. A library, a friend group or a community can pool a few graphics cards and run their own model.</li>
+      <li><strong>A more accessible AI.</strong> It's free, with no account or subscription. A library, a friend group or a community can cluster a few graphics cards and run their own model.</li>
       <li><strong>Your own everyday hardware, put to use.</strong> It takes advantage of the GPUs that ordinary people, mostly gamers, already own. It puts those computers to work rather than relying on more data centres.</li>
       <li><strong>Your own data.</strong> No accounts, and no companies collecting your data to sell you more things. In a private cluster, only the people you invite could see anything you send.</li>
     </ul>
@@ -186,8 +187,11 @@
 
   <footer class="site-footer">
     <div class="wrap">
+      <a class="brand foot-brand" href="/" aria-label="ClusterChat home">
+        <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        ClusterChat <span class="foot-by">· by lwn</span>
+      </a>
       <nav aria-label="Footer">
-        <span>Open source, by lwn</span>
         <a href="https://github.com/l-wn/ClusterChat" rel="noopener">GitHub</a>
         <a href="/about">About</a>
         <a href="/privacy">Privacy</a>

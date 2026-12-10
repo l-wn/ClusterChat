@@ -29,33 +29,26 @@ const DOWNLOAD_MS = 2300;
 // Mia asks only after Ana has left.
 const PEOPLE = [
     {
+        // Still writing when she closes her laptop: it stops mid-line.
         name: "Ana's laptop", at: 300, range: [13, 19], lend: 3,
-        q: 'Write a short poem about LAN parties.', askAt: 5400, startAt: 6000, wordMs: 240,
-        a: 'Cables snake across the floor, / four towers humming by the door. / Pizza cooling, ' +
-           'screens aglow, / one more round before we go. / Dawn comes creeping through the blinds, / ' +
-           'still we play, and no one minds.',
+        q: 'Write a haiku about GPUs.', askAt: 5400, startAt: 6000, wordMs: 380,
+        a: 'Four fans hum as one / borrowed memory, shared light / the answer arrives',
     },
     {
         name: "Ben's gaming PC", at: 1500, range: [21, 32], lend: 12,
         grow: { at: 5200, to: [12, 32], ms: 4800 },
-        q: 'Plan a 3-day trip to Lisbon on a student budget.', askAt: 8200, startAt: 8800, wordMs: 190,
-        a: 'Day 1: Alfama and the castle. Wander the old streets, then watch the sunset from Miradouro da Senhora do Monte. ' +
-           'Day 2: Belém. Try the pastéis, see the monastery, and walk back along the river for free. ' +
-           'Day 3: LX Factory in the morning, then a cheap dinner in Bairro Alto.',
+        q: '3 days in Lisbon?', askAt: 8200, startAt: 8800, wordMs: 300,
+        a: 'Alfama and the castle, Belém for pastéis, then a train to Sintra.',
     },
     {
         name: 'Lab PC 3', at: 900, range: [0, 13], lend: 8,
-        q: 'Give me three causes of the First World War.', askAt: 4200, startAt: 4800, wordMs: 205,
-        a: 'First, alliances: an attack on one country pulled its partners in. Second, militarism: ' +
-           'the great powers had been racing to build armies and navies. Third, nationalism, which ' +
-           'the assassination of Archduke Franz Ferdinand in Sarajevo set alight.',
+        q: 'Three causes of WWI?', askAt: 4200, startAt: 4800, wordMs: 320,
+        a: 'Alliances pulled neighbours in, driven by arms races and nationalism.',
     },
     {
         name: "Mia's desktop", at: 2200, range: [6, 21], root: 20, lend: 10,
-        q: 'Explain recursion with a short example.', askAt: 11400, startAt: 12000, wordMs: 215,
-        a: 'Recursion is when a function solves a problem by calling itself on a smaller version of it. ' +
-           'To count down from 3: print 3, then count down from 2, then from 1. ' +
-           'It stops at 0. That stopping point is called the base case.',
+        q: 'Explain recursion briefly.', askAt: 11400, startAt: 12000, wordMs: 300,
+        a: 'A function that calls itself on a smaller piece until it hits a base case.',
     },
 ];
 for (const p of PEOPLE) {
@@ -219,7 +212,7 @@ function startDemo(root) {
             if (k !== fr.shown) { fr.shown = k; fr.text.data = p.words.slice(0, k).join(' '); }
             const done = t >= p.endAt && !closed;
             fr.caret.hidden = done || closed || t < p.startAt;
-            setText(fr.meta, closed ? 'Laptop closed.' : done ? `via ${lending} GPUs · ${Math.round(1000 / p.wordMs)} words/s`
+            setText(fr.meta, closed ? '' : done ? `via ${lending} GPUs · ${Math.round(1000 / p.wordMs)} words/s`
                 : t >= p.startAt ? 'Writing…' : '');
         });
 
@@ -443,7 +436,7 @@ function startNetwork(canvas) {
 
 // --- The headline: three words fly in, snap together and light up ---
 //
-// "Bring.", "Share." and "Chat." arrive from the left, from below and
+// "Open-source", "distributed" and "inference" arrive from the left, from below and
 // from the right, stop just apart, then snap together with a little
 // overshoot. Sparks flash at the two joins and a violet pulse runs through
 // the words, as a message runs through a cluster. Then the subline and the
@@ -500,10 +493,10 @@ function introTitle(hero) {
     ], { duration: 1100, delay: meet + 160 + i * 210, easing: 'ease-in-out' }));
 
     // Then the rest of the hero.
-    const rest = [hero.querySelector('.lede'), hero.querySelector('.actions'), hero.querySelector('.gpucheck')].filter(Boolean);
+    const rest = [hero.querySelector('.lede'), hero.querySelector('.hero-caps'), hero.querySelector('.actions'), hero.querySelector('.gpucheck')].filter(Boolean);
     rest.forEach((el, i) => el.animate([
         { opacity: 0, transform: 'translate(0, 10px)' }, { opacity: 1, transform: 'translate(0, 0)' },
-    ], { duration: 1100, delay: meet + 200 + i * 260, easing: glide, fill: 'both' }));
+    ], { duration: 1100, delay: meet + 200 + i * 180, easing: glide, fill: 'both' }));
 }
 
 async function checkGpu(line) {

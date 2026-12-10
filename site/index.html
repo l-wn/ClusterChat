@@ -3,13 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>ClusterChat · Bring. Share. Chat.</title>
-  <meta name="description" content="Your own AI, on your own computers. Cluster the graphics cards your group already has to run large open models in the browser. Everyone gets their own chat." />
+  <title>ClusterChat · Open-source distributed inference</title>
+  <meta name="description" content="Cluster the graphics cards you already have in your group, team, or own machines. Chat in a browser or point coding agents straight at Hugging Face models." />
   <meta name="theme-color" content="#ffffff" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="ClusterChat" />
-  <meta property="og:title" content="ClusterChat · Bring. Share. Chat." />
-  <meta property="og:description" content="Your own AI, on your own computers. Cluster the graphics cards your group already has to run large open models in the browser. Everyone gets their own chat." />
+  <meta property="og:title" content="ClusterChat · Open-source distributed inference" />
+  <meta property="og:description" content="Cluster the graphics cards you already have in your group, team, or own machines. Chat in a browser or point coding agents straight at Hugging Face models." />
   <meta property="og:url" content="https://clusterchat.io/" />
   <meta property="og:image" content="https://clusterchat.io/icon-512.png" />
   <link rel="canonical" href="https://clusterchat.io/" />
@@ -20,8 +20,9 @@
   <link rel="manifest" href="site.webmanifest" />
   <link rel="preload" href="fonts/instrument-sans.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="stylesheet" href="tokens.css" />
-  <link rel="stylesheet" href="site.css?v=star" />
+  <link rel="stylesheet" href="site.css?v=signoff10" />
   <script src="js/landing.js" defer></script>
+  <script src="js/surfaces.js" defer></script>
   <script src="/js/stars.js" defer></script>
 </head>
 <body class="landing">
@@ -51,8 +52,13 @@
       <div class="wrap">
         <!-- js/landing.js flies the three words in and snaps them together.
              Without JavaScript, or with reduced motion, it is plain text. -->
-        <h1 id="hero-h" class="hero-title"><span class="hw">Bring.</span><span class="hj" aria-hidden="true"></span> <span class="hw">Share.</span><span class="hj" aria-hidden="true"></span> <span class="hw">Chat.</span></h1>
-        <p class="lede"><span class="lede-line">Everyone brings a graphics card. Everyone gets their own&nbsp;AI&nbsp;chat.</span> Your group is the data center.</p>
+        <h1 id="hero-h" class="hero-title"><span class="hw">Open-source</span><span class="hj" aria-hidden="true"></span> <span class="hw">distributed</span><span class="hj" aria-hidden="true"></span> <span class="hw">inference</span></h1>
+        <p class="lede">ClusterChat connects your GPUs with anyone you invite<br /> to run models none of you could run&nbsp;alone.</p>
+        <ul class="hero-caps" aria-label="Highlights">
+          <li><img src="hf-logo.svg" alt="" width="18" height="18" /><span>Hugging Face models</span></li>
+          <li><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5 6 8l-3.5 3.5M7.5 11.5h6"/></svg><span>Coding agents</span></li>
+          <li><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M1.5 5.5h13"/></svg><span>Browser or CLI</span></li>
+        </ul>
         <div class="actions">
           <a class="btn btn-primary" href="/create">Start a private cluster</a>
           <a class="btn" href="/chat">Try the public demo</a>
@@ -69,7 +75,6 @@
     <section class="demo-section" id="how" aria-labelledby="demo-h">
       <div class="wrap">
         <div class="demo-head">
-          <p class="eyebrow">How it works</p>
           <h2 id="demo-h">Four computers run one model none of them could run alone.</h2>
         </div>
         <figure class="demo" id="demo">
@@ -82,30 +87,124 @@
           <div class="demo-frames" id="demoFrames" aria-hidden="true"></div>
           <figcaption>
             <ol class="demo-captions" id="demoCaptions">
-              <li data-n="01">Four people open the same link and each lend a different amount. Their pieces come together into the whole model.</li>
-              <li data-n="02">They ask whenever they like, each in their own chat. Meanwhile Ben's gaming PC takes on more pieces while it's idle.</li>
-              <li data-n="03">Ana started the cluster. She closes her laptop in the middle of her reply.</li>
-              <li data-n="04">Her pieces were already held by others, so the other chats keep going, and Mia starts a new one.</li>
+              <li data-n="01"><b>Cluster GPUs.</b> Four computers open the link and assemble one model.</li>
+              <li data-n="02"><b>Chat in parallel.</b> Each gets their own chat while idle GPUs back up extra pieces.</li>
+              <li data-n="03"><b>A peer drops.</b> Ana closes her laptop mid-reply.</li>
+              <li data-n="04"><b>Nothing breaks.</b> Others already hold her pieces, so every other chat keeps running.</li>
             </ol>
           </figcaption>
         </figure>
       </div>
     </section>
 
-    <section class="oss" aria-labelledby="oss-h">
+    <!-- The four ways in: a browser tab, a headless rig, coding agents and
+         Hugging Face. A list on the left picks which one the stage on the
+         right shows (tabs). The browser is a tilted sheet where questions are
+         typed and answered; the rig and the agent are text-mode animations; Hugging
+         Face is a small copy of the create page's model picker.
+         js/surfaces.js switches the tabs, cycles them until someone picks
+         one, and runs only the animation in view. -->
+    <section class="surfaces" aria-labelledby="surfaces-h">
       <div class="wrap">
-        <p class="eyebrow">Open source</p>
-        <h2 id="oss-h">Free, open and built in the open.</h2>
-        <p class="oss-line">If you'd like more groups to run their own AI, a star on GitHub helps them find it.</p>
-        <a class="btn btn-primary star-cta" href="https://github.com/l-wn/ClusterChat" rel="noopener"><svg class="gh" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>Star ClusterChat on GitHub</a>
+        <div class="surfaces-head">
+          <h2 id="surfaces-h">Your models, your tools, your hardware.</h2>
+          <p class="surfaces-sub">Every cluster is private by invite: only people you invite run your&nbsp;chats.</p>
+        </div>
+        <div class="surface-switch">
+          <div class="surface-list" role="tablist" aria-label="Ways to use a cluster" aria-orientation="vertical">
+            <div class="surface-item is-active">
+              <h3><button class="surface-tab" type="button" role="tab" id="st-0" aria-selected="true" aria-controls="sp-0">Browser chat</button></h3>
+              <div class="surface-detail"><div>
+                <p>Chat and lend your GPU from a tab. Nothing to install in Chrome, Edge or Safari&nbsp;26.</p>
+                <div class="surface-more"><a class="surface-link" href="/chat">Try the public demo <span aria-hidden="true">→</span></a></div>
+              </div></div>
+            </div>
+            <div class="surface-item">
+              <h3><button class="surface-tab" type="button" role="tab" id="st-1" aria-selected="false" aria-controls="sp-1" tabindex="-1">Headless GPUs</button></h3>
+              <div class="surface-detail"><div>
+                <p>Lend a GPU from any machine you can SSH into. No screen or browser&nbsp;needed.</p>
+                <div class="surface-more"><code class="surface-cmd"><span class="cmd">npx clusterchat@latest connect '&lt;invite link&gt;'</span></code></div>
+              </div></div>
+            </div>
+            <div class="surface-item">
+              <h3><button class="surface-tab" type="button" role="tab" id="st-2" aria-selected="false" aria-controls="sp-2" tabindex="-1">Coding agents</button></h3>
+              <div class="surface-detail"><div>
+                <p>Claude Code, opencode, or anything that speaks the OpenAI or Anthropic API, with a KV prefix cache the whole team&nbsp;shares.</p>
+                <div class="surface-more"><code class="surface-cmd"><span class="cmd">npx clusterchat@latest connect '&lt;invite link&gt;'</span><span class="cmd">npx clusterchat@latest claude</span></code></div>
+              </div></div>
+            </div>
+            <div class="surface-item">
+              <h3><button class="surface-tab" type="button" role="tab" id="st-3" aria-selected="false" aria-controls="sp-3" tabindex="-1">Hugging Face models</button></h3>
+              <div class="surface-detail"><div>
+                <p>Search or paste a repo and see what it needs before anyone joins. MoE experts wait in RAM or on disk, so a 35B MoE fits one 8&nbsp;GB&nbsp;card.</p>
+                <div class="surface-more"><a class="surface-link" href="/create">Start a private cluster <span aria-hidden="true">→</span></a></div>
+              </div></div>
+            </div>
+          </div>
+          <div class="surface-stage">
+            <div role="tabpanel" id="sp-0" aria-labelledby="st-0" class="surface-screen"><div class="stage" aria-hidden="true">
+              <div class="sheet sheet-browser">
+                <div class="sh-bar"><span class="k-faint">● ● ●</span>&nbsp;&nbsp;clusterchat.io/chat</div>
+                <div class="sh-view"><div class="chat-log">
+                  <p><span class="k-dim">you</span> What is KV caching?</p>
+                  <p><span class="k-sig">ai</span>&nbsp; It keeps past tokens' keys and values, so each new token only computes itself.</p>
+                  <p><span class="k-dim">you</span> Write a haiku about GPUs.</p>
+                  <p><span class="k-sig">ai</span>&nbsp; Four fans hum as one / borrowed memory, shared light / the answer arrives</p>
+                  <p><span class="k-dim">you</span> Plan three days in Lisbon.</p>
+                  <p><span class="k-sig">ai</span>&nbsp; Day 1: Alfama and the castle. Day 2: Belém and pastéis. Day 3: a train to Sintra.</p>
+                </div></div>
+                <div class="sh-compose"><span class="sh-input"><span class="k-faint">Message…</span></span><span class="sh-right k-dim">lending 8 GB</span></div>
+              </div>
+            </div></div>
+            <div role="tabpanel" id="sp-1" aria-labelledby="st-1" hidden class="surface-screen ascii-screen"><pre class="ascii" data-scene="terminal" aria-hidden="true"></pre></div>
+            <div role="tabpanel" id="sp-2" aria-labelledby="st-2" hidden class="surface-screen ascii-screen"><div class="term-oc"><pre class="ascii" data-scene="opencode" aria-hidden="true"></pre></div></div>
+            <div role="tabpanel" id="sp-3" aria-labelledby="st-3" hidden class="surface-screen"><div class="stage stage-hf">
+              <div class="mini-create is-up">
+                <label class="mc-search"><img src="hf-logo.svg" alt="" width="28" height="28" /><span class="visually-hidden">Search Hugging Face models</span><input class="mc-input" type="text" value="Qwen/Qwen4-35B-A3B" placeholder="Search, or paste a link: Qwen3-30B…" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="false" aria-controls="mcList" aria-autocomplete="list" /><span class="mc-caret" aria-hidden="true" hidden></span></label>
+                <ul class="mc-list" id="mcList" role="listbox" aria-label="Models" hidden>
+                  <li><span class="mc-name"><span class="mc-owner">Qwen/</span>Qwen4-35B-A3B</span><span class="mc-meta">35B · 3B active · 5.4 GB</span><span class="mc-badge">Runs</span></li>
+                  <li><span class="mc-name"><span class="mc-owner">Qwen/</span>Qwen3-32B</span><span class="mc-meta">32B · 32.4 GB</span><span class="mc-badge">Runs</span></li>
+                  <li><span class="mc-name"><span class="mc-owner">Qwen/</span>Qwen3.5-27B</span><span class="mc-meta">27B · 27.7 GB</span><span class="mc-badge">Runs</span></li>
+                </ul>
+                <p class="mc-reading" hidden>Reading Qwen/Qwen4-35B-A3B from HuggingFace…</p>
+                <div class="mc-result" hidden></div>
+                <div class="mc-box" aria-hidden="true">
+                  <p class="mc-label">Graphics card memory your group needs</p>
+                  <div class="mc-head"><b>Qwen4-35B-A3B</b><span class="mc-total"><span class="mc-num">8.0</span> GB</span></div>
+                  <div class="mc-track"><span class="seg-base" style="width:42.5%"></span><span class="seg-ctx" style="width:22.5%"></span><span class="seg-snap" style="width:10%"></span><span class="seg-cache" style="width:25%"></span></div>
+                  <ul class="mc-lines">
+                    <li><i class="seg-base"></i>Model weights<span>3.4 GB</span></li>
+                    <li><i class="seg-ctx"></i>Chat length <small>16K</small><span>+ 1.8 GB</span></li>
+                    <li><i class="seg-snap"></i>Shared prefixes <small>12</small><span>+ 0.8 GB</span></li>
+                    <li><i class="seg-cache"></i>Expert cache and working memory <small>each person</small><span>+ 2.0 GB</span></li>
+                    <li class="mc-off"><i></i>Experts, in RAM or on disk <small>not on graphics cards</small><span>31.9 GB</span></li>
+                  </ul>
+                  <p class="mc-fit"><b>One 8 GB card covers it.</b> The experts wait in RAM or on&nbsp;disk.</p>
+                </div>
+              </div>
+            </div></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- A quiet sign-off above the footer: no band, one quiet link. -->
+    <section class="signoff" aria-labelledby="signoff-h">
+      <div class="wrap">
+        <h2 id="signoff-h">Run a bigger model tonight.</h2>
+        <p>Free and open source (AGPL-3.0).</p>
+        <p class="signoff-go"><a class="surface-link" href="/create">Start a private cluster <span aria-hidden="true">→</span></a></p>
       </div>
     </section>
   </main>
 
   <footer class="site-footer">
     <div class="wrap">
+      <a class="brand foot-brand" href="/" aria-label="ClusterChat home">
+        <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        ClusterChat <span class="foot-by">· by lwn</span>
+      </a>
       <nav aria-label="Footer">
-        <span>Open source, by lwn</span>
         <a href="https://github.com/l-wn/ClusterChat" rel="noopener">GitHub</a>
         <a href="/about">About</a>
         <a href="/privacy">Privacy</a>
