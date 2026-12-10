@@ -2233,11 +2233,9 @@ let demoCardEl = null;
 function demoCard() {
     const card = document.createElement('section');
     // Frameless and centred in the empty transcript, like the example
-    // prompts it replaces: an eyebrow with a status dot, a heading, one line
-    // of why, and one action.
+    // prompts it replaces: a heading, one line of why, and one action.
     card.className = 'demo-empty';
-    card.innerHTML = `<p class="demo-eyebrow"><i class="demo-dot" aria-hidden="true"></i><span></span></p>
-        <h2></h2><p class="demo-why"></p>
+    card.innerHTML = `<h2></h2><p class="demo-why"></p>
         <div class="demo-cli" hidden><code></code><button type="button" class="demo-copy">Copy</button></div>
         <div class="demo-actions"><button type="button" class="primary demo-lend"></button></div>
         <p class="demo-legal" hidden>Lending reloads this tab; your chats stay saved. By lending you confirm you are 18 or over and agree to the <a href="/terms" target="_blank" rel="noopener">terms</a>.</p>`;
@@ -2349,9 +2347,6 @@ function syncDemoCard(net, cov) {
         const el = demoCardEl.querySelector(sel);
         if (el.textContent !== text) el.textContent = text;
     };
-    const partly = cov.covered > 0;
-    demoCardEl.dataset.state = partly ? 'loading' : 'standby';
-    setText('.demo-eyebrow span', `${partly ? 'Loading' : 'Standby'} · ${running.model.split('/').pop()}`);
     setText('h2', copy.h);
     setText('.demo-why', copy.p);
     demoCardEl.querySelector('.demo-cli').hidden = !copy.cli;
