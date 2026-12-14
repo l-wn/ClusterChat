@@ -15,7 +15,7 @@ and index_topk 4, so the 24-token prompt runs past both; mHC with 4 streams;
 
 Weights are written as the release stores them: FP8 e4m3 dense with an e8m0
 scale per 32x32 block, packed e2m1 experts with an e8m0 scale per 32, fp8
-Engram tables, bf16 embed/head/norms, f32 hc/sinks/bias/ratio-2 compressor.
+Engram tables, bf16 embed/head/norms/compressor, f32 hc/sinks/bias.
 Its config.json carries the release's key set (the real text_config with
 tiny values) and quantization_config, so the online converter (M2) ingests it
 exactly as it would the real repo.
@@ -36,6 +36,7 @@ until every boundary clears a margin (see MIN_* below).
 import argparse
 import json
 import os
+import glob
 import re
 import subprocess
 import sys
@@ -49,7 +50,7 @@ from dsv41_ref import (DeepseekV41Ref, Weights, build_compressed_token_map, engr
                        quantize_fp4, quantize_fp8)
 from dump_tiny_moe_oracle import DECODE_STEPS, PROMPT, make_tokenizer
 
-SEED = 36      # the first seed (searching from 1) that clears every margin
+SEED = 38      # the first seed (searching from 1) that clears every margin
 SLUG = "tiny-dsv41"
 REAL_CONFIG = "docs/dsv41-config.json"
 # The engine's int8 KV and f16 hops drift scores by well under 1e-3 at this
@@ -182,9 +183,40 @@ FP8_DENSE = ("attn.wq_a.weight", "attn.wq_b.weight", "attn.wkv.weight", "attn.wo
 F32 = ("_fn", "_base", "_scale", "attn_sink", "gate.bias", "gate.bias_vl")
 
 
+def shard_of(name, cfg):
+    """The release's shard grouping: embed, one shard per layer (dense and every
+    expert together), head + norm, then one shard per Engram table. Within a
+    shard safetensors orders by dtype (F32, BF16, E8M0, E4M3, I8), then by name,
+    which puts every expert scale before every expert weight, in string order."""
+    n = cfg["text_config"]["num_hidden_layers"]
+    eng = cfg["text_config"]["engram_layer_ids"]
+    m = re.match(r"layers\.(\d+)\.", name)
+    if name.startswith("embed."):
+        return 0
+    if m and ".engram.embed." in name:
+        return n + 2 + eng.index(int(m.group(1)))
+    if m:
+        return 1 + int(m.group(1))
+    return n + 1
+
+
+def write_shards(stored, src, cfg):
+    groups = {}
+    for name, t in stored.items():
+        groups.setdefault(shard_of(name, cfg), {})[name] = t
+    total = max(groups) + 1
+    weight_map = {}
+    for i in range(total):
+        f = f"model-{i + 1:05d}-of-{total:05d}.safetensors"
+        save_file(groups.get(i, {}), f"{src}/{f}", metadata={"format": "pt"})
+        weight_map.update({k: f for k in groups.get(i, {})})
+    json.dump({"metadata": {}, "weight_map": dict(sorted(weight_map.items()))},
+              open(f"{src}/model.safetensors.index.json", "w"), indent=2)
+
+
+
 def stored_as(name, cfg):
     """The release's storage for a tensor name (read off its safetensors headers)."""
-    t = cfg["text_config"]
     if name.endswith("engram.embed.weight"):
         return "fp8rows"
     if ".experts." in name:
@@ -193,10 +225,7 @@ def stored_as(name, cfg):
         return "fp8"
     if name.endswith(F32):
         return "f32"
-    m = re.match(r"layers\.(\d+)\.attn\.compressor\.(wkv|wgate)\.weight$", name)
-    if m:   # ratio-2 compressors pool in f32; the ratio-1 projection stays bf16
-        return "f32" if t["compress_ratios"][int(m.group(1))] > 1 else "bf16"
-    return "bf16"   # norms, embed, head, router, indexer wk / weights_proj, engram q/k weights
+    return "bf16"   # norms, embed, head, router, compressor, indexer wk / weights_proj, engram q/k
 
 
 def to_release(w, cfg):
@@ -252,7 +281,9 @@ def main():
     os.makedirs(src, exist_ok=True)
     os.makedirs(oracle, exist_ok=True)
     print(f"seed {seed}: writing {src}/ and {oracle}/")
-    save_file(stored, f"{src}/model.safetensors", metadata={"format": "pt"})
+    for old in glob.glob(f"{src}/model*.safetensors*"):
+        os.remove(old)
+    write_shards(stored, src, cfg)
     json.dump(cfg, open(f"{src}/config.json", "w"), indent=2)
     tok.save_pretrained(src)
 

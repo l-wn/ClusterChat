@@ -143,7 +143,10 @@ def main():
     full = prompt + gen
 
     model = m.Transformer(model_args(m.ModelArgs, t, len(full) + 8), tok)
-    sd = load_file(os.path.join(ckpt, "model.safetensors"))
+    index = json.load(open(os.path.join(ckpt, "model.safetensors.index.json")))["weight_map"]
+    sd = {}
+    for f in sorted(set(index.values())):
+        sd.update(load_file(os.path.join(ckpt, f)))
     for name in list(sd):      # what convert.py does for this stack
         if name.endswith("gate.bias_vl"):
             del sd[name]

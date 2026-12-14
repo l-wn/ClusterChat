@@ -46,7 +46,7 @@ export const BYTES = Object.assign(Object.create(null), { F32: 4, F16: 2, BF16: 
 
 // Standard safetensors element byte widths for header byte-length consistency validation.
 const DTYPE_BYTES = Object.assign(Object.create(null), {
-    F64: 8, F32: 4, F16: 2, BF16: 2, F8_E4M3: 1, F8_E5M2: 1,
+    F64: 8, F32: 4, F16: 2, BF16: 2, F8_E4M3: 1, F8_E5M2: 1, F8_E8M0: 1,
     I64: 8, U64: 8, I32: 4, U32: 4, I16: 2, U16: 2, I8: 1, U8: 1, BOOL: 1,
 });
 
@@ -143,9 +143,31 @@ export async function readHeader(repo, path, { maxBytes = HEADER_MAX, budget = n
 export const normalize = (key) => key.startsWith('model.language_model.')
     ? 'model.' + key.slice('model.language_model.'.length) : key;
 
+// DeepSeek V4.1's block-scaled FP8 (quantization_config fmt e4m3, scale_fmt
+// ue8m0, weight_block_size [32, 32]): a weight `<m>.weight` F8_E4M3 [out, in]
+// has a companion `<m>.scale` F8_E8M0 [out/32, in/32], one power of two per
+// 32x32 block. Both widen to f32 exactly.
+export const FP8_BLOCK = 32;
+export const scaleKeyOf = (key) => (key.endsWith('.weight') ? `${key.slice(0, -'.weight'.length)}.scale` : null);
+
+// e4m3fn: sign, 4 exponent bits (bias 7), 3 mantissa bits; no infinities,
+// 0x7f / 0xff are NaN.
+export const E4M3 = (() => {
+    const t = new Float32Array(256);
+    for (let b = 0; b < 256; b++) {
+        const e = (b >> 3) & 15, m = b & 7;
+        const v = (b & 0x7f) === 0x7f ? NaN : e === 0 ? m / 8 * 2 ** -6 : (1 + m / 8) * 2 ** (e - 7);
+        t[b] = b & 0x80 ? -v : v;
+    }
+    return t;
+})();
+// e8m0: a bare biased exponent; 0xff is NaN.
+export const e8m0 = (b) => (b === 255 ? NaN : 2 ** (b - 127));
+
 export class Shards {
     #pinRefs = new Map();
     #pinPending = new Map();
+    #scales = new Map();
 
     constructor(repo, tensors) {
         this.repo = repo;
@@ -369,8 +391,58 @@ export class Shards {
 
     // Rows [r0, r0 + n) of a tensor viewed as [rows, width], as f32.
     async rows(key, r0, n, width, opts) {
+        if (this.info(key).dtype === 'F8_E4M3') return this.#fp8Rows(key, r0, n, width, opts);
         const { raw, dtype } = await this.rawRows(key, r0, n, width, opts);
         return decode(raw, dtype);
+    }
+
+    // A block-scaled FP8 weight's rows, dequantized. Its scale tensor is read
+    // whole once (a 32x32 block per byte: 150 KB for the largest) and kept.
+    async #fp8Rows(key, r0, n, width, { signal = null } = {}) {
+        const t = this.info(key);
+        const sk = scaleKeyOf(key);
+        const st = sk && this.tensors.get(sk);
+        const [out, K] = t.shape;
+        if (!st || st.dtype !== 'F8_E8M0' || t.shape.length !== 2 || st.shape.length !== 2
+            || st.shape[0] !== Math.ceil(out / FP8_BLOCK) || st.shape[1] !== Math.ceil(K / FP8_BLOCK)) {
+            throw Object.assign(new Error(`${key}: F8_E4M3 [${t.shape}] needs an F8_E8M0 ${sk ?? '<m>.scale'} of ` +
+                `one scale per ${FP8_BLOCK}x${FP8_BLOCK} block`), { permanent: true });
+        }
+        if (width !== K) throw Object.assign(new Error(`${key}: FP8 rows are read whole (width ${width}, K ${K})`), { permanent: true });
+        if (r0 < 0 || n < 0 || r0 + n > out) throw Object.assign(new Error(`${key}: rows ${r0}..${r0 + n} past ${out}`), { permanent: true });
+        let scales = this.#scales.get(sk);
+        if (!scales) {
+            scales = this.#fetch(st, 0, st.bytes);
+            this.#scales.set(sk, scales);
+            scales.catch(() => { if (this.#scales.get(sk) === scales) this.#scales.delete(sk); });
+        }
+        const held = this.pinned.get(key);
+        const [raw, sc] = await Promise.all([
+            held ? held.subarray(r0 * K, (r0 + n) * K) : this.#fetch(t, r0 * K, n * K, { signal }), scales]);
+        const sw = st.shape[1];
+        const a = new Float32Array(n * K);
+        for (let i = 0; i < n; i++) {
+            const srow = Math.floor((r0 + i) / FP8_BLOCK) * sw;
+            for (let b = 0; b < sw; b++) {
+                const s = e8m0(sc[srow + b]);
+                const lo = b * FP8_BLOCK, hi = Math.min(K, lo + FP8_BLOCK);
+                for (let k = lo; k < hi; k++) a[i * K + k] = E4M3[raw[i * K + k]] * s;
+            }
+        }
+        for (let i = 0; i < a.length; i++) {
+            if (Number.isNaN(a[i])) throw Object.assign(new Error(`${key}: NaN in an FP8 weight or its scale`), { permanent: true });
+        }
+        return a;
+    }
+
+    // One range request for bytes [from, to) of a shard, unsplit: the expert
+    // coalescer (convert.js) has already sized it.
+    async span(path, from, to, { signal = null } = {}) {
+        if (signal?.aborted) throw abortedError(signal);
+        const buf = await this.repo.range(path, from, to - 1, ...(signal ? [{ signal }] : []));
+        if (buf.byteLength !== to - from) throw new Error(`${path}: asked for ${to - from} bytes at ${from}, got ${buf.byteLength}`);
+        this.read += to - from;
+        return buf;
     }
 }
 

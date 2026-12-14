@@ -9,6 +9,7 @@
 // reused for later ranges of the same file until the CDN refuses it.
 
 import { chatFormat } from './ingest.js';
+import { isDsv41, quantProblem } from './dsv41.js';
 import { assertSafeRepoPath, abortedError } from './safetensors.js';
 import { readPreTokenizer } from '../model/pretokenizer.js';
 
@@ -417,7 +418,11 @@ export const strippedName = (id) => {
 // the name without its format suffix is the last resort; the caller checks
 // that a candidate exists.
 export function reupload({ id, files = [], tags = [], library = null, config = null }) {
-    const quant = [config, config?.text_config].some((c) => c && (c.quantization_config || c.quantization));
+    // A format the converter reads natively is the original, not a copy
+    // (DeepSeek V4.1 is published only as FP8 + MXFP4).
+    const native = config && isDsv41(config.text_config?.model_type ?? config.model_type)
+        && !quantProblem(config.quantization_config);
+    const quant = !native && [config, config?.text_config].some((c) => c && (c.quantization_config || c.quantization));
     const why = !hasSafetensors(files)
         ? (files.some((f) => f.endsWith('.gguf')) ? 'it holds only GGUF weights' : 'it holds no safetensors weights')
         : quant ? 'its weights are already quantized'

@@ -29,6 +29,7 @@ export const FAMILIES = [
     { name: 'Qwen2 / 2.5', types: ['qwen2'] },
     { name: 'Llama', types: ['llama'] },
     { name: 'Qwen 4', types: ['qwen4_moe', 'qwen4_moe_text', 'qwen4_exp', 'qwen4_exp_text'] },
+    { name: 'DeepSeek V4.1', types: ['deepseek_v41', 'deepseek_v41_text'] },
 ];
 export const familyOf = (type) => FAMILIES.find((f) => f.types.includes(type))?.name ?? null;
 

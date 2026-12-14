@@ -3,6 +3,12 @@
 //
 //   node tools/hf.test.mjs
 //   node tools/hf.test.mjs --golden     rewrite tools/fixtures/hf-golden.json (needs .venv)
+//   node tools/hf.test.mjs --golden deepseek-v41    rewrite one fixture's entries
+//
+// DeepSeek V4.1 is the exception: tools/convert_hf.py does not convert it
+// (each peer converts its own slice online). Its golden hashes are the JS
+// converter's own output, recorded only once tools/dsv41_convert_check.py has
+// checked every tensor of it against the Python reference.
 //
 // The claim under test is that a peer converting a checkpoint for itself
 // holds exactly the bytes tools/convert_hf.py would have written. So the
@@ -29,7 +35,10 @@ import { headline, suggest, notChat, formatOf, paramsLabel, badge, matchKnown, c
 import { diskCache } from '../cli/hf-cache.js';
 import { evictions } from '../web/hf/cache-policy.js';
 import { opfsCache } from '../web/hf/opfs-cache.js';
-import { quantizeQ8, fileBytes } from '../web/hf/convert.js';
+import { quantizeQ8, fileBytes, planSpans, SPAN_MAX, WINDOW_BYTES } from '../web/hf/convert.js';
+import { E4M3, e8m0 } from '../web/hf/safetensors.js';
+import { engramPrimes, engramOffsets, engramMultipliers } from '../web/engram-params.js';
+import { familyOf } from '../web/hf/verdict.js';
 import { describe, reasons } from '../web/hf/ingest.js';
 import { checkConfig, withDefaults } from '../web/hf/config.js';
 import { loadManifest, loadFile, loadFileInto } from '../web/model/loader.js';
@@ -53,20 +62,29 @@ const canon = (manifest) => {
 };
 
 const GOLDEN = new URL('./fixtures/hf-golden.json', import.meta.url).pathname;
-const DTYPES = (name) => /moe|next|qwen4/.test(name) ? ['q8', 'f32'] : ['q8', 'f32', 'f16'];
+const DTYPES = (name) => /moe|next|qwen4|deepseek/.test(name) ? ['q8', 'f32'] : ['q8', 'f32', 'f16'];
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-hf-'));
 const fixtures = buildFixtures(path.join(tmp, 'hf'));
 
 const GOLDEN_PY = process.env.PYTHON ?? (fs.existsSync('.venv-qwen4/bin/python') ? '.venv-qwen4/bin/python' : '.venv/bin/python');
 if (process.argv.includes('--golden')) {
-    const golden = {};
+    const one = process.argv[process.argv.indexOf('--golden') + 1];
+    const only = Object.hasOwn(fixtures, one ?? '') ? one : null;
+    const golden = only ? JSON.parse(fs.readFileSync(GOLDEN, 'utf8')) : {};
     for (const [name, dir] of Object.entries(fixtures)) {
+        if (only && name !== only) continue;
         golden[name] = {};
         for (const dtype of DTYPES(name)) {
             const out = path.join(tmp, 'py', `${name}-${dtype}`);
-            execFileSync(GOLDEN_PY, ['tools/convert_hf.py', '--model', dir, '--dtype', dtype,
-                '--stream', '--no-verify', '--skip-tokenizer', '--force', '--out', out],
-                { env: { ...process.env, HF_HUB_OFFLINE: '1' }, stdio: ['ignore', 'ignore', 'inherit'] });
+            if (name.startsWith('deepseek')) {
+                execFileSync(process.execPath, ['tools/hf-convert.mjs', '--model', dir, '--dtype', dtype,
+                    '--skip-tokenizer', '--force', '--out', out], { stdio: ['ignore', 'ignore', 'inherit'] });
+                execFileSync(GOLDEN_PY, ['tools/dsv41_convert_check.py', dir, out], { stdio: ['ignore', 'inherit', 'inherit'] });
+            } else {
+                execFileSync(GOLDEN_PY, ['tools/convert_hf.py', '--model', dir, '--dtype', dtype,
+                    '--stream', '--no-verify', '--skip-tokenizer', '--force', '--out', out],
+                    { env: { ...process.env, HF_HUB_OFFLINE: '1' }, stdio: ['ignore', 'ignore', 'inherit'] });
+            }
             const manifest = JSON.parse(fs.readFileSync(path.join(out, 'manifest.json'), 'utf8'));
             const names = [...Object.keys(manifest.files),
                            ...Object.values(manifest.experts ?? {}).map((e) => e.file),
@@ -117,7 +135,7 @@ console.log('q8 rounding');
         z.scales.length === 2 && z.scales[0] === 1 && z.scales[1] === 1 && z.q.every((v) => v === 0));
 }
 
-console.log('conversion equals tools/convert_hf.py');
+console.log('conversion equals tools/convert_hf.py (DeepSeek V4.1: tools/dsv41_convert_check.py)');
 for (const [name, dir] of Object.entries(fixtures)) {
     for (const dtype of DTYPES(name)) {
         const want = golden[name]?.[dtype];
@@ -2061,6 +2079,145 @@ print("PARITY_OK")
             loadedTok?.model?.ignore_merges === true && loadedTok?.added_tokens?.length === 2);
         await repo.close();
     }
+}
+
+console.log('DeepSeek V4.1: FP8 + MXFP4, converted online');
+{
+    ok('e4m3: 1.0, 448 (largest), 2^-9 (smallest subnormal), -0, NaN codes',
+        E4M3[0x38] === 1 && E4M3[0x7e] === 448 && E4M3[0x01] === 2 ** -9 && Object.is(E4M3[0x80], -0)
+        && Number.isNaN(E4M3[0x7f]) && Number.isNaN(E4M3[0xff]) && E4M3[0xb8] === -1);
+    ok('e8m0: 127 is 1, 0 is 2^-127, 255 is NaN', e8m0(127) === 1 && e8m0(0) === 2 ** -127 && Number.isNaN(e8m0(255)));
+
+    // The hash parameters, against numpy (tools/dsv41_ref.py --engram-golden).
+    const realCfg = JSON.parse(fs.readFileSync('docs/dsv41-config.json', 'utf8'));
+    const eg = JSON.parse(fs.readFileSync('oracle/dsv41-engram-golden.json', 'utf8'));
+    const P = engramPrimes(realCfg.text_config);
+    ok('Engram primes and offsets equal the reference\'s', same(P, eg.primes) && same(engramOffsets(P), eg.offsets));
+    ok('Engram multipliers equal numpy default_rng(10007 * layer)', same(engramMultipliers(realCfg.text_config), eg.multipliers));
+    ok('the buckets sum to the released table sizes',
+        same(P.map((l) => l.flat().reduce((a, b) => a + b, 0)), realCfg.text_config.engram_num_embeddings));
+
+    const dir = fixtures['deepseek-v41'];
+    const inner = dirRepo(dir);
+    let calls = 0;
+    const counting = { ...inner, async range(p, from, to, o) { calls++; return inner.range(p, from, to, o); } };
+    const m = await openModel(counting, { dtype: 'q8', tokenizer: false });
+    ok('opens with no errors or warnings', m.errors?.length === 0 && m.warnings.length === 0, m.errors?.join('; '));
+    const man = m.manifest;
+    ok('the manifest: arch, MoE, the layer structure, untied head',
+        man.arch === 'deepseek_v41' && man.moe_num_experts === 24 && man.n_kv_head === 1 && man.rot_dim === 16
+        && same(man.dsv41.compress_ratios, [0, 0, 2, 2, 1, 1]) && same(man.dsv41.kv_source_layers, [2, 4])
+        && man.files['lm_head.bin'] && man.tied_lm_head === false);
+    const b2 = Object.fromEntries(man.files['block_02.bin'].map((e) => [e.name, e.dtype]));
+    const b0 = Object.fromEntries(man.files['block_00.bin'].map((e) => [e.name, e.dtype]));
+    ok('FP8 linears become q8; router, indexer, compressor and HC mixes stay f32',
+        b2.wq_b === 'q8' && b2.wo_a === 'q8' && b2.idx_wq_b === 'q8' && b2.shared_down === 'q8'
+        && b2.router === 'f32' && b2.idx_weights === 'f32' && b2.comp_wgate === 'f32' && b2.hc_attn_fn === 'f32');
+    ok('only owners carry a compressor, only index sources an indexer query',
+        !('comp_wkv' in b0) && !('idx_wq_b' in b0) && 'comp_wkv' in b2
+        && !('comp_wgate' in Object.fromEntries(man.files['block_04.bin'].map((e) => [e.name, 1])))
+        && 'idx_wq_b' in Object.fromEntries(man.files['block_05.bin'].map((e) => [e.name, 1]))
+        && !('idx_wk' in Object.fromEntries(man.files['block_05.bin'].map((e) => [e.name, 1]))));
+    const ex = man.experts.block_03;
+    ok('expert records: gate | up | down as mxfp4, 4 KiB aligned',
+        ex.slices.map((x) => `${x.name}:${x.dtype}`).join() === 'gate:mxfp4,up:mxfp4,down:mxfp4'
+        && ex.record_bytes % 4096 === 0 && ex.slices[0].size === 32 * 64 / 2 && ex.slices[0].scales_size === 32 * 2);
+    const tab = man.engram.tables[1];
+    const hdr = await readHeader(inner, tab.weight.path);
+    const st = hdr.get('layers.3.engram.embed.weight'), ss = hdr.get('layers.3.engram.embed.scale');
+    ok('the Engram tables are not converted: the manifest points into their shard',
+        !Object.keys(m.files).some((f) => /engram/.test(f)) && tab.layer === 3
+        && tab.weight.at === st.at && tab.weight.bytes === st.bytes && tab.scale.at === ss.at && tab.rows === st.shape[0]);
+
+    calls = 0;
+    const whole = new Uint8Array(await m.buffer('block_03.experts.bin'));
+    ok('24 unstacked experts (144 tensors, in string order) are read in one range request', calls === 1, `${calls} requests`);
+    ok('and match the golden bytes', sha(whole) === golden['deepseek-v41'].q8.files['block_03.experts.bin']);
+    const rec = ex.record_bytes;
+    calls = 0;
+    const cut = new Uint8Array(await m.buffer('block_03.experts.bin', null, { from: 9 * rec + 77, to: 12 * rec - 3 }));
+    ok('a span of records (experts 9..11, which lie apart in the shard) equals the whole file\'s bytes',
+        Buffer.compare(cut, whole.subarray(9 * rec + 77, 12 * rec - 3)) === 0, `${calls} requests`);
+    const ac = new AbortController();
+    ac.abort();
+    let stopped = false;
+    try { for await (const _ of fileBytes(m.shards, m.files['block_04.experts.bin'], 'q8', { signal: ac.signal })) { /* */ } }
+    catch (e) { stopped = e.name === 'AbortError'; }
+    ok('an aborted conversion stops', stopped);
+    await inner.close();
+
+    // The real layout, without the bytes: layer 2's shard as its header has
+    // it (all 1,152 scales from offset 44,668,888, then all 1,152 weights from
+    // 636,624,600, both in string order), one whole experts file converted.
+    const names = Array.from({ length: 384 }, (_, e) => String(e)).sort();
+    const place = new Map();
+    let at = 44668888;
+    for (const e of names) for (const w of ['w1', 'w2', 'w3']) { place.set(`${e}.${w}.scale`, at); at += 368640; }
+    at = 636624600;
+    for (const e of names) for (const w of ['w1', 'w2', 'w3']) { place.set(`${e}.${w}.weight`, at); at += 5898240; }
+    const shape = { w1: [2304, 5120], w3: [2304, 5120], w2: [5120, 2304] };
+    const realFile = {
+        kind: 'experts', count: 384, record: 18800640, size: 384 * 18800640,
+        expert: (e) => [['gate', 'w1'], ['up', 'w3'], ['down', 'w2']].map(([name, w]) => ({
+            name, shape: shape[w], stored: 'mxfp4', parts: [], raw: { weight: `${e}.${w}.weight`, scale: `${e}.${w}.scale` } })),
+    };
+    const spans = [];
+    let held = 0, peak = 0;
+    const fake = {
+        info: (key) => ({ path: 'model-00005-of-00048.safetensors', at: place.get(key),
+                          bytes: key.endsWith('scale') ? 368640 : 5898240 }),
+        async span(p, from, to) { spans.push(to - from); held += to - from; peak = Math.max(peak, held); return new Uint8Array(to - from); },
+    };
+    let records = 0;
+    for await (const r of fileBytes(fake, realFile, 'q8')) { records++; held -= r.byteLength; }
+    const total = spans.reduce((a, b) => a + b, 0);
+    ok(`a real layer's 2,304 expert tensors in ${spans.length} requests (mean ${(total / spans.length / 2 ** 20).toFixed(1)} MiB, ` +
+       `none over 32 MiB, at most ${(peak / 2 ** 20).toFixed(0)} MiB fetched and not yet handed on)`,
+        records === 384 && spans.length <= 460 && Math.max(...spans) <= SPAN_MAX && total === 384 * 18800640
+        && peak <= 2 * WINDOW_BYTES + 2 * SPAN_MAX,
+        JSON.stringify({ requests: spans.length, max: Math.max(...spans), total }));
+    const pieces = [{ path: 'a', at: 0, bytes: 10 }, { path: 'a', at: 10 + 2 ** 20, bytes: 5 }, { path: 'a', at: 15 + 2 ** 20 + 2 ** 20 + 1, bytes: 5 },
+                    { path: 'b', at: 0, bytes: 5 }, { path: 'a', at: 2 ** 25, bytes: 2 ** 25 + 1 }];
+    const sp = planSpans(pieces);
+    ok('planSpans joins across a gap up to 1 MiB, not more, never across files, and keeps an oversized piece whole',
+        sp.length === 4 && sp[0].pieces.length === 2 && sp[0].to === 15 + 2 ** 20 && sp.some((x) => x.path === 'b')
+        && sp.some((x) => x.to - x.from === 2 ** 25 + 1));
+
+    // What it refuses.
+    const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
+    const tryCfg = (fn) => {
+        const c = structuredClone(cfg);
+        fn(c);
+        return reasons(c, m.shards.table()).errors;
+    };
+    const has = (errs, re) => errs.some((e) => re.test(e));
+    ok('another quantization_config is refused',
+        has(tryCfg((c) => { c.quantization_config.weight_block_size = [128, 128]; }), /quantization_config/));
+    ok('another router score is refused', has(tryCfg((c) => { c.text_config.scoring_func = 'sigmoid'; }), /scoring_func/));
+    ok('a compress ratio of 4 is refused', has(tryCfg((c) => { c.text_config.compress_ratios[3] = 4; }), /compress_ratios/));
+    ok('a consumer layer whose owner has another ratio is refused',
+        has(tryCfg((c) => { c.text_config.compress_ratios[3] = 1; }), /layer 3 .* owner/));
+    ok('a missing setting is refused, not defaulted', has(tryCfg((c) => { delete c.text_config.index_topk; }), /leaves out index_topk/));
+    ok('YaRN with an unknown parameter is refused', has(tryCfg((c) => { c.text_config.rope_scaling.mscale = 1; }), /rope_scaling/));
+    ok('an unknown setting is still refused', has(tryCfg((c) => { c.text_config.new_thing = 1; }), /new_thing/));
+    const qwenCfg = JSON.parse(fs.readFileSync(path.join(fixtures.llama, 'config.json'), 'utf8'));
+    ok('another family does not get DeepSeek\'s keys or its quantization_config',
+        has(checkConfig({ ...qwenCfg, o_groups: 8 }), /o_groups/)
+        && has(checkConfig({ ...qwenCfg, quantization_config: cfg.quantization_config }), /already quantized/));
+    const table = m.shards.table();
+    const noScale = new Map(table); noScale.delete('layers.2.ffn.experts.17.w3.scale');
+    ok('a missing expert scale is named', has(reasons(cfg, noScale).errors, /layer 2 is missing ffn\.experts\.17\.w3\.scale/));
+    const extra = new Map(table); extra.set('layers.1.attn.indexer.wq_b.weight', { dtype: 'F8_E4M3', shape: [64, 32] });
+    ok('an indexer on a layer that is not an index source is named', has(reasons(cfg, extra).errors, /layer 1 carries .*indexer/));
+    const badDtype = new Map(table); badDtype.set('layers.0.attn.wq_a.weight', { dtype: 'BF16', shape: [32, 64] });
+    ok('a dense linear not stored as FP8 is refused', has(reasons(cfg, badDtype).errors, /wq_a\.weight is stored as BF16, expected F8_E4M3/));
+    ok('f16 is refused (the experts are MoE)', has(reasons(cfg, table, 'f16').errors, /use q8/));
+
+    ok('the release is the original, not a re-quantized copy',
+        reupload({ id: 'deepseek-ai/DeepSeek-V4.1-Flash-1214', files: ['model.safetensors.index.json'], config: cfg }) === null
+        && reupload({ id: 'x/DeepSeek-V4.1-Flash-1214-FP8', files: ['model.safetensors.index.json'],
+                      config: { ...cfg, quantization_config: { quant_method: 'fp8', weight_block_size: [128, 128] } } }) !== null);
+    ok('a family the verdicts know', familyOf('deepseek_v41_text') === 'DeepSeek V4.1');
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

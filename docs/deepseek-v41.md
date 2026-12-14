@@ -74,7 +74,7 @@ indices (−1) are excluded.
 Window selection: query at position `t` sees positions `max(0, t−127) .. t`.
 
 ### Compressor (owner layers only)
-- `r = 2` (L2, 8, 14): `kv = wkv·h`, `g = wgate·h` (both f32, 5120→512). Group `j` = tokens
+- `r = 2` (L2, 8, 14): `kv = wkv·h`, `g = wgate·h` (both bf16 weights, computed in f32, 5120→512). Group `j` = tokens
   `2j, 2j+1`: `latent_j = rmsnorm(Σ_i kv_i · softmax_i(g)_i, norm)`, elementwise softmax over
   the group, per channel. The group is emitted once complete; a partial group waits as decode state.
 - `r = 1` (L20): `latent_t = rmsnorm(wkv·h, norm)`.
@@ -146,8 +146,8 @@ fake-quant **off**. Expect small drift against the release. Spot-checking a real
   the shard in large sequential pieces, not per tensor.
 - Engram: `embed.weight` F8_E4M3 `[rows, 256]` at offset 0, then `embed.scale` E8M0
   `[rows, 8]`. A lookup is a 256 B read plus an 8 B read.
-- f32: `attn_sink`, `gate.bias`, `hc_*`, compressor `wkv`/`wgate` on ratio-2 owners.
-  bf16: norms, `gate.weight`, L20 compressor `wkv`, indexer `wk`/`weights_proj`, Engram
+- f32: `attn_sink`, `gate.bias`, `hc_*`.
+  bf16: norms, `gate.weight`, every compressor `wkv`/`wgate`, indexer `wk`/`weights_proj`, Engram
   `q_weight`/`k_weight`, `embed`, `head`. `wo_a` ships as FP8.
 
 ## Prompt format
@@ -166,7 +166,8 @@ reasoning-effort system line. bos 0, eos 1, pad 2.
   classes, token-map sha256, primes, offsets, multipliers, and rows for a sample text. The
   primes sum to exactly `engram_num_embeddings`.
 - `tools/dump_tiny_dsv41_oracle.py`: a 10-layer tiny model in the **release storage format**
-  (`weights/.hf-tiny-dsv41/`, release key set + `quantization_config`) and `oracle/tiny-dsv41/`.
+  (`weights/.hf-tiny-dsv41/`, release key set + `quantization_config`, one layer per shard and
+  the Engram tables in their own shards, as the release does) and `oracle/tiny-dsv41/`.
   Rows are `block_NN_out` `[T, 4·hidden]`, plus `block_NN_pre` `[T, 4]`, `compressed_NN`,
   `select.json` (top-k sets, candidate blocks, experts) and `engram_ids.json`.
   Seeds are searched until the routing, index top-k and candidate boundaries all clear their
@@ -181,3 +182,37 @@ reasoning-effort system line. bos 0, eos 1, pad 2.
 - The engine's tiny verification should run on an **f32** conversion (FP8/FP4 dequantize into
   f32 exactly), like the other tiny oracles. Q8 requantization of the dense weights is a
   production setting, not part of this gate.
+
+## Online conversion (`web/hf/`)
+
+Each peer converts its own slice straight from the HF CDN; `tools/convert_hf.py` does not handle
+this family. `web/hf/dsv41.js` holds the config checks, the per-layer tensor diff and the
+manifest. `config.js` accepts `quantization_config` only for this family and only as the
+release's exact `{fp8, dynamic, [32,32], ue8m0, fp4}`, and accepts this family's keys only for it.
+`repo.js` treats the release as the original, not a re-quantized copy.
+
+- **Files:** `client.bin` (`wte`, `norm`), `lm_head.bin`, `block_NN.bin` and
+  `block_NN.experts.bin`. Dense FP8 linears are dequantized by their 32×32 blocks
+  (`safetensors.js`) into the build's dtype: q8 requantizes them, f32 keeps them exact. A q8 build
+  keeps `hc_*_fn`, `router`, `comp_wkv`/`comp_wgate`, `idx_wk`, `idx_weights` and
+  `engram_q`/`engram_k` in f32. `gate.bias_vl` (image tokens only), the vision tower and the
+  `mtp.*` layers are dropped.
+- **Experts:** stored dtype `mxfp4` in every build. A record is gate (w1) | up (w3) | down (w2),
+  each holding its packed nibbles (low nibble = even element, so a u32 holds 8 in order) followed
+  by one e8m0 byte per 32 along K, copied unchanged. A record is 18,800,640 B, already 4 KiB
+  aligned. The pieces a stretch of records needs are sorted by shard offset and merged into
+  ≤ 32 MiB range requests, planned 128 MiB at a time and fetched one window ahead. A real layer
+  takes 405 requests (17 MiB mean, ≤ 251 MiB in flight) instead of 2,304.
+- **Engram:** not converted. `manifest.engram.tables[]` gives each table's shard, byte offset and
+  size, for both its rows and its scales (shards 47/48, rows at offset ~670 B). The manifest also
+  carries `primes`, `offsets` and `multipliers`. `web/engram-params.js` derives these with a port
+  of numpy's SeedSequence + PCG64 + Lemire draw, checked against the golden, and the converter
+  refuses a table whose bucket sum differs from its row count.
+- **Checks:** `tools/dsv41_convert_check.py <hf dir> <converted dir>` rebuilds every tensor
+  independently (dsv41_ref dequant, then convert_hf's `quantize_q8`). It requires byte equality,
+  a raw copy for experts, and exact Engram positions; all 718 tensors of the tiny model match.
+  `node tools/hf.test.mjs` converts a JS fixture with the release layout (24 experts in string
+  order, every layer kind) against golden hashes. `node tools/hf.test.mjs --golden deepseek-v41`
+  records those hashes only after the Python check passes. `node tools/hf-convert.mjs --model
+  deepseek-ai/DeepSeek-V4.1-Flash-1214 --check` describes the real release from its headers:
+  82 files, 298 GB as q8 (blocks 175–361 MiB resident).
