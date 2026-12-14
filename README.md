@@ -17,16 +17,6 @@ Chat in a browser tab, or connect Claude Code, opencode and any OpenAI-compatibl
 
 ### [**Try it now**](https://clusterchat.io/chat) · [**Start a private cluster**](https://clusterchat.io/create) · [**Connect a coding agent**](#connect-in-one-command)
 
-[At a glance](#at-a-glance) ·
-[Chat](#chat-together) ·
-[Coding agents](#coding-agents) ·
-[Benchmarks](#benchmarks) ·
-[How it compares](#how-it-compares) ·
-[How it works](#how-it-works) ·
-[Limitations](#limitations) ·
-[Run it yourself](#run-it-yourself) ·
-[Docs](#documentation)
-
 <br />
 
 | [**12 people**](#speed) | [**8 coding agents**](#benchmarks) | [**19.7 tok/s**](#speed) | [**8.1 tok/s**](#speed) | **0 installs** |
@@ -41,6 +31,16 @@ Chat in a browser tab, or connect Claude Code, opencode and any OpenAI-compatibl
 
 
 <img src="docs/img/demo-agents.gif" alt="Four people open the same link and each lend a different amount of GPU memory, and their pieces come together into the whole model. Ana and Lab PC 3 chat in the browser while Ben and Mia point opencode and Claude Code at the same model. Ana closes her laptop mid-reply, and the chat and both agents keep going." width="900" />
+
+├── [At a glance](#at-a-glance)<br />
+├── [Chat](#chat-together)<br />
+├── [Coding agents](#coding-agents)<br />
+├── [Benchmarks](#benchmarks)<br />
+├── [How it compares](#how-it-compares)<br />
+├── [How it works](#how-it-works)<br />
+├── [Limitations](#limitations)<br />
+├── [Run it yourself](#run-it-yourself)<br />
+└── [Docs](#documentation)
 
 
 ## At a glance
