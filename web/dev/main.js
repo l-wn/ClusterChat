@@ -89,10 +89,11 @@ export async function start() {
     // shader-f16 is needed only for f16 weights. Without it an f16 checkpoint
     // fails in loader.js with an error message.
     const device = await adapter.requestDevice({
-        requiredFeatures: adapter.features.has('shader-f16') ? ['shader-f16'] : [],
+        requiredFeatures: ['shader-f16', 'subgroups'].filter((f) => adapter.features.has(f)),
         requiredLimits: {
             maxBufferSize: Math.min(want, adapter.limits.maxBufferSize),
             maxStorageBufferBindingSize: Math.min(want, adapter.limits.maxStorageBufferBindingSize),
+            maxComputeWorkgroupStorageSize: adapter.limits.maxComputeWorkgroupStorageSize,
         },
     });
 

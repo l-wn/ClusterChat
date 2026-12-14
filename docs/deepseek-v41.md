@@ -216,3 +216,45 @@ release's exact `{fp8, dynamic, [32,32], ue8m0, fp4}`, and accepts this family's
   records those hashes only after the Python check passes. `node tools/hf-convert.mjs --model
   deepseek-ai/DeepSeek-V4.1-Flash-1214 --check` describes the real release from its headers:
   82 files, 298 GB as q8 (blocks 175–361 MiB resident).
+
+## Kernels (`web/model/kernels-dsv41.js`)
+
+Tests are in `web/dev/kernels-dsv41.test.js`. They are part of `runAllTests`, so every peer runs
+them at startup and `tools/kernels.gpu.mjs` runs them headless. Each kernel is tested in every
+build the device has (subgroups or workgroup memory, f32 or integer activations, f32 or f16
+stores) against CPU references written from this spec. A batched row must equal a one-row call
+bit for bit. The designs follow llama.cpp, which runs this model (`src/models/deepseek41.cpp`,
+ggml-webgpu and ggml-vulkan shaders).
+
+| kernel | design | RTX 3060 laptop, decode, GPU time |
+|---|---|---|
+| `moe_gus_fp4` / `moe_dnc_fp4` + `moe_combine` | ggml-webgpu `mul_mat_id_vec` (MXFP4): 64 threads, 2 per 32-value block, 4 / 8 rows per workgroup; down per slot, then a slot-ordered combine. Optional MMVQ build (`dot4I8Packed` on q8 activations), no faster here because the kernel is bandwidth-bound | 275 µs at 273 GB/s / 198 µs at 190 GB/s (peak ~336; the q8 GEMV reaches 227) |
+| `moe_route_sqsp` | order-total keys (as `moe_route`), sqrt(softplus) + bias for selection | — |
+| `hc_pre` (2 dispatches) | the mix projection, RMS scale and Sinkhorn (ggml-vulkan `dsv4_hc_comb`) fused with the collapse and its RMSNorm (`dsv4_hc_pre`), over 64-wide slices of D, then a per-token finish | 19.7 µs (`rmsnorm` 5120: 9.8) |
+| `hc_post` | `dsv4_hc_post` | 1.3 µs |
+| `index_scores` | one thread per key, a sum per head in registers, the query read as broadcasts. 11× faster than llama.cpp's tiled `lightning_indexer` for one query, level with it from 8 to 256 queries | 144 µs at 64K keys (f16) |
+| `topk_radix` (+ `block_max`, `keep_bits`) | `topk_radix_select`: 8-bit radix passes, run-length-combined histograms, Hillis-Steele scans. Compaction by prefix sums, so indices come out ascending (llama.cpp argsorts afterwards) | 23 µs at 4K, 69 µs at 16K, 259 µs at 64K → 512 |
+| `sparse_attn` (+ reduce) | flash decoding over the gathered rows (window ring, then the selected compressed rows, as llama.cpp's gather path). 4 heads per workgroup share every row (MQA), 4-row tiles, 64-row chunks folded in order. Split (decode) and fold (prefill) give the same bits | 61 µs for 64 heads × 512, 640 rows (f16 stores) |
+| `grouped_gemv` | the q8 GEMV's lane layout with a group offset (O-LoRA `wo_a`) | 222 GB/s (q8 GEMV: 227) |
+| `rope_pairs`, `comp_pool`, `engram_gate`, `store_rows`, `swiglu_clamp`, `quant_x32` | elementwise / one reduction; the RoPE table is built on the CPU in f64, checked against `dsv41_ref` angles | — |
+
+Three findings on Dawn with Vulkan on NVIDIA (Linux, 2026-12). Each one cost a wrong result
+before it was found:
+- A `var` declared without an initializer inside a loop body kept its value across iterations.
+  Accumulators are zeroed by hand.
+- Shuffles of a dynamically indexed private array summed only within 16-lane halves. The
+  attention tile is unrolled into named values.
+- Arithmetic on infinities was not honoured: `exp(-inf - m)` came back nonzero. The softmax uses
+  a finite floor (−3e38) and explicit zero weights. `-inf` is only stored and compared as bits.
+
+Every build without subgroups stays within WebGPU's default 16 KiB of workgroup memory. Reductions
+go through the tree 8 values at a time, and the indexer stages exactly 16 KiB at 32 × 128.
+Subgroups and the adapter's full limit only select faster builds.
+
+Also: one-workgroup kernels cost ~10 µs of GPU time on that laptop, so wall-clock timings of
+small dependent dispatches mostly measure submission. Measure with timestamp queries. Chrome's
+ANGLE/Vulkan there has no `shader-f16`, so browser peers keep f32 KV stores.
+
+Not done yet: a token-grouped expert GEMM for prefill (llama.cpp's tiled `mul_mat_id`). Today a
+prefill chunk runs the decode mat-vec once per (token, slot), reading each expert's weights once
+per token that routes to it.

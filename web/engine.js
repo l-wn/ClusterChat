@@ -23,6 +23,7 @@ import { Runner, KEEP_WARM_MS, COALESCE_WINDOW } from './model/stage.js';
 import { encode, createStreamDecoder, source as tokenizerSource } from './model/tokenizer.js';
 import { isSource, openSource } from './model/sources.js';
 import { runAllTests } from './dev/kernels.test.js';
+import { setWgslLanguageFeatures } from './model/kernels-dsv41.js';
 import { smokeForward } from './dev/smoke.js';
 import { ContextFullError } from './errors.js';
 import { Mesh } from './net.js';
@@ -1313,13 +1314,18 @@ export class Engine {
         // the adapter's limit below.
         const want = 2 * (1 << 30);
         // `timestamp-query` is used only by profiled jobs (model/gpuprof.js).
-        // Without it a profile has only CPU phases.
-        const features = ['shader-f16', 'timestamp-query'].filter((f) => adapter.features.has(f));
+        // Without it a profile has only CPU phases. `subgroups` and the
+        // adapter's full workgroup memory select the faster builds of the
+        // DeepSeek V4.1 kernels (model/kernels-dsv41.js); every kernel also
+        // runs without them.
+        const features = ['shader-f16', 'timestamp-query', 'subgroups'].filter((f) => adapter.features.has(f));
+        setWgslLanguageFeatures(webgpu.wgslLanguageFeatures);
         const device = await adapter.requestDevice({
             requiredFeatures: features,
             requiredLimits: {
                 maxBufferSize: Math.min(want, adapter.limits.maxBufferSize),
                 maxStorageBufferBindingSize: Math.min(want, adapter.limits.maxStorageBufferBindingSize),
+                maxComputeWorkgroupStorageSize: adapter.limits.maxComputeWorkgroupStorageSize,
             },
         });
         this.#adopt(device);
