@@ -48,7 +48,7 @@ Chat in a browser tab, or connect Claude Code, opencode and any OpenAI-compatibl
 ClusterChat splits a model across the machines of a group, a team, or just your
 own 2+ computers, so hardware that could never run it alone runs it together.
 Start with a ready-to-run default (`Qwen3.8-27B` or `Qwen3.5-4B`) or **load any
-supported 🤗 Hugging Face model directly in the browser** — including MoE models
+supported Hugging Face model directly in the browser** — including MoE models
 with RAM/disk expert offloading — with no conversion or installs. A machine
 lends its GPU from a browser tab or, with one command, from a terminal. Anyone
 with the link can **chat** in a browser tab, and anyone with a terminal can
@@ -59,7 +59,7 @@ server.
 
 | | |
 |---|---|
-| **Models** | **Any supported 🤗 Hugging Face repo** loaded directly (Qwen 3 / 3.5 / 3.8 / 4 including MoE with RAM/disk offloading, Llama 3.x — [What it can run](#what-it-can-run)), plus ready-to-run defaults (`Qwen3.8-27B` q8, `Qwen3.5-4B` q8) |
+| **Models** | **Any supported Hugging Face repo** loaded directly (Qwen 3 / 3.5 / 3.8 / 4 including MoE with RAM/disk offloading, Llama 3.x — [What it can run](#what-it-can-run)), plus ready-to-run defaults (`Qwen3.8-27B` q8, `Qwen3.5-4B` q8) |
 | **Speed** | up to 19.7 tok/s per chat on `Qwen3.8-27B` q8 ([Speed](#speed)) |
 | **Context** | 4K to 32K tokens, chosen when the cluster is created (16K by default); the KV cache is int8 |
 | **People per cluster** | up to 64, each with their own chat |
@@ -78,7 +78,7 @@ server.
 <tr>
 <td valign="top">
 
-Open the invite link (or pick a model straight from 🤗 Hugging Face at
+Open the invite link (or pick a model straight from Hugging Face at
 [`/create`](https://clusterchat.io/create)). Lend as much GPU memory as you
 like, or none, and start chatting. Bookmark the link to keep your cluster.
 Everyone gets their own chat, and the replies are written at the same time.
@@ -115,7 +115,7 @@ those machines into one model that everyone with the link uses at the same
 time. It works like a torrent, except people share the work of running a model
 instead of the pieces of a file.
 
-- **Run models straight from 🤗 Hugging Face.** Search and paste any compatible
+- **Run models straight from Hugging Face.** Search and paste any compatible
   Hugging Face repo on [`/create`](https://clusterchat.io/create) — Qwen 3 /
   3.5 / 3.8 / 4 (including MoE models with expert offloading to RAM or disk) and
   Llama 3.x — or pick a ready-to-run default (`Qwen3.8-27B`, `Qwen3.5-4B`).
@@ -221,7 +221,7 @@ running coding agents**, or just **your own 2+ machines** — for example,
 lending a home desktop GPU over WebRTC and chatting or running Claude Code from
 a laptop anywhere without port forwarding or VPN setup.
 
-- **Direct from 🤗 Hugging Face (plus ready-to-run defaults).** Search and paste
+- **Direct from Hugging Face (plus ready-to-run defaults).** Search and paste
   any supported Hugging Face repo on [`/create`](https://clusterchat.io/create),
   including MoE models with RAM/disk offloading, or start fast with
   `Qwen3.8-27B` or `Qwen3.5-4B`. The invite link pins the exact Hugging Face
