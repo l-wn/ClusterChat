@@ -64,13 +64,14 @@ ClusterChat splits a model into sequential positions (embedding, transformer blo
 
 ### Models
 
-Text-only, byte-level BPE checkpoints (`f32`, `f16`, or `q8`) in the following families:
+Text-only, byte-level BPE checkpoints (`f32`, `f16`, `q8`, plus MXFP4/FP8 for DeepSeek-V4.1) in the following families:
 
-- **Llama 3.x / SmolLM2** (dense)
-- **Qwen 3 / 3.5 / 3.8** (dense and MoE, including Gated DeltaNet hybrid layers and MTP head)
-- **Qwen 4** (dense and MoE with RAM/disk expert offloading)
+- **Llama 3.x / SmolLM2** (`llama`, dense)
+- **Qwen 2 / 3 / 3.5 / 3.8** (`qwen2`, `qwen3`, `qwen3_moe`, `qwen3_next`, `qwen3_5`, `qwen3_5_moe` — dense and MoE, Gated DeltaNet hybrid layers, MTP draft head)
+- **Qwen 4** (`qwen4_moe`, `qwen4_exp` — Gated DeltaNet / QSA sparse attention, 4-stream hyper-connections, PLE table, MoE with RAM/disk expert offloading)
+- **DeepSeek-V4.1** (`deepseek_v41`, e.g., `DeepSeek-V4.1-Flash-1214` 763B — MXFP4 routed experts with RAM/disk offloading, Engram tables, 4-stream hyper-connections, DSpark speculative drafter)
 
-See [docs/model.md](docs/model.md#supported-architectures) for the exact list of supported architectures and kernels.
+See [docs/model.md](docs/model.md#supported-architectures) and [docs/deepseek-v41.md](docs/deepseek-v41.md) for the exact architecture and kernel specifications.
 
 ### Browsers
 
@@ -83,6 +84,19 @@ See [docs/model.md](docs/model.md#supported-architectures) for the exact list of
 Any modern browser can join a cluster to chat without lending a GPU.
 
 ## Benchmarks
+
+### DeepSeek-V4.1-Flash (763B) over WAN
+
+`DeepSeek-V4.1-Flash-1214` (763B total, ~17B active) served across eight rented 24 GB consumer GPUs (4x RTX 4090, 4x RTX 3090; ~$3.5–$4/hr total) spanning five European countries (France, Spain, Slovakia, the Netherlands, Serbia) over direct WebRTC (`--lend max --pipelined --no-relay`). Routed MXFP4 experts and both 101.5 GB Engram tables were held in system RAM; dense weights were quantized online to `q8`.
+
+| Configuration | Single-chat decode |
+|---|--:|
+| Unspeculated baseline | 1.1 tok/s |
+| Pipelined DSpark speculation | 1.5 tok/s |
+| + SCTP `maxBurst=0` | 4.3 tok/s |
+| + V8 semi-space 128 MB | **5.3 tok/s** |
+
+Best single-chat run generated 165 tokens in 30.5 s (4.8x over baseline) with chats driven from browser tabs. Profiling showed GPUs were active for ~10% of compute time, with cross-border RTT and per-hop CPU encoding as the main bottlenecks. See the full write-up at [clusterchat.io/blog/deepseek-v41-consumer-wan](https://clusterchat.io/blog/deepseek-v41-consumer-wan).
 
 ### Chat throughput
 
@@ -240,6 +254,7 @@ npm run test:gpu    # End-to-end peers in headless Chrome (requires GPU)
 | [docs/deploying.md](docs/deploying.md) | Checkpoint conversion, LAN/domain deployment, TURN, weight hosting, troubleshooting |
 | [docs/architecture.md](docs/architecture.md) | Layer placement, WebRTC links, routing, wire format, paged KV cache, speculation, failure recovery |
 | [docs/model.md](docs/model.md) | Supported architectures, forward pass specification, WGSL kernels |
+| [docs/deepseek-v41.md](docs/deepseek-v41.md) | DeepSeek-V4.1-Flash architecture spec, conversion, MXFP4/FP8 layout, Engram, DSpark |
 | [docs/development.md](docs/development.md) | URL parameters, dev pages, test suites, repository layout |
 | [cli/README.md](cli/README.md) | CLI flags, headless GPU lending, terminal dashboard, agent integrations, self-hosting |
 

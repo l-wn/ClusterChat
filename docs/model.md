@@ -19,8 +19,14 @@ architecture the kernels do not implement:
   32K context), 4-stream hyper-connections, n-gram PLE table range-read from
   `ple.bin`, MoE with expert offloading to RAM/disk, and the Qwen4 chat
   encoding protocol. Text only.
+- **DeepSeek-V4.1** (`deepseek_v41`, including `DeepSeek-V4.1-Flash-1214`):
+  MQA with compressed KV and block indexer, 4-stream Sinkhorn hyper-connections,
+  384 routed MXFP4 experts + shared FP8 expert with RAM/disk offloading, Engram
+  n-gram lookup tables, and DSpark speculative drafter. Text only. See
+  [`docs/deepseek-v41.md`](deepseek-v41.md).
 
-Weights are stored as f32, f16 or q8. The tokenizer must be byte-level BPE.
+Weights are stored as f32, f16, or q8 (plus MXFP4/FP8 for DeepSeek-V4.1). The
+tokenizer must be byte-level BPE.
 
 Every dimension comes from the checkpoint's manifest (`dimsFromManifest()` in
 `web/model/loader.js`). `DIMS` in `kernels.js` holds SmolLM2-135M's values and
