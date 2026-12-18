@@ -142,9 +142,9 @@ export async function join(target, { on = () => {}, client = null, onEvent = () 
         : engram
             ? () => fsEngramReader(engram)
             : (cfg, base) => cachedEngramReader(base, cfg, hfDiskCache);
-    // DeepSeek V4.1: the peer holding the head and the target layers loads
-    // the DSpark drafter (the Qwen MTP head stays off on the command line).
-    const engine = new Engine({ onEvent, expertDisk: fsExpertDisk(), engramReader, dspark: true,
+    // Load the model's speculative drafter (MTP draft head or DeepSeek V4.1's
+    // DSpark drafter) when this peer holds the head (and target layers).
+    const engine = new Engine({ onEvent, expertDisk: fsExpertDisk(), engramReader, mtp: true,
         ...(ple ? { pleReader: (cfg) => fsPleReader(ple, cfg) } : {}) });
     let manifest, timer;
     try {

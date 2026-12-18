@@ -150,8 +150,8 @@ export function makeLender(engine, { log = () => {}, onChange = () => {}, downlo
                 state.fraction = d.fraction ?? null;
                 onChange();
             } else if (type === 'status' && d.text) {
-                // As the page words them (web/peer.js). Retries and the
-                // MTP head are left out, as there.
+                // As the page words them (web/peer.js). Retries are left out,
+                // as there.
                 const said = {
                     limit: () => `reached the ${Math.round(d.limit / GB)} GB limit · → to lend more`,
                     'limit-room': () => 'the limit has room again: growing',
@@ -163,7 +163,7 @@ export function makeLender(engine, { log = () => {}, onChange = () => {}, downlo
                     'gpu-recovering': () => 'the GPU ran out of memory. Reloading a smaller part of the model…',
                     'gpu-recovered': () => 'lending again, with less of the model',
                     'gpu-error': () => d.text,
-                    // DeepSeek-V4.1's DSpark drafter: loaded, or why not.
+                    // Speculative drafter (MTP draft head or DeepSeek-V4.1's DSpark): loaded, or why not.
                     mtp: () => d.text,
                     // Where the experts went (ram or disk) and why.
                     experts: () => d.text,

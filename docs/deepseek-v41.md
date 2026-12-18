@@ -3,8 +3,9 @@
 Source of truth: `deepseek-ai/DeepSeek-V4.1-Flash-1214` @ `8108c1f`, `inference/model.py`,
 `kernel.py`, `engram.py`, `convert.py` (MIT). Shapes below are the released ones; the
 safetensors headers were read directly (see "Checkpoint layout"). Text only: vision
-(`vision.*`, `aligner.*`, `image_*`, `bias_vl`) and the DSpark/MTP head (`mtp.*`, config layers
-40–42) are not implemented.
+(`vision.*`, `aligner.*`, `image_*`, `bias_vl`) is not implemented. The DSpark/MTP head (`mtp.*`,
+config layers 40–42) is converted (`mtp.bin`, see "Conversion") but not yet run
+(HANDOFF-dsv41-mtp.md S2+).
 
 ## Shapes
 
@@ -135,7 +136,7 @@ fake-quant **off**. Expect small drift against the release. Spot-checking a real
 
 - 48 shards. Shard 00002 holds `embed` (bf16), shards 00003–00042 hold one layer each
   (~7.4 GB: dense + all 384 experts), 00043 holds `head` + final `norm`, and 00044–00046
-  hold the MTP/DSpark layers (unused). Shards 00047 and
+  hold the DSpark stages `mtp.0`–`mtp.2`. Shards 00047 and
   00048 are the **Engram tables** of L1 and L14 (~101.5 GB each). Shard 00001 is vision.
 - Dense linears: `weight` F8_E4M3 `[out, in]` + `scale` F8_E8M0 `[out/32, in/32]`.
 - Routed experts: `weight` "I8" `[out, in/2]` = packed e2m1, **low nibble = even element**,
@@ -173,6 +174,13 @@ reasoning-effort system line. bos 0, eos 1, pad 2.
   Seeds are searched until the routing, index top-k and candidate boundaries all clear their
   margins. The index has 8 heads because with 2, a quarter of entries tie at relu 0. Expert
   gate/up projections are loud enough that the SwiGLU clamp actually clips.
+  It also carries a **DSpark drafter** (`mtp.0`–`mtp.2`, release names and dtypes, one shard
+  each after head/norm): block 3, targets 7–9, 8 experts top-2, Markov rank 32, noise id 258,
+  from its own RNG so every backbone file is unchanged. Its Markov head holds 3 in 4 of the
+  greedy walk's bigrams, so drafts get accepted 0–3 deep. `dspark.json` + `dspark_*.npy` hold
+  the drafts (ids, logits after the Markov bias, confidence, stage streams) for the prompt and
+  each of the 20 walk steps, from `dsv41_ref.draft`; `dsv41_official_check.py` runs the
+  release's `forward_spec` against them.
 - `tools/dsv41_official_check.py`: runs the **release's own `model.py`** on that checkpoint, with
   only `kernel.py` swapped for torch, and diffs every block, `pre`, the logits, and 20 steps of
   its real incremental decode against the oracle. All agree to ≤ 3e-6. A mutation test
@@ -195,8 +203,20 @@ release's exact `{fp8, dynamic, [32,32], ue8m0, fp4}`, and accepts this family's
   `block_NN.experts.bin`. Dense FP8 linears are dequantized by their 32×32 blocks
   (`safetensors.js`) into the build's dtype: q8 requantizes them, f32 keeps them exact. A q8 build
   keeps `hc_*_fn`, `router`, `comp_wkv`/`comp_wgate`, `idx_wk`, `idx_weights` and
-  `engram_q`/`engram_k` in f32. `gate.bias_vl` (image tokens only), the vision tower and the
-  `mtp.*` layers are dropped.
+  `engram_q`/`engram_k` in f32. `gate.bias_vl` (image tokens only, also the stages') and the
+  vision tower are dropped.
+- **DSpark drafter** (when `dspark_block_size` > 0; optional: an incomplete one is skipped with a
+  warning). `mtp.bin` holds every stage's dense tensors named `mtp.<s>.<name>`: a window-only
+  block's names (`dsBlockShapes` without compressor, indexer or Engram; `router` [128, D]), plus
+  `mtp.0.main_proj` [D, 3D] (q8) and `mtp.0.main_norm`, and on the last stage `norm`,
+  `markov_embed` / `markov_head` [V, 256] (q8, like `wte`/`lm_head`) and `confidence`
+  [1, D + 256] (f32 in every build). Each stage's 128 routed experts are `mtp.<s>.experts.bin`
+  (`manifest.experts['mtp.<s>']`, block record layout). `manifest.mtp` = `{ file: 'mtp.bin',
+  draft_vocab: V, dspark: { stages, block_size, noise_token_id, target_layers, markov_rank,
+  n_routed_experts, top_k, window, prefix[], experts[] } }`; loader.js gives `d.mtp.dspark`. Real
+  sizes: mtp.bin 658 MiB, 3 × 2,295 MiB of experts. Files convert on demand, so only the peer
+  that loads the drafter (the head peer, which also holds the target layers 37–39) reads
+  shards 44–46. split.js prices it on the head position (`mtpBytes`).
 - **Experts:** stored dtype `mxfp4` in every build. A record is gate (w1) | up (w3) | down (w2),
   each holding its packed nibbles (low nibble = even element, so a u32 holds 8 in order) followed
   by one e8m0 byte per 32 along K, copied unchanged. A record is 18,800,640 B, already 4 KiB
@@ -210,12 +230,13 @@ release's exact `{fp8, dynamic, [32,32], ue8m0, fp4}`, and accepts this family's
   refuses a table whose bucket sum differs from its row count.
 - **Checks:** `tools/dsv41_convert_check.py <hf dir> <converted dir>` rebuilds every tensor
   independently (dsv41_ref dequant, then convert_hf's `quantize_q8`). It requires byte equality,
-  a raw copy for experts, and exact Engram positions; all 718 tensors of the tiny model match.
+  a raw copy for experts, and exact Engram positions; all 860 tensors of the tiny model match
+  (718 backbone, the rest DSpark).
   `node tools/hf.test.mjs` converts a JS fixture with the release layout (24 experts in string
   order, every layer kind) against golden hashes. `node tools/hf.test.mjs --golden deepseek-v41`
   records those hashes only after the Python check passes. `node tools/hf-convert.mjs --model
   deepseek-ai/DeepSeek-V4.1-Flash-1214 --check` describes the real release from its headers:
-  82 files, 298 GB as q8 (blocks 175–361 MiB resident).
+  86 files, 306 GB as q8 (blocks 175–361 MiB resident; 82 files and 298 GB without the drafter).
 
 ## Kernels (`web/model/kernels-dsv41.js`)
 
@@ -258,3 +279,315 @@ ANGLE/Vulkan there has no `shader-f16`, so browser peers keep f32 KV stores.
 Not done yet: a token-grouped expert GEMM for prefill (llama.cpp's tiled `mul_mat_id`). Today a
 prefill chunk runs the decode mat-vec once per (token, slot), reading each expert's weights once
 per token that routes to it.
+
+## The forward pass (`web/model/dsv41.js`), Engram host side, tokenizer and prompt
+
+- **`dsv41.js`**:
+  - Dims and block shapes come from the manifest (`loader.js` attaches them as `d.ds`; experts
+    load as `mxfp4` tables).
+  - Per session there are window rings, plus, for each owner layer, its compressed-KV and
+    index-key stores and the ratio-2 compressor's carried rows.
+  - Per pass, scratch holds the index top-k and the candidate mask; later layers reuse both.
+  - `dsLayer` order: Engram, `hc_pre`, attention (compressor at owners, indexer at sources),
+    `hc_post`, `hc_pre`, MoE (shared expert plus routed MXFP4), `hc_post`.
+  - The FFN's mix rows are the next layer's `prev`, the 4 floats per token that will cross a mesh
+    hop.
+- **Oracle check:** `node tools/verify.gpu.mjs tiny-dsv41` (`web/dev/verify-dsv41.js`, f32
+  conversion, f32 stores). Every block's stream and pre mixes agree to ≤ 4.1e-6, the logits to
+  4.7e-6, and the next token matches. A prefill in chunks of 7, 6, 11 gives the one-pass logits
+  exactly. Incremental greedy decode matches 20/20. Engram rows are read by HTTP range from the
+  release-format shards.
+- **q8 has no oracle target.** The tiny model's routing margins (3e-3) are below q8's noise.
+  `dsv41.html?bisect=<q8 dir>` swaps layer 0's tensors one at a time: each moves it ~0.5%, and
+  none is broken.
+- **`web/engram.js`:** the compressed token map from `tokenizer.json` equals the reference's
+  (99,092 classes, sha256), the hash equals the golden rows, and rows go through a reader and
+  an LRU (`tools/engram.test.mjs`). Traps:
+  - Raw-token keys share the key space with normalized texts (byte 0xB7's token "·").
+  - `TextDecoder` must keep a leading BOM.
+  - Lowercase one code point at a time, as Rust does.
+- **Tokenizer:** chained `Split` steps are applied in turn and keep the text between matches.
+  An empty normalizer `Sequence` is a no-op. 14 cases match HuggingFace exactly
+  (`oracle/dsv41-tokenizer-cases.json`).
+- **Prompt:** format `deepseek_v41` in `web/prompt.js`, detected from the chat template. It
+  matches `encoding.py` + `tokenize_prompt` token for token for chat and thinking, with and
+  without a system prompt, over two turns (`oracle/dsv41-prompt-cases.json`).
+
+## The mesh (M5)
+
+- **Peer boundaries:** any block boundary. A hop carries the state its blocks read from upstream
+  in the side payload below, so placement, claims, growth and hop exits need no rule of their own.
+  On 3090s (22 GiB usable), 14 peers of 3 blocks hold every expert in VRAM
+  (`node tools/dsv41-budget.mjs --usable 22 --sessions 8 --peers 14`).
+- **Side payload** (`web/model/dsv41-side.js`): what a hop carries besides the
+  `[T, 4*D + 24]` f16 boundary rows (stream plus FFN mix row).
+  - Upstream owners still read downstream: their new compressed-KV and indexer-key rows
+    (`j0 .. j0 + n` for the job's tokens), as f16.
+  - The candidate source's block mask, one row per token, when a later masked source reads the
+    same owner's store.
+  - The index top-k, `index.topk` ids per token, when the first compressed
+    block after the hop reuses a source before it (`topkSourceAt`): u16 while every id fits
+    (`topk16: true`, 1 KiB on the release; always below a 64k-row store), else i32.
+  - `net.js` frames it 4-byte aligned after the rows. The header carries `side: { owners: [{ o,
+    j0, n }], keepWords, topk, topk16? }` plus the byte lengths `pack` stamps. `PROTOCOL` is 8.
+- **Bytes per hop at the release's dims** (D = 5120, ctx 16k; `split.js` `wireRowBytes`,
+  `dsSideRowBytes`): a boundary row is 41008 B at f16 (4 × 5120 + 24 values), 21786 B as q8
+  (opt-in `wire: 'q8'`, docs/architecture.md "Wire format"). The side adds up to 2560 B per row
+  (owner 20's compressed row and indexer key 1280, the mask 256, the u16 top-k 1024; it was
+  3584 with an i32 top-k). A 64-row prefill chunk is ~2.66 MiB at f16 and ~1.49 MiB at q8.
+  The prefill window is sized in bytes (`route.js` `FILL_BYTES` = 6 MiB: 2 chunks at f16, 4 at
+  q8), and a full link paces jobs instead of refusing them `busy` (net.js `send`'s `pace`). The
+  S5 phase 2 outage (E21 on a link holding 6.3–7.3 MiB) had 4 chunks of ~2.7 MiB in flight.
+  q8 stays opt-in: on tiny-dsv41 it is not greedy-identical to the one-peer reference (3x1: 6 of
+  8 replies identical, the others diverge from token 2 and token 20; 8x1, seven quantized hops:
+  0 of 8, prompt 0 diverging at token 12). f16 matches the reference in every row (3x1, 8x1;
+  plain, `--spec`, `--spec --pipelined`). Pacing gate: `mesh.gpu.test.mjs --only 3x1 --long
+  --high-water 65536` passes with 206 jobs paced; with `--no-pace` all 8 turns fail `busy`.
+  - The boundary log keeps the side at absolute positions; `log.sliceSide(past, n)` gives a
+    replay chunk's side, so local repair (`route.js` `replay`/`repair`/the `err` fix) rebuilds a
+    replacement peer. Boundaries at or below the last Engram block rebuild from the enqueuer
+    instead, since a replay carries no ids.
+- **Tests:**
+  - `tools/dsv41-side.test.mjs`: what crosses each boundary of the release, the wire round
+    trip, refusals, and the log's re-chunking for replay.
+  - `tools/net.test.mjs`: side framing through fragmentation.
+  - `tools/stage.test.mjs` bucket 08: a hop into a consumer refuses a missing side; a decode
+    hop ships one new row; and a replacement rebuilt from the log takes the next live job.
+  - GPU: `node tools/mesh.gpu.test.mjs --weights weights/tiny-dsv41 --source
+    raw:/weights/.hf-tiny-dsv41:f32 --only <row>`. 3x1 (`[0,4) [4,8) [8,12)`, top-k across the
+    first hop), 8x1 (top-k across 4, 7 and 9), 10x2deep, drop and offloaddisk match the
+    one-peer reference token for token.
+  - On this model the matrix's "different prompts produce different replies" check fails: the
+    random tiny model gives two prompts the same reply. "A different prefix changes the reply"
+    passes.
+
+## Speculation: verify and W-deep rollback (S3, `stage.js` `#ds*`)
+
+- **Verify jobs** run on the DeepSeek path as on the others: a job with `drafts` (ids = the last
+  token and the drafts, at most `SPEC_COLS` = 8 rows) has the head sample every row (`#finish`'s
+  `head && verify`), and the session's next job starts at `past + kept`. There is no replay slot
+  (`#specSlot` is never called) and no offload refusal: an offloading Runner verifies too
+  (decision (b); `pickDepth` prices it).
+- **Rollback is W-deep (W = `DS_SPEC_DEPTH` = 16, the Runner's `specDepth`).** Any job may start
+  up to W rows below the session's frontier; its `past` is the rewind command, on every peer.
+  Per-session state, audited against "the read set at P is a function of P":
+  - window ring: slot `pos % ring`, read by positions `pos .. pos + window - 1`. The ring has
+    `max(tMax, W)` slots past the window, so a restart's window was not overwritten by the
+    rejected rows, and the restart rewrites theirs before anyone reads them. No snapshot.
+  - compressed KV and indexer keys: row j is first read at `(j + 1) * ratio - 1`
+    (`index_scores` visibility), the position that writes it. No snapshot, at any ratio and
+    any depth.
+  - the ratio > 1 compressor's carry (`pend`, `pendN`): not position-addressed. Every pass also
+    stores its raw kv and gate rows at `pos % (W + ratio)` (`ck`, the checkpoints, f32, two
+    small `store_rows` in the pass); a rewind to `start` sets `pendN = start % ratio` and copies
+    the rows of `[start - pendN, start)` back (`dsSeek`, in the job's own pass, no readback).
+  - per pass only (no carry): index scores and top-k, the candidate mask, `main_hidden`.
+  - Engram rows come from the job's ids; the boundary and side logs are position-addressed and
+    their `len` follows each job's `past + T` (a rewind truncates them).
+  - The DSpark drafter's rings are written for committed rows only (`dsDraftAdvance` over the
+    kept rows), so they need no rollback.
+- **Refusals** change nothing and say so: a rewind deeper than W, or to or below the settled
+  watermark, throws `deep` ("no longer cached", counted cold and in `counts.deepRewind`). A job
+  carrying `cpos` settles positions `<= cpos`; one carrying an `epoch` older than the session's
+  newest is refused `fenced` (+`stale`). A head-fed (`auto`) job behind the frontier is still a
+  stale duplicate.
+- **Gates** (`node tools/verify.gpu.mjs tiny-dsv41`, section 5; `tools/stage.test.mjs` bucket 08):
+  - 111 one-row frames with 9 rewinds of 1–16 rows (6 onto the position that completes a
+    ratio-2 group, the rest onto group starts; 16 > window 8) give the sequential decode's
+    logits bit for bit, also with every slot the rejected frames wrote NaN-poisoned. Leaving
+    any one restored region unrestored (kv carry, gate carry, carry count) or the window ring
+    without its slack breaks it; a 17-deep rewind is refused.
+  - A T-row verify's rows equal one-row decode bit for bit, T = 2..8, at index top-k 4, 16 and
+    32 (`topk_radix` writes ascending index order in both paths, `sparse_attn` split and fold
+    fold the same chunks in the same order). **Real weights (top-k 512) must be re-checked
+    in S5**: the tiny model's stores hold at most ~90 rows.
+  - Greedy with speculation equals plain greedy for 61 tokens: DSpark drafts (block 3 and 7),
+    forced wrong drafts (zero accept) and the plain run's own tokens (full accept, 6.6 of 7).
+- **Cost (tiny model, RTX 3060 laptop):** the checkpoint rows read ~36 µs per pass at
+  kernel-level timing (two dispatches, each at its launch floor); a 16-deep seek's restore
+  ~35 µs. Verify pass GPU time 3.8 ms at T = 1 to 4.9 ms at T = 8.
+
+## Speculation: DSpark drafting on the head peer (S4, serial)
+
+- **Placement rule** (`split.js dsparkSpan`): the drafter lives on the peer holding the head and
+  every target layer, positions `[min(target) + 1, N)` (`[38, 42)` on the release, `[8, 12)` on
+  the tiny model), so one pass computes `main_hidden` and samples. `engine.js #maybeDspark` loads
+  it there (after the claim fills, after a reload, and once growth covers the span; a growing
+  head holder short of the span grows left first, `#dsparkLeft`). Anywhere else, or past the VRAM
+  limit, it says why and speculation drafts from the chat only (n-gram lookup). Upstream,
+  `route.js plan()` prefers exits at or before the span over ones that hand the line's last
+  peer a cursor inside it, when that costs no extra hop. The drafter's own embedding copy (the
+  head peer rarely holds position 0) is priced in `mtpBytes(…, { wte: true })` (~660 MiB at q8)
+  and `tools/dsv41-budget.mjs`; a per-draft row gather was not worth a round trip.
+- **Runner** (`stage.js attachDspark`, `#dsAfter`): every job that crosses all the target layers
+  and reaches the end of the line (prefill chunk, last chunk, plain decode, replay) advances the
+  session's rings (`frame.dc`) in its own pass; a verify advances over its kept rows after
+  sampling. A loop job with `loop.spec` then drafts one block (`loop.block`, else the Runner's
+  `dsparkBlock`, the trained size; ≤ `SPEC_COLS - 1`) after the sampled token in a second
+  submit, before the next pass. A session whose rows skipped this peer's target layers stops
+  drafting until it restarts at 0 (`dc.fed`).
+- **Reply:** the head's result carries `mtp` (draft ids) and `mtpConf` (confidence per position);
+  both stay on the head peer. `route.js feed()` takes DSpark's block first (cut at the first
+  position under `loop.conf`, default none), else n-gram lookup, capped by `pickDepth`. The
+  `tok` answer to a verify carries `spec: { k, acc, src, conf }`; `profile.js specSummary` gives
+  tokens per pass, acceptance by position, and `[position, confidence, accepted]` pairs (S5).
+- **Knobs:** generate options `specConf`, `specBlock` (carried in `loop`); Engine `dspark`,
+  `dsparkBlock` (`?mtp=1&dsblock=N` on the dev harness; the CLI loads the drafter).
+- **Gate:** `node tools/mesh.gpu.test.mjs --weights weights/tiny-dsv41 --source
+  raw:/weights/.hf-tiny-dsv41:f32 --only 3x1 --spec` (and 8x1): `--spec` keeps the span on the
+  last peer of a chain and prints tokens per pass.
+
+## Speculation: pipelined (S4b, `route.js` pipeStep, `stage.js` #dsPrepare / #dsPipeFinish)
+
+Ported from leyten/shard's `coordinate_dspark_pipelined` (Apache-2.0; their
+`docs/V4_PIPELINED_SPEC.md` §9). Opt-in: generate option `pipelined` with `spec`
+(`--pipelined` on `clusterchat connect`, `--spec --pipelined` on
+`tools/mesh.gpu.test.mjs`). Off, nothing changes: no `epoch` on any job, so every
+check below is skipped and the serial S4 path runs as before.
+
+- **Who is the coordinator.** The head peer: it holds the drafter (`dsparkSpan`) and
+  closes the loop, so the coordinator, the accept rule and the drafter are one peer.
+  The enqueuer receives the committed stream as a chain of plain one-token answers
+  (`streams`/`accept()` unchanged). Only DeepSeek V4.1 runs it (W-deep rollback);
+  with a penalty, on a PLE checkpoint or on another model the loop falls back to the
+  serial path (`pipeOpen` → `{ serial: true }`).
+- **The round.** The opener (the prompt's last chunk, carrying the loop's first epoch
+  `loop.id * 2^20`) commits m at c0 and returns a block drafted after it. The head
+  streams `[m] + block` as one-row frames at c0, c0+1, … (each its own job to the
+  entry, `auto`, `ids: [t]`), without waiting, at most W in flight (W = block + 1 by
+  construction, `pipeDepth` caps it, ≤ `DS_SPEC_DEPTH`). On the answer for the frame
+  at `pos` (sample m, the token at c = pos+1): nothing streamed at c → stream
+  `[m] + block`; the frame at c carries m → accepted, and only if in-flight has fallen
+  to the refill floor (`pipeFloor`, default 1 = drain-only) does the block stream past
+  the deepest frame; another token → cancel: epoch+1, forget everything past pos,
+  stream `[m] + block` from c (its `past` is the rewind command on every peer). Every
+  reply token is a committed frame's sample, so the reply is plain decoding's.
+- **Accept rule on the head Runner** (`cache.pf = { cfront, mfront }`): the frame at q
+  is committed iff `q == cfront + 1` and its id is `mfront`. A rejected frame does not
+  move `cfront`, so everything behind it fails too. Only a committed frame advances the
+  drafter (one row, in its own pass); the coordinator cross-checks the Runner's `acc`
+  and hands the loop back (`nospec` err → the enqueuer re-sends plain) on a mismatch.
+- **Lazy drafting** (shard's `_hints`): a frame whose reply provably cannot be the one
+  the round refills from carries `dnxt` (the token streamed after it); the deepest frame
+  of a floor-1 burst carries `dprev` (dereferenced on the head: the first draft of the
+  block the frame before it returned). A hinted committed frame drafts only if its sample
+  disagrees, in a second submit after sampling. An unhinted committed frame drafts in its
+  own pass when greedy (`argmax_rows` → `dsDraft` with a GPU token, `dsDraftCopy` into the
+  same submit, its readback mapped alongside the logits'); the block is used only if the
+  token it was drafted after equals the sample. `pipeLazy: false` drafts on every
+  committed frame.
+- **Wire (PROTOCOL 7).** Frames carry `epoch`, `cpos` (= c − 1: positions ≤ cpos are
+  settled; the deepest rewind possible is to c), their id to the end of the line, `dnxt`
+  / `dprev`, and `loop.pipe` (`floor`, `depth`, `lazy`, `test`). A peer whose session has
+  seen a newer epoch refuses the frame in `#dsSeekPlan` before touching anything; route.js
+  passes it on along the session's cut with no payload, marked `fenced`, and every later
+  peer passes a `fenced` frame on without running it; the head counts it (`stale`,
+  `fenced`). A non-`auto` job opening a newer epoch also lifts the settled watermark. A
+  pipelined frame may queue `specDepth + 1` deep per session (`MAX_SESSION_QUEUE` is 8).
+- **Several frames of a session in flight.** The coordinator's state is per position
+  (`sent`). A hop's ack wait and repair job follow the latest frame: on an ordered,
+  reliable channel the latest frame's ack covers every earlier one, and a local repair
+  replays the boundary log through the latest frame's `past` and re-sends it, covering
+  earlier rows. Their answers never come; the coordinator sees an answer of the current
+  epoch past its frontier and restarts from the frontier (`restarts`).
+- **Block size.** Pipelined frames lift the serial `SPEC_COLS − 1` clamp: `attachDspark`
+  sizes the drafter for `max(SPEC_COLS − 1, blockSize, trained)`, so `dsblock=8` runs.
+- **Instrumentation** (each committed `tok` carries `pipe`; `profile.js pipeSummary`):
+  `maxInflight`, `meanInflight`, `inflightTimeAvg`, `frames`, `framesPerToken`,
+  `cancels`, `g` (tokens per cycle), `accepted`, `byDepth`, `stale`, `fenced`, `drafts`,
+  `restarts`, `topups`, `draftMs` (second-submit drafts), per-peer ms. mesh.gpu prints them.
+- **Test hooks** (`opts.pipeTest`, through `loop.pipe.test`; mesh.gpu flags):
+  `oracle` (the reference reply) with `force: 'oracle' | 'wrong'` or `wrongMod: [k, j]`
+  replaces drafts (full accept / zero accept / cancels at chosen positions); `eos: K`
+  takes reply token K as end-of-text; `stale: K` injects a frame of an older epoch at the
+  deepest position with a wrong token. `?nofence=1` (Engine `dsDebug.noFence`) is the
+  mutation check.
+
+## Speculation: S5 phase 1 results (2026-12-16, one rented RTX 3090)
+
+Tool: `tools/dsv41-spec.gpu.mjs` (new, sibling of `dsv41-layers.gpu.mjs`; usable on any box of
+the later fleet). Real weights for blocks 37–39, the drafter (`mtp.*`), `embed` and `head`,
+converted online through `web/hf/` and kept by `cli/hf-cache.js` (`--cache`, plus
+`--cache-alt DIR:REGEX` for a second root). Blocks 20 and 36 run upstream (dense weights only,
+routed experts borrowed from block 37) so that 37–39 read a real-scale owner store (layer 20,
+ratio 1) and index top-k (source 36, k = 512 of 2048 context rows), as the head peer receives
+them in the side payload. The stream into 37 is not the model's, since blocks 0–19 and 21–35
+are skipped. So routing, hit rates and drafted tokens are not realistic; the shapes, kernels and
+selection sizes are. Dawn on this box exposes no `shader-f16`, so the KV stores are f32. Load
+average was ~5–7 from the image's desktop services; the GPU was otherwise idle (P8, 1 MiB).
+Keep-warm was on, its queued rounds drained before each timed step.
+
+**1. Multi-row vs one-row at top-k 512: bit-equal.** A T-row pass through 20, 36, 37–39
+and the head, with 38 and 39 offloaded (pool cuts), against T one-row passes at the same
+positions, T = 2..9. 0 differing words in the logits, the stream after block 39, the index
+top-k rows and `main_hidden`, at every T (`--tests bits`). No fix needed. `topk_radix` emits
+ascending indices in both paths, and the q8 `rows` GEMV equals the one-row GEMV.
+
+**2. Draft cost (GPU, timestamps, best/median of 20, position 2048):**
+
+| | ms |
+|---|--:|
+| `dsDraft` block 5 | 6.29 / 6.36 |
+| `dsDraft` block 8 | 8.13 / 8.19 |
+| `dsDraftAdvance`, one row | 0.33 |
+
+This is above S2's 4–5 / 7 ms estimate. Block 5 splits as: matmuls 3.3 ms (the head
+5120→129280 alone 1.57), MoE 2.0, `grouped_gemv` 0.4, Markov 0.33. Block 8 adds 1.9 ms.
+
+**3. Verify pass vs T, per layer.** Wall ms from submit to done, best/median of 20. Resident
+layers also show GPU time. The offloaded layer has a 134-slot pool, experts in the RAM tier.
+
+| T | resident (block 37) | offloaded, steady (misses/step) | offloaded, pool emptied each step (misses) |
+|--:|--:|--:|--:|
+| 1 | 1.35 / 1.38 (GPU 0.85) | 1.42 / 1.44 (0.1) | 6.03 / 6.11 (6.0) |
+| 2 | 1.64 / 1.66 (GPU 1.18) | 1.72 / 1.74 (0.2) | 8.01 / 10.24 (10.6) |
+| 4 | 2.39 / 2.42 (GPU 1.90) | 2.47 / 3.53 (1.3) | 13.80 / 16.72 (18.4) |
+| 6 | 3.28 / 3.31 (GPU 2.82) | 3.34 / 5.33 (1.9) | 19.08 / 21.99 (24.3) |
+| 8 | 3.69 / 3.74 (GPU 3.21) | 3.75 / 5.62 (1.9) | 19.54 / 25.33 (29.2) |
+| 9 | 4.32 / 4.36 (GPU 3.87) | 4.43 / 6.95 (2.9) | 23.87 / 29.68 (32.8) |
+
+A miss costs ~0.75 ms (an 18.8 MB record over PCIe at ~24 GB/s). The steady hit rate here
+is optimistic: the stream is not the model's.
+
+**4. The head peer's one-row frame:** blocks 37 (resident), 38 and 39 (offloaded, 134 slots),
+plus advance, head, argmax and draft in one submit with the cuts. Wall ms from submit until
+both readbacks are mapped, best/median of 20:
+
+| draft | steady | pool emptied each frame (12 misses) |
+|---|--:|--:|
+| none | 6.07 / 6.12 | 15.22 / 15.52 |
+| block 5 | 13.83 / 13.95 | 22.96 / 23.27 |
+| block 8 | 15.79 / 15.87 | 24.95 / 25.31 |
+
+The draft is ~55% of a steady frame, which is shard's "drafter is the bottleneck" finding.
+Lazy drafting (S4b) already skips it on frames whose block is not consumed.
+
+**5. Sanity.** The drafter on a real prompt over the partial stack gives in-range ids with
+finite confidences: "\n+1–7. \n", confidences −1.7..0.04. It says nothing about acceptance;
+that needs the full model.
+
+**Decision (b):** verifying on offloading peers is acceptable while the pool hits: within
+~0.1 ms of resident at T = 1–2, and ≤ +2.6 ms median at T = 9. With every expert missing it
+is ~6 ms per layer at T = 1 and ~30 ms at T = 9. Pipelined frames are one row each, so the
+per-frame worst case is T = 1's. Keep `pickDepth` pricing serial verifies. On the fleet,
+measure the real hit rate (`store.counts`) before trusting the steady column.
+
+**Block size to try first on 8 boxes: 8** (in-flight cap 9). A lap of 8 hops is ~250–300 ms,
+so in-flight depth binds long before the head's ~16 ms frame does (~60 frames/s against
+~30 frames/s of ring). Block 8's draft costs only 1.9 ms more than block 5's. Then sweep block 5.
+
+**Next cost to cut, if the head becomes the binding stage:** the draft's head matmul (1.6 ms,
+~420 GB/s on the q8 rows kernel), and the drafter MoE.
+
+**On the box** (`ssh -p 42844 root@185.113.120.195`): code in `/root/cc`; converted files
+under `/root/cc-cache/hf/<key>/` (24 GiB: client, lm_head, blocks 20/36/37/38/39 and their
+37–39 experts, mtp.bin) and `/dev/shm/cc-cache/hf/<key>/` (6.8 GiB: `mtp.{0,1,2}.experts.bin`;
+tmpfs, gone on a restart). The disk is 77% full. Logs are in `/root/cc/s5/`. Rerun with:
+
+```
+cd /root/cc && . /opt/nvm/nvm.sh
+timeout 1800 node tools/dsv41-spec.gpu.mjs --cache /root/cc-cache \
+  --cache-alt "/dev/shm/cc-cache:^mtp\.\d\.experts" --dspark --offload 38,39 \
+  --ctx 2048 --tests bits,draft,frame,sanity [--evict]
+timeout 1200 node tools/dsv41-spec.gpu.mjs --cache /root/cc-cache --offload 39 --tests verify [--evict]
+```

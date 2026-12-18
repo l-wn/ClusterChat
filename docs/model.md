@@ -1,10 +1,26 @@
 # The model math
 
 What the WGSL kernels in `web/model/kernels.js` compute, and how
-`web/model/model.js` strings them into a forward pass. Two block kinds are
-supported: the Llama-style full-attention block (SmolLM2, Llama 3.x, and
-Qwen3.8-27B's full-attention layers) and Gated DeltaNet (Qwen3.8-27B's
-linear-attention layers).
+`web/model/model.js` strings them into a forward pass.
+
+## Supported architectures
+
+`tools/convert_hf.py` converts a Hugging Face checkpoint and rejects any
+architecture the kernels do not implement:
+
+- **Llama-style decoder blocks** (RMSNorm, GQA/MHA, RoPE including Llama 3.1
+  scaling, SwiGLU, tied or untied LM head): SmolLM2 and Llama 3.x.
+- **Qwen 3 / 3.5 / 3.8** (`qwen3`, `qwen3_moe`, `qwen3_next`, `qwen3_5`,
+  `qwen3_5_moe`): QK-norm, MoE with shared expert, Gated DeltaNet
+  linear-attention layers mixed with gated full-attention layers, partial RoPE,
+  and MTP draft head. Text only.
+- **Qwen 4** (`qwen4_moe`, `qwen4_exp`, including `Qwen/Qwen4-35B-A3B`): 3:1
+  Gated DeltaNet / Qwen Sparse Attention (QSA) with an MQA block indexer (up to
+  32K context), 4-stream hyper-connections, n-gram PLE table range-read from
+  `ple.bin`, MoE with expert offloading to RAM/disk, and the Qwen4 chat
+  encoding protocol. Text only.
+
+Weights are stored as f32, f16 or q8. The tokenizer must be byte-level BPE.
 
 Every dimension comes from the checkpoint's manifest (`dimsFromManifest()` in
 `web/model/loader.js`). `DIMS` in `kernels.js` holds SmolLM2-135M's values and
