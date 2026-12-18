@@ -112,9 +112,9 @@ export async function boot() {
     if (!adapter) throw new Error('WebGPU is present but no adapter was returned. It is likely disabled.');
 
     // The embedding table is larger than the default 128 MiB binding limit.
-    // 2 GiB fits Qwen3.8-27B's ~1.27 GiB q8 wte and lm_head. Clamped to the
-    // adapter's limit.
-    const want = 2 * (1 << 30);
+    // 4 GiB fits Qwen3.8-27B's ~1.27 GiB q8 wte and DeepSeek-V4.1's ~2.11 GiB
+    // 384-expert MXFP4 slice tables. Clamped to the adapter's limit.
+    const want = 4 * 2 ** 30;
     // shader-f16 is needed only for f16 weights. Without it an f16 checkpoint
     // fails in loader.js with an error message.
     const device = await adapter.requestDevice({
@@ -122,6 +122,7 @@ export async function boot() {
         requiredLimits: {
             maxBufferSize: Math.min(want, adapter.limits.maxBufferSize),
             maxStorageBufferBindingSize: Math.min(want, adapter.limits.maxStorageBufferBindingSize),
+            maxStorageBuffersPerShaderStage: Math.min(16, adapter.limits.maxStorageBuffersPerShaderStage),
         },
     });
     device.lost.then((info) => {

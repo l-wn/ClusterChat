@@ -24,6 +24,7 @@
 // to a GPU, so it has its own recipe kind ('ple').
 
 import { checkConfig, withDefaults, VERIFIED_TYPES, LLAMA3_ROPE_KEYS, isQwen4 } from './config.js';
+import { isDsv41, configProblems as dsv41Config, checkTensors as dsv41Tensors, describeDsv41 } from './dsv41.js';
 
 export const Q8_GROUP = 64;
 export const EXPERT_ALIGN = 4096;
@@ -159,7 +160,7 @@ export function textConfig(config) {
 
 const FLOAT_DTYPES = new Set(['F32', 'F16', 'BF16', 'F64']);
 
-class RecipeError extends Error {
+export class RecipeError extends Error {
     constructor(message) {
         super(message);
         this.permanent = true;
@@ -472,6 +473,14 @@ export function checkSupported(cfg, keys, dims, dtype) {
 export function reasons(config, keys, dtype = 'q8') {
     const filled = withDefaults(textConfig(config));
     const cfg = filled.cfg;
+    if (isDsv41(cfg.model_type)) {
+        // Its values are checked once its keys are known, and its tensors
+        // once its values are (the tensor diff reads the layer lists).
+        let cfgErrors = [...checkConfig(config), ...filled.errors];
+        if (!cfgErrors.length) cfgErrors = dsv41Config(cfg);
+        const parts = { config: cfgErrors, weights: cfgErrors.length ? [] : dsv41Tensors(cfg, keys, dtype) };
+        return { errors: [...parts.config, ...parts.weights], parts, cfg, dims: null };
+    }
     const dims = readDims(cfg);
     const parts = { config: [...checkConfig(config), ...filled.errors],
                     weights: checkSupported(cfg, keys, dims, dtype) };
@@ -480,7 +489,7 @@ export function reasons(config, keys, dtype = 'q8') {
 
 // --- recipes ---
 
-class Recipes {
+export class Recipes {
     constructor(keys) { this.keys = keys; }
 
     shapeOf(key) {
@@ -644,16 +653,31 @@ function expertTensors(R, p, e) {
 
 const width = (shape) => count(shape.slice(1));
 
-// The dtype one tensor is stored in. A q8 build keeps 1-D weights (norms) and
-// the FORCE_F32 names in f32.
+// The dtype one tensor is stored in. A q8 build keeps 1-D weights (norms),
+// the FORCE_F32 names and specs marked `f32` in f32. A spec with `stored` is
+// copied in its source format whatever the build (DeepSeek V4.1's MXFP4
+// experts).
 export function storedDtype(spec, dtype) {
-    if (ALWAYS_F32.has(spec.name)) return 'f32';
+    if (spec.stored) return spec.stored;
+    if (spec.f32 || ALWAYS_F32.has(spec.name)) return 'f32';
     return dtype === 'q8' && (spec.shape.length < 2 || FORCE_F32.has(spec.name)) ? 'f32' : dtype;
 }
+
+// MXFP4: 2 e2m1 values per byte along K (low nibble first, so a u32 holds 8
+// in order), then one e8m0 byte per MXFP4_GROUP of them.
+export const MXFP4_GROUP = 32;
 
 function entry(spec, dtype, offset) {
     const per = storedDtype(spec, dtype);
     const n = count(spec.shape);
+    if (per === 'mxfp4') {
+        const [rows, K] = spec.shape;
+        if (spec.shape.length !== 2 || K % MXFP4_GROUP) {
+            throw new RecipeError(`${spec.name}: mxfp4 expects a 2-D weight with K a multiple of ${MXFP4_GROUP}, got [${spec.shape}]`);
+        }
+        return { name: spec.name, shape: spec.shape, offset, size: n / 2, dtype: 'mxfp4', group: MXFP4_GROUP,
+                 scales_offset: offset + n / 2, scales_size: n / MXFP4_GROUP };
+    }
     if (per !== 'q8') {
         return { name: spec.name, shape: spec.shape, offset, size: n * (per === 'f16' ? 2 : 4), dtype: per };
     }
@@ -667,7 +691,7 @@ function entry(spec, dtype, offset) {
 
 const entryBytes = (e) => e.size + (e.scales_size ?? 0);
 
-function layout(specs, dtype) {
+export function layout(specs, dtype) {
     const entries = [];
     let at = 0;
     for (const spec of specs) {
@@ -680,8 +704,18 @@ function layout(specs, dtype) {
 
 // Check every part against its source's real size, so a wrong assumption
 // about a layout fails here and not as garbage weights.
-function validate(specs, keys) {
+export function validate(specs, keys) {
     for (const spec of specs) {
+        if (spec.stored === 'mxfp4') {
+            const [rows, K] = spec.shape;
+            const w = keys.get(spec.raw.weight), sc = keys.get(spec.raw.scale);
+            if (!w || !sc || w.dtype !== 'I8' || sc.dtype !== 'F8_E8M0' || !same(w.shape, [rows, K / 2])
+                || !same(sc.shape, [rows, K / MXFP4_GROUP])) {
+                throw new RecipeError(`${spec.name}: ${spec.raw.weight} must be packed e2m1 [${rows}, ${K / 2}] (I8) ` +
+                    `with ${spec.raw.scale} [${rows}, ${K / MXFP4_GROUP}] (F8_E8M0)`);
+            }
+            continue;
+        }
         const w = width(spec.shape) || 1;
         const srcW = spec.srcWidth ?? w;
         let rows = 0;
@@ -709,8 +743,12 @@ function validate(specs, keys) {
 // from its integer tensors by the caller (they go into the manifest):
 // { layer_multipliers: [decimal strings], ngram_heads_offsets: [numbers],
 //   ngram_heads_vocab_sizes: [numbers] }.
+//
+// `where(key)` → { path, at, bytes } places a source tensor in its shard
+// (source.js passes it): DeepSeek V4.1's manifest points into the checkpoint
+// for its Engram tables.
 export function describe(config, keys, { model, dtype = 'q8', tok = {}, mtpVocab = MTP_DRAFT_VOCAB,
-                                         buffers = null } = {}) {
+                                         buffers = null, where = null } = {}) {
     if (!['f32', 'f16', 'q8'].includes(dtype)) throw new Error(`dtype ${dtype}: one of f32, f16, q8`);
     // The config is read strictly first (config.js): a setting this code does
     // not know refuses the model, since it could change the arithmetic
@@ -718,6 +756,10 @@ export function describe(config, keys, { model, dtype = 'q8', tok = {}, mtpVocab
     // config leaves out, and the tensors are diffed against the forward pass.
     const { errors, cfg, dims: d } = reasons(config, keys, dtype);
     if (errors.length) return { errors };
+    if (isDsv41(cfg.model_type)) {
+        if (!where) return { errors: ['DeepSeek V4.1 needs the shard positions of its Engram tables (describe `where`)'] };
+        return describeDsv41(config, cfg, keys, { model, dtype, tok, where });
+    }
 
     const { nLayer, hidden, nHead, nKv, headDim, layerTypes, hybrid, moe, moeSet, theta, type, rope,
             hc, indexer, ple } = d;
@@ -995,5 +1037,6 @@ export function chatFormat(template) {
         return template.includes('enable_thinking') ? 'qwen' : 'chatml';
     }
     if (template.includes('<|start_header_id|>') && template.includes('<|eot_id|>')) return 'llama3';
+    if (template.includes('<｜User｜>') && template.includes('<｜Assistant｜>')) return 'deepseek_v41';
     return null;
 }

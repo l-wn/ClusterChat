@@ -36,13 +36,48 @@ Needs Node 18 or newer.
 ```
 clusterchat connect '<invite link>' | demo   join: the bridge is on, lending as you choose
 clusterchat gpu                              what this machine could lend, without joining
+clusterchat claude [args]                    start Claude Code on the cluster a running connect serves
+clusterchat setup opencode --write           add the cluster to ./opencode.json, keeping the rest
 clusterchat setup <tool>                     print the setup for claude-code or opencode
 clusterchat status                           what a running connect is doing
 clusterchat cache [clear]                    the downloaded model files kept on disk
 ```
 
-`connect` options: `--lend [GB|max]`, `--no-lend`, `--no-bridge`, `--direct`,
-`--port` (4747), `--host` (127.0.0.1), `--server` (for `demo`).
+### `connect` options
+
+| Option | Description |
+|---|---|
+| `--lend [GB\|max]` | Lend this GPU: the suggested amount, a specific number of GB of VRAM, or `max` (as much as fits). |
+| `--no-lend` | Bridge only; do not lend the GPU and do not prompt. |
+| `--no-bridge` | Lend only; do not start the local Anthropic/OpenAI API server. |
+| `--direct` | Allow direct GPU-to-GPU WebRTC links instead of relaying through TURN (faster, exposes IP to peers). |
+| `--no-relay` | Implies `--direct`; refuse TURN fallback to other direct peers (connect directly or not at all). |
+| `--port <n>` | Local bridge port (default `4747`). |
+| `--host <addr>` | Local bridge bind address (default `127.0.0.1`). |
+| `--token <str>` | Bearer token for the bridge (default `$CLUSTERCHAT_TOKEN`, else `~/.config/clusterchat/bridge.token`). |
+| `--server <url>` | Server URL for `connect demo` (default `$CLUSTERCHAT_SERVER`, else `https://clusterchat.io`). |
+| `--experts <mode>` | MoE expert offloading override: `ram`, `disk`, or `auto` (see [Running MoE models](#running-moe-models)). |
+| `--ram <GiB>` | System RAM budget for MoE experts (default ~1 GiB, which leaves `auto` on disk). |
+| `--at <lo>-<hi>` | Pin this peer to exact model positions `lo` through `hi-1` (`0` = embedding, `i+1` = block `i`, last = head). Disables automatic growth. |
+| `--engram <mode>` | DeepSeek-V4.1 Engram tables: local shard directory, `http` (live range reads), or `ram` (~95 GB per held layer). Default caches held layers on disk. |
+| `--wire <fmt>` | DeepSeek-V4.1 inter-peer activation format: `q8` (~half the bytes of `f16`, not bit-exact) or `f16` (default). |
+| `--pipelined` | DeepSeek-V4.1: stream speculative draft blocks as one-row frames around the ring (experimental). |
+| `--ple <path>` | Read a PLE model's `ple.bin` from a local path instead of HTTP range requests. |
+
+Run `clusterchat --help` for the complete reference.
+
+## Running MoE models
+
+Large Mixture-of-Experts models (such as Qwen 4 MoE or DeepSeek-V4.1) keep attention, dense layers, and hot experts in VRAM while offloading inactive routed experts to system RAM or disk:
+
+- **Set both VRAM (`--lend`) and system RAM (`--ram`).** By default, `--ram` is ~1 GiB, which leaves `--experts auto` on disk. To keep your slice's offloaded experts in RAM (much faster than disk on cache misses), pass `--ram <GiB>` explicitly, or force `--experts ram` (which claims available host RAM minus a 10% / 2 GiB margin):
+  ```bash
+  clusterchat connect '<invite link>' --lend 20 --ram 64 --experts auto --no-bridge
+  ```
+- **Account for overhead and container limits.** Parked experts in Dawn upload buffers use ~1.1x their raw size in system RAM. `clusterchat` checks both `/proc/meminfo` and cgroup limits and refuses a `--ram` pledge that exceeds available memory. Leave headroom for the OS and any other allocations (such as `--engram ram`).
+- **Use `--experts disk` on low-RAM machines.** Disk mode reads missed experts from `~/.cache/clusterchat` through the OS page cache. Fast NVMe storage helps, and keeping the cache warm across restarts avoids re-downloading.
+- **Pin slices on dedicated fleets with `--at`.** When coordinating multiple headless GPUs for a large MoE model, use `--at <lo>-<hi>` so each machine holds a predictable slice without competing for growth, and pair it with `--direct` (or `--no-relay`) when peers can reach each other directly.
+- **DeepSeek-V4.1 tips.** Leave `--engram` on its default (disk cache) unless you have ~95 GB of spare RAM per held layer for `--engram ram`. On WAN links, `--wire q8` cuts per-hop activation bandwidth roughly in half.
 
 ## Lend your GPU
 
@@ -250,13 +285,14 @@ for await (const ev of cluster.chat(req)) {
 ```
 
 Tests: `node tools/opencode-write.test.mjs` checks the opencode.json merge.
-`node tools/cli.test.mjs` (no GPU) checks the Qwen template against
-the checkpoint's own Jinja template and every protocol against a fake cluster.
-`node tools/vram.test.mjs` and `node tools/cache.test.mjs` check the memory
-suggestion and the weight cache. `node tools/cli.gpu.mjs` runs the client
-against a local cluster on a real GPU, and `node tools/cli.lend.gpu.mjs` runs
-it *as* the cluster's GPU: a browser prompting through it must get the
-browser worker's reply token for token, and a restart must load from the cache.
+`node tools/cli.test.mjs` (no GPU) checks the Qwen, Qwen4 and DeepSeek-V4.1
+templates and every protocol against a fake cluster. `node tools/vram.test.mjs`
+and `node tools/cache.test.mjs` check the memory suggestion and the weight
+cache. `node tools/cli.gpu.mjs` runs the client against a local cluster on a
+real GPU, `node tools/cli.dsv41.gpu.mjs` exercises DeepSeek-V4.1 end to end,
+and `node tools/cli.lend.gpu.mjs` runs the client *as* the cluster's GPU: a
+browser prompting through it must get the browser worker's reply token for
+token, and a restart must load from the cache.
 
 ## License
 

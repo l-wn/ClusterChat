@@ -362,15 +362,21 @@ Every peer computes the same link set from the same roster (`Mesh.wants`):
 The set is the symmetric closure of those and is not filtered on readiness (so
 clients are linked in). A claim's `lo` only falls and its `hi` only rises
 (except when a peer gives back a tail it never downloaded, which no session was
-routed through), so a link a live session depends on is never pruned. The lower id offers.
+routed through), so a link a live session depends on is never pruned. The lower
+id offers first; on open failures the offerer role alternates so asymmetric NATs
+try both directions, and a waiting peer takes over after `linkOpen` if no offer
+arrives.
 
 A link whose ICE fails, whose channel closes, or that has not opened 30 s after
-it was made is let go and offered again after a per-peer backoff (2 s doubling
-to 30 s, reset once a link to that peer opens). The retry needs no roster
-change. This matters for a spectator, whose only links are to the holders of
-position 0: with one such holder, a failed ICE attempt would otherwise leave
-it unable to prompt until someone joined or left. The higher id only drops its
-end and waits for the new offer. ICE is gathered fully
+it was made is let go and retried after a per-peer backoff (2 s doubling to
+30 s, reset once a link to that peer opens). The retry needs no roster change.
+This matters for a spectator, whose only links are to the holders of position 0:
+with one such holder, a failed ICE attempt would otherwise leave it unable to
+prompt until someone joined or left. If a previously-open link drops, whichever
+side noticed it re-offers immediately after backoff. When both peers have an
+unanswered outgoing offer in flight at once (glare), the lower id is impolite
+(keeps its offer) and the higher id is polite (drops its pending offer and
+answers). ICE is gathered fully
 before the offer is sent (no trickle), with STUN plus the TURN credentials the
 server hands out in the welcome: one per peer for a TURN server of our own
 (coturn's `use-auth-secret` scheme, `TURN_SECRET`), or a shared set minted
@@ -518,6 +524,32 @@ was measured at about 1%, from outlier channels near 200 against an rms near
 2). A reply therefore depends on where the cuts fall: it is identical for
 the same path, and close to, not bit-identical with, a one-peer run.
 
+**q8 rows (PROTOCOL 8, opt-in, DeepSeek V4.1 only).** A request with
+`wire: 'q8'` (`?wire=q8`, `clusterchat connect --wire q8`) has every hop frame
+its job's rows as q8: per row, blocks of 32 values share an f16 scale
+(`max|x| / 127`) and each value is an int8, all scales first, then all values
+(`net.js` `quantQ8`). `pack` stamps `q8: W` (the row width) on the header; the
+receiver gets f32 rows (`q * s`, exact). q8 is computed from each row's f16
+bits alone, so the boundary log keeps f16 and a replay or repair of any
+chunking frames the bytes the next peer first received; rows that arrived as q8
+and go on re-pack to the bytes they arrived in. At the release's width (20504)
+a row is 21786 B against 41008 B at f16. The one-peer path sends no rows, so it
+never quantizes.
+
+**Pacing (DeepSeek V4.1).** A job that would take a link past
+`SEND_HIGH_WATER` is queued per link in `net.js` and handed to the channel as
+it drains (`send(..., { pace: true })`, polled every `PACE_POLL_MS`), instead
+of being refused as `busy`. Once anything waits, every later stream-sized
+message on that link waits behind it, and so does a small one for a session
+with something waiting (acks go straight out), so delivery order is
+unchanged. `buffered()` counts the queue, so an ack wait sees a draining link
+as progress; a link that stops draining still ends in the ack cap and a `busy`
+refusal, and the session's queued messages are dropped then. Past `PACE_MAX`
+(32 MiB) queued, `send()` refuses as before. Every backed-up warning names
+what the channel holds, what waits here, and the drain rate since the last
+check (bytes the channel took less its growth, per second), so a stalled peer
+(~0) can be told from a slow link.
+
 Headers (`route.js`):
 
 ```
@@ -647,7 +679,9 @@ therefore costs the peers' own hops instead of a UK↔Thailand round trip.
 
 **Prefill** (`route.js` `sendFills()`). Every chunk of a prompt but the last is
 a prefill chunk (`fill: true`). Up to `PREFILL_WINDOW` (4 before backoff) of
-them are in flight at once, so the peers on a path work on different chunks at
+them are in flight at once (on DeepSeek V4.1 also no more than `FILL_BYTES`,
+¾ of `SEND_HIGH_WATER`, at the request's row wire plus the most side payload a
+row carries: 2 chunks at f16 and 4 at q8 on the release), so the peers on a path work on different chunks at
 the same time instead of waiting for each chunk's round trip. Loss on a hop
 halves the window (down to 1), so the mesh sends less into a link that is
 already dropping packets, and a run of clean acks wins a halving back. The

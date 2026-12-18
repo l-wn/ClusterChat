@@ -8,7 +8,7 @@
 // tensor quantized in chunks has the same bytes as one quantized whole.
 
 import { toF16 } from '../f16.js';
-import { Q8_GROUP, PLE_GROUP, storedDtype } from './ingest.js';
+import { Q8_GROUP, PLE_GROUP, storedDtype, layout } from './ingest.js';
 import { BYTES, PIECE, decode } from './safetensors.js';
 
 // Values read per chunk: 16 MiB of f32, one 8 MiB range of a bf16 checkpoint.
@@ -362,6 +362,125 @@ async function* pleBytes(shards, file, dtype, from, to, clip, signal = null) {
     }
 }
 
+// --- experts stored as many small tensors, copied as they are ---
+//
+// DeepSeek V4.1 keeps each routed expert's three matrices and their scales as
+// six separate tensors (2,304 per layer), one layer per shard, ordered by
+// name as strings: every scale (experts 0, 1, 10, 100, ...) before every
+// weight. Read one tensor at a time, a layer's experts would be ~2,300 range
+// requests to the CDN. So the pieces a stretch of records needs are sorted by
+// their place in the shard and merged into spans of up to SPAN_MAX, each one
+// request; records are then cut out of the spans in expert order.
+//
+// Memory is bounded by planning WINDOW_BYTES of pieces at a time (in record
+// order) and fetching one window ahead of the one being assembled.
+export const SPAN_MAX = 32 * 1024 * 1024;
+export const SPAN_GAP = 1024 * 1024;           // bytes read and thrown away to join two pieces
+export const WINDOW_BYTES = 128 * 1024 * 1024;
+const SPAN_PARALLEL = 4;
+
+// pieces: [{ path, at, bytes }] → spans [{ path, from, to, pieces }], each
+// piece in exactly one span, spans at most `max` bytes unless one piece is.
+export function planSpans(pieces, { max = SPAN_MAX, gap = SPAN_GAP } = {}) {
+    const sorted = [...pieces].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.at - b.at));
+    const spans = [];
+    let cur = null;
+    for (const p of sorted) {
+        const end = p.at + p.bytes;
+        if (cur && p.path === cur.path && p.at - cur.to <= gap && Math.max(cur.to, end) - cur.from <= max) {
+            cur.to = Math.max(cur.to, end);
+            cur.pieces.push(p);
+        } else {
+            cur = { path: p.path, from: p.at, to: end, pieces: [p] };
+            spans.push(cur);
+        }
+    }
+    return spans;
+}
+
+// At most `n` of the returned function's tasks run at once, in call order.
+function limiter(n) {
+    let active = 0;
+    const queue = [];
+    const pump = () => {
+        while (active < n && queue.length) {
+            active++;
+            const { fn, resolve, reject } = queue.shift();
+            fn().then(resolve, reject).finally(() => { active--; pump(); });
+        }
+    };
+    return (fn) => new Promise((resolve, reject) => { queue.push({ fn, resolve, reject }); pump(); });
+}
+
+async function* copiedRecords(shards, file, first, last, clip, signal) {
+    const ac = new AbortController();
+    const onAbort = () => ac.abort();
+    if (signal) {
+        if (signal.aborted) ac.abort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+    }
+    // Where each source tensor lands in its record (the same for every expert).
+    const { entries } = layout(file.expert(first), 'q8');
+    const piecesOf = (e) => file.expert(e).flatMap((spec, i) => {
+        const at = entries[i];
+        return [[spec.raw.weight, at.offset, at.size], [spec.raw.scale, at.scales_offset, at.scales_size]].map(([key, dst, size]) => {
+            const t = shards.info(key);
+            if (t.bytes !== size) throw new Error(`${key}: ${t.bytes} bytes where its record slot holds ${size}`);
+            return { path: t.path, at: t.at, bytes: t.bytes, e, dst };
+        });
+    });
+    const run = limiter(SPAN_PARALLEL);
+    const start = (s) => {
+        if (s >= last) return null;
+        const pieces = [];
+        let e = s, bytes = 0;
+        while (e < last) {
+            const ps = piecesOf(e);
+            const b = ps.reduce((a, p) => a + p.bytes, 0);
+            if (e > s && bytes + b > WINDOW_BYTES) break;
+            pieces.push(...ps);
+            bytes += b;
+            e++;
+        }
+        const spans = planSpans(pieces);
+        // The span the first record needs goes first.
+        const firstOf = (sp) => Math.min(...sp.pieces.map((p) => p.e));
+        spans.sort((a, b) => firstOf(a) - firstOf(b));
+        for (const sp of spans) {
+            sp.data = run(() => shards.span(sp.path, sp.from, sp.to, { signal: ac.signal }));
+            sp.data.catch(() => {});
+            for (const p of sp.pieces) p.span = sp;
+        }
+        const byExpert = new Map();
+        for (const p of pieces) {
+            if (!byExpert.has(p.e)) byExpert.set(p.e, []);
+            byExpert.get(p.e).push(p);
+        }
+        return { from: s, to: e, byExpert };
+    };
+    try {
+        let win = start(first);
+        let ahead = win && start(win.to);
+        while (win) {
+            for (let e = win.from; e < win.to; e++) {
+                const record = new Uint8Array(file.record);
+                for (const p of win.byExpert.get(e)) {
+                    const buf = await p.span.data;
+                    const lo = p.at - p.span.from;
+                    record.set(buf.subarray(lo, lo + p.bytes), p.dst);
+                }
+                const part = clip(record, e * file.record);
+                if (part) yield part;
+            }
+            win = ahead;
+            ahead = win && start(win.to);
+        }
+    } finally {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        ac.abort();
+    }
+}
+
 // A file's bytes, in order, as an async iterator of Uint8Array chunks.
 // `file` is one of ingest.js describe()'s files. `from`/`to` bound the bytes
 // wanted (to exclusive): tensors and expert records wholly outside the range
@@ -411,6 +530,10 @@ export async function* fileBytes(shards, file, dtype, { from = 0, to = file.size
     // zero-padded to the record size so a disk tier reads one aligned block.
     const first = Math.floor(from / file.record);
     const last = Math.min(file.count, Math.ceil(to / file.record));
+    if (first < last && file.expert(first).every((s) => s.stored)) {
+        yield* copiedRecords(shards, file, first, last, clip, signal);
+        return;
+    }
     const stacked = stackedLayout(shards, file, first, last);
     const ahead = stacked
         ? new StackedExpertAhead(shards, file, first, last, stacked, signal)

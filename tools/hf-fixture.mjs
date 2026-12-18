@@ -13,6 +13,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pleExpectedMultipliers } from '../web/hf/ingest.js';
+import { engramPrimes } from '../web/engram-params.js';
 
 function prng(seed) {
     let a = seed >>> 0;
@@ -357,7 +358,138 @@ function qwen3Next(dir) {
     writeCheckpoint(dir, config, tensors, 44);
 }
 
-export const FIXTURES = { llama, qwen2, 'qwen3-moe': qwen3Moe, 'qwen3.5': qwen35, 'qwen3.5-moe': qwen35Moe, 'qwen3-next': qwen3Next, qwen4, 'qwen4-moe': qwen4Moe };
+// Bytes for the quantized dtypes DeepSeek V4.1 ships: e4m3 without its NaN
+// codes, e8m0 scales near 1 (2^-7 .. 2^3), and packed e2m1 (any byte is two
+// valid values).
+function fillQuant(count, dtype, rand) {
+    const out = new Uint8Array(count);
+    for (let i = 0; i < count; i++) {
+        const r = rand() & 0xff;
+        out[i] = dtype === 'F8_E8M0' ? 120 + (r % 11) : dtype === 'F8_E4M3' && (r & 0x7f) === 0x7f ? r ^ 1 : r;
+    }
+    return out;
+}
+
+// safetensors' own order within a file (what the release's shards have):
+// by dtype, widest first, then by name as a string.
+const DTYPE_RANK = { F32: 0, BF16: 1, F8_E8M0: 2, F8_E4M3: 3, I8: 4 };
+
+// shards: [[[name, shape, dtype]]], one list per file, each written in
+// safetensors' order.
+function writeShards(dir, config, shards, seed) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(config, null, 2));
+    const rand = prng(seed);
+    const weightMap = {};
+    shards.forEach((list, s) => {
+        const file = `model-${String(s + 1).padStart(5, '0')}-of-${String(shards.length).padStart(5, '0')}.safetensors`;
+        const sorted = [...list].sort((a, b) => (DTYPE_RANK[a[2]] - DTYPE_RANK[b[2]]) || (a[0] < b[0] ? -1 : 1));
+        const header = { __metadata__: { format: 'pt' } };
+        const blobs = [];
+        let at = 0;
+        for (const [name, shape, dtype] of sorted) {
+            const bytes = ['F32', 'BF16'].includes(dtype) ? fill(count(shape), dtype, rand) : fillQuant(count(shape), dtype, rand);
+            header[name] = { dtype, shape, data_offsets: [at, at + bytes.byteLength] };
+            blobs.push(bytes);
+            at += bytes.byteLength;
+            weightMap[name] = file;
+        }
+        let json = JSON.stringify(header);
+        json += ' '.repeat((8 - (json.length % 8)) % 8);
+        const head = Buffer.alloc(8);
+        head.writeBigUInt64LE(BigInt(json.length));
+        fs.writeFileSync(path.join(dir, file), Buffer.concat([head, Buffer.from(json), ...blobs]));
+    });
+    fs.writeFileSync(path.join(dir, 'model.safetensors.index.json'),
+        JSON.stringify({ metadata: {}, weight_map: weightMap }, null, 2));
+}
+
+// DeepSeek V4.1 as the release ships it (docs/deepseek-v41.md): FP8 dense
+// linears with 32x32 e8m0 block scales, MXFP4 experts stored one tensor per
+// matrix, one layer per shard with every expert scale before every expert
+// weight in string order (24 experts: 0, 1, 10..19, 2, 20..23, 3, ...), the
+// Engram tables in shards of their own, and the vision tower, its image
+// routing bias and the draft layer to drop. Every layer kind: window-only
+// (0, 1), a ratio-2 KV owner (2), its consumer (3), a ratio-1 owner and
+// candidate source (4), and a later index source (5).
+function deepseekV41(dir) {
+    const D = 64, V = 300, nHead = 2, HD = 64, rope = 16, qr = 32, orank = 32, og = 2, nExp = 24, inter = 32;
+    const IH = 2, ID = 32, L = 6, EH = 32;
+    const text = {
+        model_type: 'deepseek_v41_text', vocab_size: V, hidden_size: D, moe_intermediate_size: inter,
+        num_hidden_layers: L, num_attention_heads: nHead, num_key_value_heads: 1, head_dim: HD,
+        qk_rope_head_dim: rope, q_lora_rank: qr, o_lora_rank: orank, o_groups: og, hidden_act: 'silu',
+        swiglu_limit: 10.0, rms_norm_eps: 1e-20, attention_bias: false, attention_dropout: 0.0,
+        initializer_range: 0.02, use_cache: true, tie_word_embeddings: false, max_position_embeddings: 4096,
+        rope_theta: 10000, rope_scaling: { rope_type: 'yarn', factor: 4, beta_fast: 32, beta_slow: 1,
+                                           original_max_position_embeddings: 32 },
+        n_routed_experts: nExp, n_shared_experts: 1, num_experts_per_tok: 2, scoring_func: 'sqrtsoftplus',
+        topk_method: 'noaux_tc', norm_topk_prob: true, routed_scaling_factor: 1.5, sliding_window: 4,
+        compress_ratios: [0, 0, 2, 2, 1, 1, 0], compress_rope_theta: 160000,
+        kv_source_layer_ids: [2, 4], index_source_layer_ids: [2, 4, 5], index_n_heads: IH, index_head_dim: ID,
+        index_topk: 4, candidate_source_layer_id: 4, candidate_topk_blocks: 2, candidate_block_size: 2,
+        hc_mult: 4, hc_sinkhorn_iters: 20, hc_eps: 1e-6, engram_layer_ids: [1, 3], engram_num_embeddings: [0, 0],
+        engram_max_ngram_size: 3, engram_vocab_size: 50, engram_n_heads: 2, engram_head_dim: EH,
+        engram_pad_token_id: 2, engram_compressed_vocab_size: 120, num_nextn_predict_layers: 1,
+        dspark_block_size: 0, dspark_noise_token_id: 1, dspark_target_layer_ids: [], dspark_markov_rank: 8,
+        dspark_n_routed_experts: 0, dspark_num_experts_per_tok: 0,
+    };
+    const rows = engramPrimes(text).map((layer) => layer.flat().reduce((a, b) => a + b, 0));
+    text.engram_num_embeddings = rows;
+    const config = {
+        architectures: ['DeepseekV41ForCausalLM'], model_type: 'deepseek_v41', dtype: 'bfloat16',
+        bos_token_id: 0, eos_token_id: 1, pad_token_id: 2, image_token_id: 299,
+        quantization_config: { quant_method: 'fp8', activation_scheme: 'dynamic', weight_block_size: [32, 32],
+                               scale_fmt: 'ue8m0', expert_dtype: 'fp4' },
+        text_config: text, vision_config: { hidden_size: 16 },
+    };
+    const fp8 = (name, out, K) => [[`${name}.weight`, [out, K], 'F8_E4M3'],
+                                   [`${name}.scale`, [Math.ceil(out / 32), Math.ceil(K / 32)], 'F8_E8M0']];
+    const fp4 = (name, out, K) => [[`${name}.weight`, [out, K / 2], 'I8'], [`${name}.scale`, [out, K / 32], 'F8_E8M0']];
+    const shards = [[['embed.weight', [V, D], 'BF16'], ['image_start', [D], 'BF16']]];
+    for (let i = 0; i < L; i++) {
+        const p = `layers.${i}`;
+        const t = [[`${p}.attn_norm.weight`, [D], 'BF16'], [`${p}.ffn_norm.weight`, [D], 'BF16'],
+            ...['attn', 'ffn'].flatMap((s) => [[`${p}.hc_${s}_fn`, [24, 4 * D], 'F32'],
+                [`${p}.hc_${s}_base`, [24], 'F32'], [`${p}.hc_${s}_scale`, [3], 'F32']]),
+            [`${p}.attn.attn_sink`, [nHead], 'F32'], [`${p}.attn.q_norm.weight`, [qr], 'BF16'],
+            [`${p}.attn.kv_norm.weight`, [HD], 'BF16'],
+            ...fp8(`${p}.attn.wq_a`, qr, D), ...fp8(`${p}.attn.wq_b`, nHead * HD, qr), ...fp8(`${p}.attn.wkv`, HD, D),
+            ...fp8(`${p}.attn.wo_a`, og * orank, nHead * HD / og), ...fp8(`${p}.attn.wo_b`, D, og * orank),
+            [`${p}.ffn.gate.weight`, [nExp, D], 'BF16'], [`${p}.ffn.gate.bias`, [nExp], 'F32'],
+            [`${p}.ffn.gate.bias_vl`, [nExp], 'F32'],
+            ...fp8(`${p}.ffn.shared_experts.w1`, inter, D), ...fp8(`${p}.ffn.shared_experts.w3`, inter, D),
+            ...fp8(`${p}.ffn.shared_experts.w2`, D, inter),
+            [`vision.blocks.${i}.norm1.weight`, [16], 'BF16']];
+        if (text.kv_source_layer_ids.includes(i)) {
+            t.push([`${p}.attn.compressor.wkv.weight`, [HD, D], 'BF16'], [`${p}.attn.compressor.norm.weight`, [HD], 'BF16'],
+                   [`${p}.attn.indexer.wk.weight`, [ID, HD], 'BF16'], [`${p}.attn.indexer.k_norm.weight`, [ID], 'BF16']);
+            if (text.compress_ratios[i] > 1) t.push([`${p}.attn.compressor.wgate.weight`, [HD, D], 'BF16']);
+        }
+        if (text.index_source_layer_ids.includes(i)) {
+            t.push(...fp8(`${p}.attn.indexer.wq_b`, IH * ID, qr), [`${p}.attn.indexer.weights_proj.weight`, [IH, D], 'BF16']);
+        }
+        if (text.engram_layer_ids.includes(i)) {
+            const n = (text.engram_max_ngram_size - 1) * text.engram_n_heads * EH;
+            t.push([`${p}.engram.q_weight`, [4, D], 'BF16'], [`${p}.engram.k_weight`, [4, D], 'BF16'],
+                   ...fp8(`${p}.engram.wkv`, 5 * D, n));
+        }
+        for (let e = 0; e < nExp; e++) {
+            t.push(...fp4(`${p}.ffn.experts.${e}.w1`, inter, D), ...fp4(`${p}.ffn.experts.${e}.w3`, inter, D),
+                   ...fp4(`${p}.ffn.experts.${e}.w2`, D, inter));
+        }
+        shards.push(t);
+    }
+    shards.push([['head.weight', [V, D], 'BF16'], ['norm.weight', [D], 'BF16'], ['mtp.0.attn_norm.weight', [D], 'BF16']]);
+    text.engram_layer_ids.forEach((i, k) => {
+        shards.push([[`layers.${i}.engram.embed.weight`, [rows[k], EH], 'F8_E4M3'],
+                     [`layers.${i}.engram.embed.scale`, [rows[k], EH / 32], 'F8_E8M0']]);
+    });
+    writeShards(dir, config, shards, 88);
+}
+
+export const FIXTURES = { llama, qwen2, 'qwen3-moe': qwen3Moe, 'qwen3.5': qwen35, 'qwen3.5-moe': qwen35Moe, 'qwen3-next': qwen3Next, qwen4, 'qwen4-moe': qwen4Moe,
+                          'deepseek-v41': deepseekV41 };
 
 // Builds every fixture under `root`, returning { name: dir }.
 export function buildFixtures(root) {

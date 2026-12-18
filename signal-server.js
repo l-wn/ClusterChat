@@ -682,13 +682,21 @@ wss.on('connection', (ws, req) => {
             }
 
             const id = nextId++;
+
+            // Mint ICE credentials before adding the peer to the room so no
+            // roster broadcast can advertise `id` (and trigger an offer) before
+            // this socket has received its `welcome` and learned its own id.
+            const ice = await iceServers(id);
+            if (ws.readyState !== ws.OPEN) {
+                if (key !== GLOBAL && !room.size) rooms.delete(key);
+                return;
+            }
+            if (room.full) {
+                if (key !== GLOBAL && !room.size) rooms.delete(key);
+                return safeClose(ws, CLOSE_FULL, 'this mesh is full');
+            }
             joined = { id, key, room };
             room.add(id, ws, clientName(m.client));
-
-            // Handlers are attached before this await: minting can take a round
-            // trip to Cloudflare, and an offer arriving meanwhile must be handled.
-            const ice = await iceServers(id);
-            if (!room.peers.has(id)) return;          // left during the mint
             send(ws, {
                 type: 'welcome', id, blocks: room.model.blocks, positions: room.model.positions,
                 minBlocks: room.model.minBlocks,

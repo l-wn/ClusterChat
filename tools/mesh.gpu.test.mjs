@@ -10,6 +10,34 @@
 //   node tools/mesh.gpu.test.mjs --round-trip        every row without the closed loop
 //   node tools/mesh.gpu.test.mjs --long              prompts of several T_MAX chunks
 //   node tools/mesh.gpu.test.mjs --no-batch          every job in a pass of its own
+//   node tools/mesh.gpu.test.mjs --spec              speculative decoding on (the head
+//                                                    holder loads its draft head; on
+//                                                    DeepSeek V4.1 the chains keep the
+//                                                    DSpark span on the last peer)
+//   node tools/mesh.gpu.test.mjs --spec --pipelined  pipelined speculation (DeepSeek V4.1
+//                                                    + DSpark, route.js pipeStep): one-row
+//                                                    frames, several in flight; prints
+//                                                    in-flight depth, frames per token, g.
+//                                                    Knobs: --pipe-floor N, --pipe-depth N,
+//                                                    --pipe-lazy 0. Test hooks (need the
+//                                                    reference row): --pipe-force oracle|wrong
+//                                                    (drafts replaced by the reference's
+//                                                    tokens: full / zero accept),
+//                                                    --pipe-wrong-mod k,j (oracle, but wrong at
+//                                                    positions p % k == j), --pipe-eos K (the
+//                                                    reply's token K is taken as end-of-text:
+//                                                    the reply must be the reference's first
+//                                                    K), --inject-stale K (a stale-epoch frame
+//                                                    once the reply has K tokens: must change
+//                                                    nothing) and --no-fence (every worker
+//                                                    believes it: some reply must differ)
+//   node tools/mesh.gpu.test.mjs --rows q8           DeepSeek V4.1's rows between peers as
+//                                                    q8 (generate's `wire`), not f16; the
+//                                                    congestion line prints bytes per row
+//   node tools/mesh.gpu.test.mjs --high-water N      every peer's links back up past N bytes
+//                                                    (net.js; with --long, DeepSeek's prefill
+//                                                    chunks are paced, not refused as busy);
+//                                                    --no-pace refuses as before pacing
 //   node tools/mesh.gpu.test.mjs --fuzz 12 --seed 3  random scenarios, each replayed
 //                                                    against a one-peer reference
 //
@@ -58,6 +86,47 @@ const LONG     = has('long');
 const ROUND_TRIP = has('round-trip');
 // Turn off batching on every worker (?batch=0), to compare with it on.
 const NO_BATCH = has('no-batch');
+// Speculative decoding on every prompt (`spec`), and `?mtp=1` on every worker.
+// --dsblock N: the DSpark block size. --spec-conf X: its confidence cut-off.
+const SPEC = has('spec');
+const DS_BLOCK = opt('dsblock', null);
+const SPEC_CONF = opt('spec-conf', null);
+// Pipelined speculation (S4b) and its test hooks (see the header).
+const PIPELINED = has('pipelined');
+const PIPE_FLOOR = opt('pipe-floor', null);
+const PIPE_DEPTH = opt('pipe-depth', null);
+const PIPE_LAZY = opt('pipe-lazy', null);
+const PIPE_FORCE = opt('pipe-force', null);
+const PIPE_WRONG_MOD = opt('pipe-wrong-mod', null);
+const PIPE_EOS = opt('pipe-eos', null);
+const INJECT_STALE = opt('inject-stale', null);
+const NO_FENCE = has('no-fence');
+const HIGH_WATER = opt('high-water', null);
+const NO_PACE = has('no-pace');
+// The row wire every prompt asks for (generate's `wire`): f16 (default) or q8.
+const ROWS = opt('rows', null);
+if (ROWS != null && !['f16', 'q8'].includes(ROWS)) {
+    console.error(`--rows ${ROWS}: expected f16 or q8`);
+    process.exit(2);
+}
+const PIPE_ORACLE = PIPE_FORCE != null || PIPE_WRONG_MOD != null;
+const pipeOpts = () => (!PIPELINED ? {} : {
+    pipelined: true,
+    ...(PIPE_FLOOR != null && { pipeFloor: Number(PIPE_FLOOR) }),
+    ...(PIPE_DEPTH != null && { pipeDepth: Number(PIPE_DEPTH) }),
+    ...(PIPE_LAZY === '0' && { pipeLazy: false }),
+    ...((PIPE_EOS != null || INJECT_STALE != null) && { pipeTest: {
+        ...(PIPE_EOS != null && { eos: Number(PIPE_EOS) }),
+        ...(INJECT_STALE != null && { stale: Number(INJECT_STALE) }) } }),
+});
+// The oracle hooks, per prompt: the reference's own reply.
+const pipeOracle = (ref) => ref.map((r) => ({ pipeTest: {
+    ...pipeOpts().pipeTest, oracle: r.ids, force: PIPE_FORCE ?? 'mixed',
+    ...(PIPE_WRONG_MOD != null && { wrongMod: PIPE_WRONG_MOD.split(',').map(Number) }) } }));
+if (PIPELINED && !SPEC) {
+    console.error('--pipelined needs --spec');
+    process.exit(2);
+}
 
 if (!['rtc', 'bc'].includes(WIRE)) {
     console.error(`--wire ${WIRE}: expected rtc or bc`);
@@ -74,6 +143,11 @@ const manifest = JSON.parse(
     await import('node:fs').then((fs) => fs.readFileSync(`${ROOT}/${WEIGHTS}/manifest.json`, 'utf8')));
 const L = manifest.n_layer;
 const N = positions(L);          // the embedding, every block, the head
+// DeepSeek V4.1's DSpark drafter needs its target layers and the head on one
+// peer (split.js dsparkSpan): with --spec, a chain keeps [span, N) whole on
+// its last peer and splits the rest.
+const DSPARK_FROM = SPEC && manifest.mtp?.dspark
+    ? Math.min(...manifest.mtp.dspark.target_layers) + 1 : null;
 
 // --- Topologies ---
 
@@ -81,6 +155,13 @@ const N = positions(L);          // the embedding, every block, the head
 // chain: every position is held once, r = 1, and every job crosses all n
 // peers.
 function chain(n) {
+    if (DSPARK_FROM != null && n > 1) {
+        const M = DSPARK_FROM, out = [];
+        for (let i = 0; i < n - 1; i++) {
+            out.push([Math.floor((i * M) / (n - 1)), Math.floor(((i + 1) * M) / (n - 1))]);
+        }
+        return [...out.filter(([lo, hi]) => hi > lo), [M, N]];
+    }
     const out = [];
     for (let i = 0; i < n; i++) {
         out.push([Math.floor((i * N) / n), Math.floor(((i + 1) * N) / n)]);
@@ -592,6 +673,9 @@ async function runScenario(browser, base, scenario, reference) {
         const opts = (i) => (workers[i] ? `role=worker&at=${workers[i][0]}-${workers[i][1]}`
                                         : `role=worker&floor=${scenario.floor ?? 1}`)
             + (scenario.sessions ? `&sessions=${scenario.sessions}` : '')
+            + (SPEC ? `&mtp=1${DS_BLOCK ? `&dsblock=${DS_BLOCK}` : ''}` : '')
+            + (NO_FENCE ? '&nofence=1' : '')
+            + (HIGH_WATER ? `&highwater=${HIGH_WATER}` : '') + (NO_PACE ? '&nopace=1' : '')
             + (scenario.waitMs !== undefined ? `&wait=${scenario.waitMs}` : '')
             + (scenario.pageTokens ? `&pages=${scenario.pageTokens}` : '')
             + (scenario.snapEvery ? `&snapevery=${scenario.snapEvery}` : '')
@@ -672,11 +756,16 @@ async function runScenario(browser, base, scenario, reference) {
         const spec = {
             prompts: list,
             opts: { maxTokens: scenario.tokens ?? TOKENS,
+                    ...(SPEC && { spec: true, ...(SPEC_CONF != null && { specConf: Number(SPEC_CONF) }) }),
+                    ...(SPEC && !scenario.reference && pipeOpts()),
+                    ...(ROWS && { wire: ROWS }),
                     ...(ROUND_TRIP ? { loop: false } : scenario.loop !== undefined && { loop: scenario.loop }),
                     ...(scenario.stopAfter && { stopAfter: scenario.stopAfter }) },
             fresh: !scenario.multiTurn,
             retryBusy: scenario.retryBusy ?? 0,
             gapMs: scenario.gapMs ?? 0,
+            ...(PIPELINED && PIPE_ORACLE && !scenario.reference && reference?.runs?.[0]
+                && { perTurn: pipeOracle(reference.runs[0]) }),
         };
         // `mixed`: every other asker uses the round trip.
         const specFor = (i) => (scenario.mixed && i % 2 ? { ...spec, opts: { ...spec.opts, loop: false } } : spec);
@@ -1142,6 +1231,66 @@ function check(row, reference) {
         }
     }
 
+    // Speculative decoding: tokens per decode pass, from each turn's
+    // profile (route.js specStats via profile.js specSummary).
+    const specs = all.map((r) => r.spec).filter(Boolean);
+    if (specs.length) {
+        const sum = (f) => specs.reduce((a, x) => a + f(x), 0);
+        const passes = sum((x) => x.passes), acc = sum((x) => x.accepted), ver = sum((x) => x.verifies);
+        const src = {};
+        for (const x of specs) for (const [k, v] of Object.entries(x.src ?? {})) src[k] = (src[k] ?? 0) + v;
+        const pos = [];
+        for (const x of specs) x.byPos.forEach((p, i) => {
+            const q = pos[i] ??= { d: 0, a: 0 };
+            q.d += p.drafted; q.a += p.accepted;
+        });
+        console.log(`    spec: ${((passes + acc) / passes).toFixed(2)} tokens per pass `
+            + `(${passes} passes, ${ver} verifies, ${sum((x) => x.drafted)} drafted, ${acc} accepted; `
+            + `drafts from ${JSON.stringify(src)}; acceptance by position `
+            + `${pos.map((q) => `${q.a}/${q.d}`).join(' ')})`);
+        const pairs = specs.flatMap((x) => x.pairs ?? []);
+        if (pairs.length) {
+            const m = (ok) => { const v = pairs.filter((p) => p[2] === ok).map((p) => p[1]);
+                                return v.length ? (v.reduce((a, b) => a + b, 0) / v.length).toFixed(3) : '-'; };
+            console.log(`    spec: DSpark confidence, mean when accepted ${m(true)}, when rejected ${m(false)} `
+                + `(${pairs.length} judged positions)`);
+        }
+    } else if (SPEC && !PIPELINED && !row.scenario?.reference) {
+        console.log('    spec: no turn verified a draft');
+    }
+    // Pipelined speculation (profile.js pipeSummary), over every turn.
+    const pipes = all.map((r) => r.pipe).filter(Boolean);
+    if (pipes.length) {
+        const sum = (f) => pipes.reduce((a, x) => a + (f(x) ?? 0), 0);
+        const toks = sum((x) => x.tokens), frames = sum((x) => x.frames);
+        const depth = [];
+        for (const x of pipes) x.byDepth.forEach(([h, t], i) => {
+            const d = depth[i] ??= [0, 0]; d[0] += h; d[1] += t;
+        });
+        const ms = pipes.map((x) => x.draftMs).filter((x) => x != null).sort((a, b) => a - b);
+        const tavg = pipes.filter((x) => x.inflightTimeAvg != null);
+        console.log(`    pipe: max_inflight ${Math.max(...pipes.map((x) => x.maxInflight))}, `
+            + `mean_inflight ${(sum((x) => x.meanInflight * x.tokens) / toks).toFixed(2)}, `
+            + `inflight_time_avg ${tavg.length ? (tavg.reduce((a, x) => a + x.inflightTimeAvg, 0) / tavg.length).toFixed(2) : '-'}, `
+            + `frames/token ${(frames / toks).toFixed(3)}, g ${(toks / sum((x) => x.cancels + 1)).toFixed(2)} `
+            + `(${toks} tokens, ${frames} frames, ${sum((x) => x.accepted)} accepted, ${sum((x) => x.cancels)} cancels, `
+            + `${sum((x) => x.restarts)} restarts, ${sum((x) => x.stale)} stale of which ${sum((x) => x.fenced)} fenced, `
+            + `${sum((x) => x.drafts)} blocks drafted, draft ms ${ms.length ? ms[ms.length >> 1] : '-'})`);
+        console.log(`    pipe: acceptance by depth ${depth.map(([h, t]) => `${h}/${t}`).join(' ')}`);
+        const peers = new Map();
+        for (const x of pipes) for (const p of x.peers) {
+            const k = `${p.from}-${p.to}`;
+            (peers.get(k) ?? peers.set(k, []).get(k)).push(p.ms);
+        }
+        console.log(`    pipe: per-peer ms ${[...peers].map(([k, v]) => `[${k}) ${(v.reduce((a, b) => a + b, 0) / v.length).toFixed(2)}`).join(' · ')}`);
+        if (INJECT_STALE != null && !NO_FENCE) {
+            ok(`${row.name}: the injected stale-epoch frames reached the head fenced`, sum((x) => x.fenced) > 0,
+                'no answer came back fenced: the injection never ran, or a peer computed it');
+        }
+    } else if (PIPELINED && !row.scenario?.reference) {
+        console.log('    pipe: no turn ran pipelined');
+    }
+
     const ms = all.filter((r) => r.ok).map((r) => r.ms);
     const tokens = all.reduce((n, r) => n + r.ids.length, 0);
     console.log(`    ${all.length} turns, ${tokens} tokens, ${(row.wall / 1000).toFixed(1)}s ` +
@@ -1300,6 +1449,15 @@ function check(row, reference) {
         const sum = (f) => congestions.reduce((n, c) => n + (c[f] ?? 0), 0);
         console.log(`    congestion: ${sum('extended')} waits re-armed, ${sum('dead')} ` +
             `declared dead anyway, ${sum('backoff')} backoffs in force`);
+        // Bytes per row on the wire (net.js rowStats: header and side
+        // included), and messages paced on a full link (net.js pacing).
+        const rs = (f) => congestions.reduce((n, c) => n + (c.rows?.[f] ?? 0), 0);
+        const ps = (f) => congestions.reduce((n, c) => n + (c.paced?.[f] ?? 0), 0);
+        if (rs('rows') > 0) {
+            console.log(`    wire: ${rs('jobs')} jobs with rows, ${rs('rows')} rows, ` +
+                `${(rs('bytes') / rs('rows')).toFixed(0)} B/row (${ROWS ?? 'f16'}), ` +
+                `${ps('queued')} paced, ${ps('dropped')} dropped from a pacing queue`);
+        }
     }
 
     const ladder = all.flatMap((r) => r.events ?? []);
@@ -1414,16 +1572,32 @@ function check(row, reference) {
     // held it to a one-peer run of its own prompts, which is the same check.
     if (row.scenario?.long) return;
 
+    // --pipe-eos K: the reply ends where the head was told token K was
+    // end-of-text, so it is the reference's first K tokens.
+    const cutAt = PIPELINED && PIPE_EOS != null ? Number(PIPE_EOS) : null;
+    const wantIds = (w) => (cutAt != null ? w.ids.slice(0, cutAt) : w.ids);
     const wrong = [];
     for (const run of row.runs) {
         for (const [i, got] of run.entries()) {
             if (!got.ok) continue;
             const w = want[i];
-            if (got.ids.join(',') === w.ids.join(',')) continue;
-            wrong.push({ i, prompt: got.prompt, got: got.ids, want: w.ids, path: got.path });
+            if (got.ids.join(',') === wantIds(w).join(',')) continue;
+            wrong.push({ i, prompt: got.prompt, got: got.ids, want: wantIds(w), path: got.path });
         }
     }
-    ok(`${row.name}: every reply matches the single-peer reference`, wrong.length === 0,
+    if (PIPELINED && NO_FENCE) {
+        // The mutation check: with the fence off, the injected stale frame is
+        // believed, and it must show.
+        ok(`${row.name}: with the fence off, the stale frame corrupts a reply (the fence is load-bearing)`,
+            wrong.length > 0, 'every reply still matches: the injection proves nothing about the fence');
+        if (wrong.length) {
+            console.log(`    ${wrong.length} replies differ; first, prompt ${wrong[0].i}:\n`
+                + `        got  ${JSON.stringify(wrong[0].got)}\n        want ${JSON.stringify(wrong[0].want)}`);
+        }
+        return;
+    }
+    ok(`${row.name}: every reply matches the single-peer reference`
+        + (cutAt != null ? ` (its first ${cutAt} tokens)` : ''), wrong.length === 0,
         wrong.length ? `${wrong.length} replies differ. first, prompt ${wrong[0].i}:\n` +
             `        got  ${JSON.stringify(wrong[0].got)}\n` +
             `        want ${JSON.stringify(wrong[0].want)}\n` +
@@ -1435,7 +1609,7 @@ function check(row, reference) {
     const short = [];
     for (const run of row.runs) {
         for (const [i, got] of run.entries()) {
-            if (got.ok && got.ids.length < want[i].ids.length) {
+            if (got.ok && got.ids.length < wantIds(want[i]).length) {
                 short.push({ prompt: i, got: got.ids.length, want: want[i].ids.length,
                              stopped: got.stopped });
             }

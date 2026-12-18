@@ -15,8 +15,9 @@
 import './stub-gpu.mjs';
 import { makeGpu } from './stub-gpu.mjs';
 import { makeExpertStore, recordGeom, ExpertT1, StageRing, UPLOAD_COST, READ_COST,
-         expertHostPlan, defaultExpertRam } from '../web/model/experts.js';
+         expertHostPlan, defaultExpertRam, setUploadCost } from '../web/model/experts.js';
 import { q8Of } from '../web/model/kernels.js';
+import { mxfp4Of } from '../web/model/kernels-dsv41.js';
 
 let pass = 0, fail = 0;
 const ok = (name, cond, detail = '') => {
@@ -148,6 +149,32 @@ console.log('\nram mode: the parked tier enforces its RAM pledge');
     let threw = '';
     try { store.park(0, fileBytes()); } catch (err) { threw = err.message; }
     ok('parking past ramBytes throws', /RAM this peer lends/.test(threw), threw);
+}
+
+console.log('\nram mode: the CLI\'s own upload cost (setUploadCost) moves the guard');
+{
+    const browser = UPLOAD_COST;
+    eq('the browser\'s cost is 2.5 by default', browser, 2.5);
+    const { device } = world();
+    // 8 records at 1.25x fit a pledge that refuses them at 2.5x.
+    const store = storeFor(device, { mode: 'ram', vramBytes: 4 * PER + 4096, ramBytes: 8 * REC * 1.25 });
+    store.build({ K: 2 });
+    let threw = '';
+    try { store.park(0, fileBytes()); } catch (err) { threw = err.message; }
+    ok('at 2.5x the pledge is too small', /at 2\.5x/.test(threw), threw);
+    setUploadCost(1.25);
+    try {
+        eq('the live binding follows setUploadCost', UPLOAD_COST, 1.25);
+        threw = '';
+        try { store.park(0, fileBytes()); } catch (err) { threw = err.message; }
+        eq('at 1.25x the same pledge parks the layer', threw, '');
+        eq('hostBytes charges 1.25x', store.hostBytes(), Math.round(8 * REC * 1.25));
+        let bad = false;
+        try { setUploadCost(0.5); } catch { bad = true; }
+        ok('a cost under 1 is refused', bad && UPLOAD_COST === 1.25);
+    } finally {
+        setUploadCost(browser);
+    }
 }
 
 console.log('\nram mode: a chunked parkWriter spans buffer segments');
@@ -667,6 +694,78 @@ console.log('\nExpertT1: small capacities (1..3) still reserve >= 1 and evict in
         const evicted = t1.flush();
         ok(`cap=${cap} evicts when full`, evicted >= 1, `evicted=${evicted}`);
         t1.destroy();
+    }
+}
+
+console.log('\nMXFP4 expert records: data + e8m0 scale copies, region writes, and 4 GiB binding caps');
+{
+    const FP4DESC = {
+        file: 'block_00.experts.bin', experts: 8, record_bytes: 4096, align: 4096,
+        size: 8 * 4096,
+        slices: [
+            { name: 'gate', shape: [32, 32], dtype: 'mxfp4', offset: 0, size: 512,
+              group: 32, scales_offset: 512, scales_size: 32 },
+            { name: 'up',   shape: [32, 32], dtype: 'mxfp4', offset: 544, size: 512,
+              group: 32, scales_offset: 1056, scales_size: 32 },
+            { name: 'down', shape: [32, 32], dtype: 'mxfp4', offset: 1088, size: 512,
+              group: 32, scales_offset: 1600, scales_size: 32 },
+        ],
+    };
+    const fp4Per = 3 * (512 + 32);
+    const g = recordGeom(FP4DESC);
+    eq('mxfp4 per-expert GPU bytes include e8m0 scales', g.perExpert, fp4Per);
+    ok('mxfp4 slice metadata set', g.slices.gate.mxfp4 && g.slices.gate.group === 32);
+
+    // RAM pool + region copies copy both nibbles and e8m0 scales, and destroy() frees everything.
+    {
+        const gpu = makeGpu();
+        const store = makeExpertStore(gpu.device, d, {
+            layers: [0], descs: new Map([[0, FP4DESC]]), mode: 'ram', region: true,
+            vramBytes: (2 + 8) * fp4Per + 256, ramBytes: 8 * 4096 * UPLOAD_COST, rows: 16,
+        }).build({ K: 2 });
+        eq('mxfp4 P is 2', store.P, 2);
+        eq('mxfp4 store allocates exact pool + region + selSlots bytes', gpu.allocated(), store.bytes.vram);
+        ok('mxfp4 pool slice carries mxfp4Of scales buffer', !!mxfp4Of(store.pools(0).gate)?.scales);
+        store.park(0, fileBytes());
+        const e1 = enc();
+        store.plan(e1, 0, new Uint32Array([3, 5]), 1, 2);
+        eq('mxfp4 pool fill copies data + scales for 2 experts (2 * 3 * 2 = 12 moves)', e1.moves.length, 12);
+        const e2 = enc();
+        const wide = store.plan(e2, 0, new Uint32Array([0, 1, 2, 3]), 2, 2);
+        eq('mxfp4 wide pass uses region and copies data + scales (4 * 3 * 2 = 24 moves)',
+            [wide.region, e2.moves.length], [true, 24]);
+        store.destroy();
+        eq('mxfp4 destroy frees every GPU buffer (including mxfp4 scales)', gpu.allocated(), 0);
+    }
+
+    // Disk region writeBuffer lands both data and e8m0 scales.
+    {
+        const { device, writes } = world();
+        const reader = { read: async (_l, e) => new Uint8Array(4096).fill(e) };
+        const store = makeExpertStore(device, d, {
+            layers: [0], descs: new Map([[0, FP4DESC]]), mode: 'disk', region: true,
+            vramBytes: (2 + 8) * fp4Per + 256, rows: 16,
+            disk: { reader, t1Bytes: 0, ringSlots: 2 },
+        }).build({ K: 2 });
+        store.attach(0);
+        await store.prepare(0, new Uint32Array([0, 1, 2, 3]), 2, 2);
+        eq('mxfp4 disk region prepare writes data + scales per expert (4 * 3 * 2 = 24 writes)',
+            writes.length, 24);
+        store.destroy();
+    }
+
+    // maxStorageBufferBindingSize caps plainP and sharedP so no table exceeds binding limits.
+    {
+        const { device } = world();
+        // Max slice is 512 B; allow at most 6 slots per storage buffer (< nExp=8).
+        device.limits = { maxBufferSize: 6 * 512, maxStorageBufferBindingSize: 6 * 512 };
+        const store = makeExpertStore(device, d, {
+            layers: [0, 1], descs: new Map([[0, FP4DESC], [1, FP4DESC]]), mode: 'ram', region: true,
+            vramBytes: 100 * fp4Per, ramBytes: 16 * 4096 * UPLOAD_COST, rows: 16,
+        }).build({ K: 2 });
+        eq('binding limit caps plainP to 6 slots and skips impossible 8-slot region',
+            [store.P, store.region], [6, null]);
+        store.destroy();
     }
 }
 

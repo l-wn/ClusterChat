@@ -1,3 +1,5 @@
+import { isDsv41, quantProblem, DSV41_READ } from './dsv41.js';
+
 // Reads a HuggingFace config.json strictly: every setting in it must be one
 // this converter knows the meaning of. A setting it does not know refuses the
 // model and is named, because it may change what the model computes without
@@ -47,10 +49,16 @@ const READ = new Set([
 ]);
 const READ_PATTERNS = [/^indexer_/, /^ple_/];
 
+// Keys only one family reads: another family's config carrying one is still
+// refused as unknown. (Looked up at call time: dsv41.js imports this module.)
+const familyReads = (type, key) => isDsv41(type) && DSV41_READ.has(key);
+
 // Every Qwen 4 family (experimental Flash-Next and release Qwen4 MoE).
 export const isQwen4 = (type) => /^qwen4(?:_|$)/.test(String(type ?? ''));
 
 const slidingWindow = (cfg) => {
+    // DeepSeek V4.1's window is its own attention kernel's (dsv41.js).
+    if (isDsv41(cfg.model_type)) return null;
     const sw = cfg.sliding_window;
     return sw && (cfg.use_sliding_window ?? true) && sw < (cfg.max_position_embeddings ?? 2 ** 30)
         ? `sliding_window=${sw}: causal_softmax masks only the future, not a window, ` +
@@ -88,7 +96,9 @@ const MUST = {
         : only(['swish', 'silu'], "output_gate_type: this family's gated norm is silu whatever the config says")(v)),
     mtp_use_dedicated_embeddings: only([false],
         'mtp_use_dedicated_embeddings: the draft head shares the trunk embeddings'),
-    quantization_config: () => 'quantization_config: the weights are already quantized; only float checkpoints convert',
+    // DeepSeek V4.1 ships quantized only; its one format is converted.
+    quantization_config: (v, cfg) => (isDsv41(cfg.model_type) ? quantProblem(v)
+        : 'quantization_config: the weights are already quantized; only float checkpoints convert'),
     auto_map: () => "auto_map: the model is defined by Python code inside the repository, which this converter cannot read",
 };
 
@@ -186,9 +196,13 @@ export function checkConfig(config) {
     for (const [key, v] of Object.entries(cfg)) {
         if (v === null) continue;                 // unset
         if (Object.hasOwn(MUST, key)) { add(MUST[key](v, cfg)); continue; }
-        if (READ.has(key) || READ_PATTERNS.some((p) => p.test(key)) || inert(key)) continue;
+        if (READ.has(key) || READ_PATTERNS.some((p) => p.test(key)) || familyReads(cfg.model_type, key)
+            || inert(key)) continue;
         add(unknown(key, v));
     }
+    // Its YaRN (on the compressed layers only) is checked with the rest of
+    // its settings (dsv41.js configProblems).
+    if (isDsv41(cfg.model_type)) return errs;
     // Which position scheme: the kernel has the plain form and Llama 3's.
     // Validate both rope_parameters and rope_scaling when both are present so
     // an unsupported scaling in one is never masked by a default in the other.
@@ -247,6 +261,11 @@ FAMILY_DEFAULTS.qwen4_moe_text = { ...FAMILY_DEFAULTS.qwen4_exp_text,
 FAMILY_DEFAULTS.qwen4_moe = FAMILY_DEFAULTS.qwen4_moe_text;
 FAMILY_DEFAULTS.qwen3_5 = FAMILY_DEFAULTS.qwen3_5_text;
 FAMILY_DEFAULTS.qwen3_5_moe = FAMILY_DEFAULTS.qwen3_5_moe_text;
+// DeepSeek V4.1: no transformers class supplies defaults (the release's own
+// inference/model.py is the reference), so its config must state every
+// setting it uses (dsv41.js refuses one that leaves any out).
+FAMILY_DEFAULTS.deepseek_v41_text = {};
+FAMILY_DEFAULTS.deepseek_v41 = FAMILY_DEFAULTS.deepseek_v41_text;
 
 export const VERIFIED_TYPES = Object.keys(FAMILY_DEFAULTS);
 

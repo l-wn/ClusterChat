@@ -25,6 +25,7 @@ import {
 } from '../model/kernels.js';
 import { sampleFromLogitsRow, sampleFromCandidates, candidatesFor } from '../model/sampling.js';
 import { toF16, fromF16 } from '../f16.js';
+import { testsDsv41 } from './kernels-dsv41.test.js';
 
 // --- Harness ---
 
@@ -2546,6 +2547,8 @@ export async function runAllTests(device) {
     await testMoeRowsBitwise(device, r);
     await testSigmoidScaleAdd(device, r);
     await testBucket06EdgeCases(device, r);
+    // DeepSeek V4.1 (model/kernels-dsv41.js), every build the device has.
+    await testsDsv41(device, r);
 
     const failed = r.rows.filter((x) => !x.ok);
     console.group(`kernel tests: ${r.rows.length - failed.length}/${r.rows.length} passed`);

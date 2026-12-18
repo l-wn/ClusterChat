@@ -31,10 +31,117 @@ const stat = (xs) => {
 
 export function summarize(profile) {
     const samples = profile?.samples ?? [];
-    return {
+    const out = {
         level: profile?.level ?? 0,
         decode: group(samples.filter((s) => s.kind === 'decode')),
         prefill: group(samples.filter((s) => s.kind === 'prefill')),
+    };
+    const spec = specSummary(samples);
+    if (spec) out.spec = spec;
+    const pipe = pipeSummary(samples);
+    if (pipe) out.pipe = pipe;
+    return out;
+}
+
+// Pipelined speculation (route.js pipeStats, S4b), from the answers that
+// carry `pipe`: one per committed token, the opener's included. The numbers
+// leyten/shard reports, so S5's runs read the same way:
+//   tokens          committed answers (the last, which ended the reply, too)
+//   frames          one-row frames streamed; framesPerToken their ratio
+//                   (the waste multiple, >= 1)
+//   maxInflight / meanInflight   frames in flight after each commit (the
+//                   pipeline depth reached; per answer, which overstates)
+//   inflightTimeAvg the same level integrated over time (Little's law)
+//   cancels, g      rejections, and committed tokens per cycle (cancels + 1)
+//   accepted        drafts the round committed; byDepth[d] = [hits, trials]
+//                   for a draft streamed d ahead of the frontier
+//   stale, fenced   answers of a dead epoch dropped, of which fenced
+//   drafts          blocks the head drafted (lazy drafting skips the rest)
+//   restarts, topups  restarts after a lost frame, mid-run refills (floor > 1)
+//   draftMs         median of the head's separate draft submit, where taken
+//   peers           per-peer median ms, from the committed frames' traces
+// Null when no answer carries it.
+export function pipeSummary(samples) {
+    const ps = samples.filter((s) => s.pipe);
+    if (!ps.length) return null;
+    const last = ps[ps.length - 1].pipe;
+    const tokens = ps.length;
+    const levels = ps.map((s) => s.pipe.i).filter((x) => typeof x === 'number');
+    const byDepth = [];
+    let accepted = 0;
+    for (const { pipe: p } of ps) {
+        if (!(p.d > 0)) continue;
+        const b = byDepth[p.d] ??= [0, 0];
+        b[1]++;
+        if (p.a) { b[0]++; accepted++; }
+    }
+    const cancels = last.k ?? 0;
+    const draftMs = [], peers = new Map();
+    for (const s of ps) {
+        for (const hop of s.trace ?? []) {
+            if (typeof hop.mtp === 'number') draftMs.push(hop.mtp);
+            if (typeof hop.ms !== 'number') continue;
+            const k = `${hop.id}|${hop.from ?? '?'}|${hop.to ?? '?'}`;
+            const row = peers.get(k) ?? { id: hop.id, from: hop.from, to: hop.to, ms: [] };
+            row.ms.push(hop.ms);
+            peers.set(k, row);
+        }
+    }
+    const r2 = (x) => (x == null ? null : Math.round(x * 100) / 100);
+    return {
+        tokens, frames: last.f, framesPerToken: r2(last.f / tokens),
+        maxInflight: levels.length ? Math.max(...levels) : 0,
+        meanInflight: levels.length ? r2(levels.reduce((a, b) => a + b, 0) / levels.length) : 0,
+        inflightTimeAvg: last.ts > 0 ? r2(last.ta / last.ts) : null,
+        cancels, g: r2(tokens / (cancels + 1)), accepted,
+        byDepth: Array.from(byDepth, (b) => b ?? [0, 0]).slice(1),
+        stale: last.x ?? 0, fenced: last.z ?? 0, drafts: last.n ?? 0,
+        restarts: last.r ?? 0, topups: last.u ?? 0,
+        draftMs: pct(draftMs, 50),
+        peers: [...peers.values()].sort((a, b) => (a.from ?? 0) - (b.from ?? 0))
+            .map((p) => ({ id: p.id, from: p.from, to: p.to, ms: pct(p.ms, 50) })),
+    };
+}
+
+// Speculative decoding, from the answers that carry `spec` (route.js
+// specStats: a verify's draft count `k`, accepted `acc`, source `src` and,
+// for DSpark drafts, each position's confidence `conf`). `perPass` is tokens
+// per decode pass (accepted drafts + the sample) over every pass of the
+// reply, verify or plain; `byPos[i]` is how often draft position i was
+// reached and accepted, with its mean confidence when accepted and rejected
+// (S5's calibration input: `pairs` lists [position, confidence, accepted]).
+// Null when no pass verified.
+export function specSummary(samples) {
+    const passes = samples.filter((s) => s.kind === 'decode' && !s.draft);
+    const verifies = passes.filter((s) => s.spec);
+    if (!verifies.length) return null;
+    const drafted = verifies.reduce((a, s) => a + s.spec.k, 0);
+    const accepted = verifies.reduce((a, s) => a + s.spec.acc, 0);
+    const byPos = [], pairs = [], src = {};
+    for (const { spec } of verifies) {
+        if (spec.src) src[spec.src] = (src[spec.src] ?? 0) + 1;
+        for (let i = 0; i < spec.k; i++) {
+            const p = byPos[i] ??= { drafted: 0, accepted: 0, confOk: [], confBad: [] };
+            const ok = i < spec.acc;
+            p.drafted++;
+            if (ok) p.accepted++;
+            if (spec.conf?.[i] != null) {
+                (ok ? p.confOk : p.confBad).push(spec.conf[i]);
+                pairs.push([i, spec.conf[i], ok]);
+            }
+            if (!ok) break;              // positions after the first reject were not judged
+        }
+    }
+    const mean = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
+    return {
+        passes: passes.length, verifies: verifies.length, drafted, accepted,
+        perPass: (passes.length + accepted) / passes.length,
+        perVerify: accepted / verifies.length,
+        src,
+        byPos: byPos.map((p) => ({ drafted: p.drafted, accepted: p.accepted,
+                                   rate: p.accepted / p.drafted,
+                                   confOk: mean(p.confOk), confBad: mean(p.confBad) })),
+        pairs,
     };
 }
 

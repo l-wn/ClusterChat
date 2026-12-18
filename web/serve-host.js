@@ -297,7 +297,8 @@ export function install(post) {
     }
 
     const commands = {
-        async init({ wire, mtp, warm, batch, share, buffered }) {
+        async init({ wire, mtp, dspark = mtp, dsparkBlock = null, warm, batch, share, buffered, dsDebug = null,
+                     netDebug = null }) {
             if (engine) throw new Error('already initialised');
             watchLag();
             // `--wire bc` (tools/mesh.gpu.test.mjs) swaps the datachannel for a
@@ -311,7 +312,7 @@ export function install(post) {
                 rtc = installRtcProxy({ post, buffered });
             }
             engine = new Engine({
-                mtp, warm, batch, share,
+                mtp, dspark, dsparkBlock, warm, batch, share, dsDebug, netDebug,
                 onEvent: (type, detail) => sendSnapshot(type, detail),
             });
             return { wire: wire === 'bc' ? 'bc' : 'rtc' };

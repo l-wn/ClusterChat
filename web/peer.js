@@ -896,6 +896,9 @@ function runs(depths, pred) {
 export async function boot(gpuConsent = Promise.resolve({ contribute: true, limit: '' })) {
     cacheDom();
     wireEvents();
+    // ?pipelined=1 starts with pipelined speculation on (the Diagnostics
+    // setting can still turn it off).
+    if (new URLSearchParams(location.search).get('pipelined') === '1' && ui.pipelined) ui.pipelined.value = 'on';
     ui.thinking?.addEventListener('change', applySamplingPreset);
     for (const k of ['temp', 'topp', 'topk', 'rep', 'freq', 'pres']) {
         ui[k]?.addEventListener('input', () => { samplingEdited = true; });
@@ -2493,7 +2496,17 @@ const options = () => ({
     prof: Number(ui.prof.value),
     loop: ui.loop.value === 'closed',
     spec: ui.spec.value === 'on' && ui.loop.value === 'closed',
+    // DeepSeek V4.1 + DSpark only (engine.js ignores it elsewhere, and
+    // without spec): the head streams drafts as one-row frames (route.js
+    // pipeStep). The setting, or ?pipelined=1.
+    pipelined: ui.pipelined?.value === 'on',
+    // ?wire=q8: DeepSeek V4.1's rows between peers as q8, not f16 (net.js
+    // quantQ8). About half the bytes per hop, not bit-exact. Ignored on
+    // other models.
+    ...(ROW_WIRE === 'q8' && { wire: 'q8' }),
 });
+
+const ROW_WIRE = new URLSearchParams(globalThis.location?.search ?? '').get('wire');
 
 async function submitPrompt() {
     if (state.busy || foreign()) return;

@@ -73,12 +73,13 @@ export async function openModel(repo, { dtype = 'q8', model = repo.id, tokenizer
                         ngram_heads_vocab_sizes: sizes.map(Number) };
         }
     }
-    const out = describe(config, table, { model, dtype, tok, buffers });
+    const where = (key) => { const t = shards.info(key); return { path: t.path, at: t.at, bytes: t.bytes }; };
+    const out = describe(config, table, { model, dtype, tok, buffers, where });
     const errors = [...out.errors, ...(tokenizer ? tok.problems : [])];
     if (errors.length) return { errors };
     const { manifest, files, warnings } = out;
     return {
-        errors: [], warnings, manifest, files, shards, dtype, repo,
+        errors: [], warnings, manifest, files, shards, dtype, repo, cacheKey,
         chatTemplate: tok.templateText ?? null,
         tokenizerPath: tok.tokenizerPath ?? 'tokenizer.json',
         // A file's bytes as an async iterator of chunks, or in one buffer.

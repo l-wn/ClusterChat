@@ -33,7 +33,9 @@ globalThis.WebSocket = class { addEventListener() {} send() {} close() {} readyS
 
 const { Mesh, hasTurn, relayOnlySdp, pack, unpack, fragment, reassemble, wireLimit,
         FRAG_HEAD, WIRE_DEFAULT, MAX_MESSAGE, MIN_FRAG_BODY, MAX_FRAGMENTS, bucket,
-        SEND_HIGH_WATER, SEND_CEILING } = await import('../web/net.js');
+        SEND_HIGH_WATER, SEND_CEILING, quantQ8, dequantQ8, q8Bytes, PACE_MAX, PACE_POLL_MS }
+    = await import('../web/net.js');
+const { wireRowBytes } = await import('../web/split.js');
 
 // --- Framing and fragmentation ---
 //
@@ -116,6 +118,104 @@ const { Mesh, hasTurn, relayOnlySdp, pack, unpack, fragment, reassemble, wireLim
     eq('in two bytes a value', pack(job, src).byteLength - pack(job).byteLength, src.length * 2);
     eq('and rows already in half bits pass through unchanged',
         [...unpack(pack(job, rt.payload)).payload], [...rt.payload]);
+
+    // A side payload (DeepSeek V4.1's upstream owner rows and candidate
+    // masks) rides after the rows, 4-byte aligned, through fragmentation.
+    {
+        const odd = Float32Array.from({ length: 3 }, (_, i) => i + 0.5);   // 6 B: pads to 8
+        const sideIn = Uint8Array.from({ length: 4099 }, (_, i) => (i * 7) % 251);
+        const meta = { owners: [{ o: 5, j0: 2, n: 1 }], keepWords: 1 };
+        const st = {};
+        const r = unpack(fragment(pack({ ...job, side: meta }, odd, sideIn), FRAG_HEAD + 1024, 4)
+            .map((f) => reassemble(st, f)).at(-1));
+        eq('a side payload keeps its meta and gains its lengths',
+            r.header.side, { ...meta, pBytes: 6, sBytes: 4099 });
+        eq('and the rows before it are untouched', [...fromF16(r.payload)], [...odd]);
+        ok('and its bytes come back exactly',
+            r.side?.byteLength === sideIn.length && r.side.every((v, i) => v === sideIn[i]));
+        const bare = unpack(pack(r.header, r.payload));
+        eq('re-packed without its bytes, it promises none', [bare.side, bare.header.side], [null, meta]);
+        eq('and its rows still read whole', bare.payload.length, 3);
+    }
+
+    // Pipelined speculation (PROTOCOL 7, route.js pipeStep): a frame carries
+    // its epoch, the settled watermark, its id to the head and the lazy
+    // drafting hints, with its row and side payload, through fragmentation;
+    // a fenced frame goes on with no payload at all.
+    {
+        ok('the protocol is version 7 or later (epoch / cpos / fenced on the wire)', PROTOCOL >= 7);
+        const frame = { k: 'job', s: 'p-1', key: 'k', from: 3, pos: 4, past: 41, n: 1, ids: [17],
+                        epoch: 7 * 2 ** 20 + 3, cpos: 39, auto: true, dnxt: 23, dprev: true,
+                        loop: { id: 7, spec: true, pipe: { floor: 1 } } };
+        const row = Float32Array.from({ length: 5 }, (_, i) => i - 2);
+        const sideIn = Uint8Array.from({ length: 300 }, (_, i) => i & 0xff);
+        const st = {};
+        const r = unpack(fragment(pack({ ...frame, side: { owners: [], keepWords: 0 } }, row, sideIn),
+                                  FRAG_HEAD + 64, 9).map((f) => reassemble(st, f)).at(-1));
+        eq('a frame\'s epoch, cpos, ids and hints survive fragmentation',
+            [r.header.epoch, r.header.cpos, r.header.ids, r.header.dnxt, r.header.dprev, r.header.loop.pipe],
+            [frame.epoch, 39, [17], 23, true, { floor: 1 }]);
+        eq('with its row and side payload', [r.payload.length, r.side?.byteLength], [5, 300]);
+        const fenced = unpack(pack({ ...frame, fenced: true }));
+        eq('a fenced frame travels header-only', [fenced.header.fenced, fenced.payload, fenced.side],
+            [true, null, null]);
+    }
+
+    // q8 rows (PROTOCOL 8, `wire: 'q8'`, DeepSeek V4.1): per row, an f16
+    // scale per 32 values and one int8 per value; pack stamps `q8: W`.
+    {
+        ok('the protocol is version 8 or later (q8 rows, u16 top-k)', PROTOCOL >= 8);
+        ok('the protocol is version 9 or later (symmetric offer fallback and glare)', PROTOCOL >= 9);
+        const W = 20504, n = 3;   // the release's boundary row: 4 x 5120 + 24
+        eq('bytes per row: f16 41008, q8 21786 at the release\'s width',
+            [wireRowBytes(W), wireRowBytes(W, 'q8')], [41008, 21786]);
+        const rows = Float32Array.from({ length: n * W }, (_, i) => Math.sin(i * 0.37) * (i % 97 === 0 ? 300 : 2));
+        const bits = toF16(rows);
+        const job = { k: 'job', s: 'q-1', key: 'k', from: 3, pos: 22, past: 64, n, wire: 'q8',
+                      side: { owners: [], keepWords: 0, topk: 0 } };
+        const sideIn = Uint8Array.from({ length: 1234 }, (_, i) => (i * 7) & 0xff);
+        const buf = pack(job, bits, sideIn);
+        const st = {};
+        const r = unpack(fragment(buf, FRAG_HEAD + 4096, 4).map((f) => reassemble(st, f)).at(-1));
+        eq('pack stamps the row width and frames q8Bytes', [r.header.q8, r.header.side.pBytes], [W, q8Bytes(n, W)]);
+        ok('about half of the f16 message', buf.byteLength < pack({ ...job, wire: undefined }, bits, sideIn).byteLength * 0.54,
+            `${buf.byteLength}`);
+        ok('rows come back as f32', r.payload instanceof Float32Array && r.payload.length === n * W);
+        eq('and the side after them exactly', [...r.side], [...sideIn]);
+        const x = fromF16(bits);
+        let worst = 0;
+        for (let row = 0; row < n; row++) {
+            for (let b = row * W; b < (row + 1) * W; b += 32) {
+                const end = Math.min(b + 32, (row + 1) * W), blk = x.subarray(b, end);
+                const amax = blk.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+                for (let i = 0; i < blk.length; i++) {
+                    worst = Math.max(worst, Math.abs(r.payload[b + i] - blk[i]) / (amax || 1));
+                }
+            }
+        }
+        ok('every value within half a step of its block\'s scale (amax / 254, plus the scale\'s rounding)',
+            worst <= 0.5 / 127 * 1.002, `${worst}`);
+        const again = unpack(pack({ ...r.header, pos: 30 }, r.payload, sideIn));
+        ok('rows that arrived as q8 re-pack to the same bytes (a relay re-packing its header)',
+            again.payload.every((v, i) => v === r.payload[i]));
+        const requant = dequantQ8(quantQ8(r.payload, n, W), n, W);
+        ok('and q8 of dequantized rows is the same rows: quantizing twice changes nothing',
+            requant.every((v, i) => v === r.payload[i]));
+        // A replay re-chunks the boundary log's f16 rows: q8 is per row, so
+        // any chunking frames the same bytes for the same row.
+        const one = unpack(pack({ ...job, n: 1, past: 65 }, bits.subarray(W, 2 * W)));
+        ok('a row framed alone (a replay chunk) equals the same row framed with others',
+            one.payload.every((v, i) => v === r.payload[W + i]));
+        const plain = unpack(pack({ ...r.header, wire: undefined }, bits));
+        eq('re-packed as f16, the stamp goes', [plain.header.q8, plain.payload instanceof Uint16Array], [undefined, true]);
+        const zero = unpack(pack({ ...job, n: 1 }, new Float32Array(W)));
+        ok('an all-zero row stays zero', zero.payload.every((v) => v === 0));
+        const notJob = unpack(pack({ k: 'tok', wire: 'q8', n: 1 }, bits.subarray(0, W)));
+        eq('only a job\'s rows are q8', notJob.header.q8, undefined);
+        let threw = null;
+        try { unpack(pack({ ...job, n: 1 }, bits.subarray(0, W)).slice(0, -8)); } catch (e) { threw = e.message; }
+        ok('truncated q8 rows are refused', /q8|truncated/.test(threw ?? ''), threw);
+    }
 
     // A tiny limit: many fragments, with a short last one.
     const tiny = fragment(whole, FRAG_HEAD + 4096, 3);
@@ -2316,11 +2416,15 @@ console.log('\nsignal-server: crash-vector hardening');
 
     // A spectator's only link, to the one holder of position 0, fails ICE.
     // Only #sync re-offers, and in a quiet mesh no roster arrives to trigger
-    // it, so the retry timer must.
+    // it, so the retry timer must. Roles alternate on open failures (attempt 0:
+    // lower id, attempt 1: higher id, ...), and a previously-open link that
+    // drops re-offers immediately on whichever side noticed it.
     console.log('\nMesh: a failed link heals without a roster change');
     const hub = { id: 9, lo: 0, hi: 32, have: 32, ready: true };
     const fail = (pc) => { pc.connectionState = 'failed'; pc.dispatchEvent(new Event('connectionstatechange')); };
+    const openLink = (link) => { link.ch.readyState = 'open'; link.ch.dispatchEvent(new Event('open')); };
     {
+        // Backoff when a previously-open link drops repeatedly, and reset on open.
         const p = new Mesh({ linkRetry: [50, 400], linkOpen: 60_000 });
         const s = FakeWS.all.at(-1);
         s.open();
@@ -2330,32 +2434,42 @@ console.log('\nsignal-server: crash-vector hardening');
         const offers = () => s.sent.filter((x) => x.type === 'signal' && x.kind === 'offer' && x.to === 9).length;
         eq('a spectator offers the hub a link', offers(), 1);
 
+        // Open failure: lower id drops the dead link after backoff and waits
+        // for the higher id's turn (attempt 1); if the higher id's offer also
+        // fails, the lower id offers again on attempt 2 with doubled backoff.
         const pc1 = p.links.get(9).pc;
         fail(pc1);
         await tick(20);
         eq('a failed link is not offered again at once', offers(), 1);
         await tick(60);
-        eq('but after its backoff, with no roster change', offers(), 2);
-        ok('on a new connection, the dead one closed',
-            p.links.get(9).pc !== pc1 && pc1.connectionState === 'closed');
+        ok('after backoff, the dead link is closed and lower id yields to higher id\'s turn',
+            !p.links.has(9) && pc1.connectionState === 'closed' && offers() === 1);
 
-        fail(p.links.get(9).pc);
+        // Higher id offers on attempt 1; lower id answers it, then it also fails.
+        s.deliver({ type: 'offer', from: 9, sdp: { type: 'offer', sdp: 'v=0 from 9' } });
+        await tick();
+        const pc2 = p.links.get(9)?.pc;
+        ok('lower id accepts the higher id\'s offer on attempt 1', !!pc2 && !p.links.get(9).offerer);
+        fail(pc2);
         await tick(70);
-        eq('a second failure waits longer', offers(), 2);
+        eq('a second failure waits longer (doubled backoff)', offers(), 1);
         await tick(60);
-        eq('twice as long', offers(), 3);
+        eq('and after doubled backoff, lower id offers again on attempt 2', offers(), 2);
+        ok('on a new connection, the dead one closed',
+            p.links.get(9).pc !== pc2 && pc2.connectionState === 'closed');
 
+        // Once a link opens, backoff resets and a drop re-offers after first backoff.
         const up = p.links.get(9);
-        up.ch.readyState = 'open';
-        up.ch.dispatchEvent(new Event('open'));
+        openLink(up);
         fail(up.pc);
         await tick(80);
-        eq('a link that opened starts the backoff over', offers(), 4);
+        eq('a link that opened starts the backoff over and re-offers', offers(), 3);
         p.stop();
     }
     {
         // An offer or answer lost while the socket was down: no failure event
-        // fires, and the link never opens.
+        // fires, and the link never opens. After openTimer + backoff + waitTimer
+        // (linkOpen), the lower id advances back to its own turn and re-offers.
         const p = new Mesh({ linkRetry: [30, 400], linkOpen: 50 });
         const s = FakeWS.all.at(-1);
         s.open();
@@ -2363,13 +2477,93 @@ console.log('\nsignal-server: crash-vector hardening');
         await p.ready;
         await tick();
         const offers = () => s.sent.filter((x) => x.type === 'signal' && x.kind === 'offer' && x.to === 9).length;
-        await tick(110);
-        eq('a link that never opens is offered again', offers(), 2);
+        await tick(180);
+        eq('a link that never opens is offered again even if the higher id never answers', offers(), 2);
         p.stop();
     }
     {
-        // The higher id never offers. It drops the dead link and waits for the
-        // lower id's new offer, which replaces it.
+        // Higher id: answers on attempt 0; after open failure, takes attempt 1
+        // and offers itself. If the lower id also offers simultaneously (glare),
+        // the higher id is polite and yields to the lower id's offer.
+        const p = new Mesh({ linkRetry: [30, 400], linkOpen: 60_000 });
+        const s = FakeWS.all.at(-1);
+        s.open();
+        s.deliver(welcome(12, false, [{ id: 12, lo: null, hi: null, ready: false }, hub]));
+        await p.ready;
+        await tick();
+        const offers = () => s.sent.filter((x) => x.type === 'signal' && x.kind === 'offer' && x.to === 9).length;
+        eq('on initial join, the higher id waits and does not offer immediately', offers(), 0);
+        s.deliver({ type: 'offer', from: 9, sdp: { type: 'offer', sdp: 'v=0 from 9' } });
+        await tick();
+        const pc1 = p.links.get(9)?.pc;
+        ok('the higher id answers the hub\'s offer', !!pc1);
+        fail(pc1);
+        await tick(60);
+        ok('after failure + backoff, the higher id drops the dead link and offers itself',
+            offers() === 1 && pc1.connectionState === 'closed' && p.links.get(9)?.offerer === true);
+        const pc2 = p.links.get(9).pc;
+        // Simultaneous glare: lower id's offer arrives while higher id's offer is unanswered.
+        s.deliver({ type: 'offer', from: 9, sdp: { type: 'offer', sdp: 'v=0 again' } });
+        await tick();
+        ok('in glare, the higher id is polite and takes the lower id\'s offer',
+            !!p.links.get(9) && p.links.get(9).pc !== pc2 && p.links.get(9).offerer === false
+            && pc2.connectionState === 'closed');
+        p.stop();
+    }
+    {
+        // Higher id wait fallback: if the lower id's initial offer never arrives
+        // within linkOpen, the higher id takes over and offers.
+        const p = new Mesh({ linkRetry: [30, 400], linkOpen: 50 });
+        const s = FakeWS.all.at(-1);
+        s.open();
+        s.deliver(welcome(12, false, [{ id: 12, lo: null, hi: null, ready: false }, hub]));
+        await p.ready;
+        const offers = () => s.sent.filter((x) => x.type === 'signal' && x.kind === 'offer' && x.to === 9).length;
+        eq('higher id waits at first', offers(), 0);
+        await tick(90);
+        eq('and offers itself once linkOpen elapses without an offer', offers(), 1);
+        p.stop();
+    }
+    {
+        // Lower id glare vs post-answer replacement, plus unsealed-offer safety.
+        const p = new Mesh({ room, linkRetry: [30, 400], linkOpen: 60_000 });
+        const s = FakeWS.all.at(-1);
+        s.open();
+        s.deliver(welcome(5, true, [{ id: 5, lo: null, hi: null, ready: false }, hub]));
+        await p.ready;
+        await tick();
+        const pc1 = p.links.get(9)?.pc;
+        ok('lower id starts an outgoing offer', !!pc1 && p.links.get(9).offerer === true);
+
+        // Unsealed offer from higher id is rejected and does not touch pc1.
+        const badSdp = { type: 'offer', sdp: 'v=0 forged from 9' };
+        s.deliver({ type: 'offer', from: 9, sdp: badSdp });
+        await tick();
+        ok('an unsealed offer from a higher id is dropped without closing the link',
+            p.links.get(9)?.pc === pc1 && p.authFailures === 1);
+
+        // Sealed simultaneous offer from higher id while lower id's offer is unanswered:
+        // lower id is impolite and keeps its own offer.
+        const glareSdp = { type: 'offer', sdp: 'v=0 glare from 9' };
+        s.deliver({ type: 'offer', from: 9, ...(await twin.seal({ kind: 'offer', from: 9, to: 5, sdp: glareSdp })) });
+        await tick();
+        ok('in glare, the lower id is impolite and keeps its pending offer',
+            p.links.get(9)?.pc === pc1 && p.links.get(9).offerer === true);
+
+        // Once lower id receives an answer, a subsequent sealed offer from higher id
+        // is strictly newer (e.g. higher id failed/dropped) and replaces pc1.
+        const ansSdp = { type: 'answer', sdp: 'v=0 ans from 9' };
+        s.deliver({ type: 'answer', from: 9, ...(await twin.seal({ kind: 'answer', from: 9, to: 5, sdp: ansSdp })) });
+        await tick();
+        const retrySdp = { type: 'offer', sdp: 'v=0 retry from 9' };
+        s.deliver({ type: 'offer', from: 9, ...(await twin.seal({ kind: 'offer', from: 9, to: 5, sdp: retrySdp })) });
+        await tick();
+        ok('after its offer was answered, the lower id accepts a newer offer from the higher id',
+            p.links.get(9)?.pc !== pc1 && p.links.get(9)?.offerer === false && pc1.connectionState === 'closed');
+        p.stop();
+    }
+    {
+        // One-sided drop of an already-opened link on the higher id heals in one backoff.
         const p = new Mesh({ linkRetry: [30, 400], linkOpen: 60_000 });
         const s = FakeWS.all.at(-1);
         s.open();
@@ -2377,16 +2571,53 @@ console.log('\nsignal-server: crash-vector hardening');
         await p.ready;
         s.deliver({ type: 'offer', from: 9, sdp: { type: 'offer', sdp: 'v=0 from 9' } });
         await tick();
-        const pc1 = p.links.get(9)?.pc;
-        ok('the higher id answers the hub\'s offer', !!pc1);
-        fail(pc1);
+        const ch = { readyState: 'open', addEventListener: (t, fn) => { ch._[t] = fn; }, _: {} };
+        const link = p.links.get(9);
+        link.pc.dispatchEvent(Object.assign(new Event('datachannel'), { channel: ch }));
+        ch._.open();
+        const offers = () => s.sent.filter((x) => x.type === 'signal' && x.kind === 'offer' && x.to === 9).length;
+        fail(link.pc);
         await tick(60);
-        ok('and drops the failed link', !p.links.has(9) && pc1.connectionState === 'closed');
-        eq('but does not offer one itself', s.sent.filter((x) => x.kind === 'offer').length, 0);
-        s.deliver({ type: 'offer', from: 9, sdp: { type: 'offer', sdp: 'v=0 again' } });
-        await tick();
-        ok('the next offer from the hub is taken', !!p.links.get(9) && p.links.get(9).pc !== pc1);
+        eq('higher id re-offers after one backoff when an opened link drops', offers(), 1);
         p.stop();
+    }
+    {
+        // Two-peer end-to-end role flip: attempt 0 (lower id offers) fails ICE,
+        // attempt 1 flips so higher id offers and lower id answers cleanly.
+        const entry = { id: 1, lo: 0, hi: 3, have: 3, ready: true };
+        const worker = { id: 15, lo: 3, hi: 9, have: 9, ready: true };
+        const roster = [entry, worker];
+        const low = new Mesh({ linkRetry: [30, 400], linkOpen: 60_000 });
+        const sLow = FakeWS.all.at(-1);
+        const high = new Mesh({ linkRetry: [30, 400], linkOpen: 60_000 });
+        const sHigh = FakeWS.all.at(-1);
+        const relay = (fromId, fromWs, toWs) => {
+            const orig = fromWs.send.bind(fromWs);
+            fromWs.send = (raw) => {
+                orig(raw);
+                const m = JSON.parse(raw);
+                if (m.type === 'signal') toWs.deliver({ type: m.kind, from: fromId, sdp: m.sdp, ...(m.mac != null && { mac: m.mac }) });
+            };
+        };
+        relay(1, sLow, sHigh);
+        relay(15, sHigh, sLow);
+        sLow.open();
+        sHigh.open();
+        sLow.deliver(welcome(1, false, roster));
+        sHigh.deliver(welcome(15, false, roster));
+        await Promise.all([low.ready, high.ready]);
+        await tick();
+        ok('attempt 0: lower id (entry) offers and higher id (restarted worker) answers',
+            low.links.get(15)?.offerer === true && high.links.get(1)?.offerer === false);
+        // Simulate asymmetric NAT: attempt 0 fails on both ends.
+        fail(low.links.get(15).pc);
+        fail(high.links.get(1).pc);
+        await tick(80);
+        ok('attempt 1: roles flip so higher id offers and lower id answers',
+            high.links.get(1)?.offerer === true && low.links.get(15)?.offerer === false
+            && high.links.get(1)?.answered === true);
+        low.stop();
+        high.stop();
     }
     globalThis.WebSocket = was.ws;
     globalThis.RTCPeerConnection = was.pc;
@@ -2955,6 +3186,70 @@ console.log('\nBucket 09: fragment hardening, reconnect, lifecycle, send safety,
                                               send() { throw new Error('SCTP send queue full'); } } });
         eq('Issue #50: send catches ch.send() throw and returns false', m.send(1, ...job), false);
         eq('Issue #50: and marks the link dead (not backedUp)', [m.alive(1), m.backedUp(1)], [false, false]);
+    }
+
+    // Pacing (send()'s `pace`, DeepSeek V4.1): a full link queues instead of
+    // refusing, keeps send order, lets acks through, and drains.
+    {
+        const big = (s, past) => [{ k: 'job', s, pos: 10, past, n: 64 }, new Float32Array(64 * 1024)];
+        const m = mesh(P(0, 0, 10), thirds, { links: [1] });
+        const sent = [];
+        const ch = { readyState: 'open', bufferedAmount: SEND_HIGH_WATER - 1000,
+                     send: (p) => { sent.push(p); } };
+        const link = { id: 1, pc: {}, ch };
+        m.links.set(1, link);
+        const warns = [];
+        const warn = console.warn;
+        console.warn = (msg) => warns.push(String(msg));
+        try {
+            eq('a full link refuses an unpaced job, as before', m.send(1, ...big('a', 0)), false);
+            eq('and queues a paced one, answering true', [m.send(1, ...big('a', 0), null, { pace: true }), sent.length],
+                [true, 0]);
+            const one = pack(...big('a', 0)).byteLength;
+            eq('buffered() counts what waits here', m.buffered(1), SEND_HIGH_WATER - 1000 + one);
+            eq('a later job of another session waits behind it, paced or not',
+                [m.send(1, ...big('b', 0)), sent.length, link.paced.length], [true, 0, 2]);
+            const ack = { k: 'ack', s: 'a', to: 1, at: 10, past: 0 };
+            eq('an ack goes straight out', [m.send(1, ack), sent.length], [true, 1]);
+            eq('a small message of a waiting session queues behind it',
+                [m.send(1, { k: 'free', s: 'b', to: 1 }), sent.length, link.paced.length], [true, 1, 3]);
+            eq('one of a session with nothing waiting goes out', [m.send(1, { k: 'free', s: 'c', to: 1 }), sent.length],
+                [true, 2]);
+            ok('the warning says it is pacing', warns.some((w) => /backed up .*pacing/.test(w)), warns.join(' | '));
+            ch.bufferedAmount = 0;
+            await new Promise((res) => setTimeout(res, PACE_POLL_MS * 4));
+            const order = sent.slice(2).map((f) => unpack(f).header);
+            eq('once it drains, the queue goes out in send order (each fits under the high water)',
+                order.map((h) => `${h.k}:${h.s}`), ['job:a', 'job:b', 'free:b']);
+            eq('and nothing waits', [link.paced.length, link.pacedBytes, m.buffered(1)], [0, 0, 0]);
+
+            // Draining a little at a time: the drain rate appears in the warning.
+            ch.bufferedAmount = SEND_HIGH_WATER;
+            warns.length = 0;
+            link.paceWarned = -Infinity;
+            m.send(1, ...big('d', 0), null, { pace: true });
+            link.paceWarned = -Infinity;
+            link.drainMark = { at: performance.now() - 1000, sent: link.sent, queued: SEND_HIGH_WATER + 512 * 1024 };
+            m.send(1, ...big('d', 64), null, { pace: true });
+            ok('a backed-up warning carries the drain rate since the last check',
+                warns.some((w) => /draining 5\d\d\.\d KiB\/s over the last 1\.0 s/.test(w)), warns.join(' | '));
+            m.unpace(1, 'd');
+            eq('unpace drops a session\'s waiting messages', [link.paced.length, link.pacedBytes, m.pacing.dropped],
+                [0, 0, 2]);
+
+            // PACE_MAX bounds the queue: past it, send() refuses again.
+            const huge = [{ k: 'job', s: 'e', pos: 10, past: 0, n: 1 }, new Uint16Array(PACE_MAX / 2)];
+            eq('past PACE_MAX a paced send is refused', m.send(1, ...huge, null, { pace: true }), false);
+            eq('and the link reads backed up', m.backedUp(1), true);
+            // A link that dies drops its queue.
+            m.send(1, ...big('f', 0), null, { pace: true });
+            ch.readyState = 'closed';
+            await new Promise((res) => setTimeout(res, PACE_POLL_MS * 4));
+            eq('a closed link drops what waited', link.paced.length, 0);
+        } finally {
+            console.warn = warn;
+            clearTimeout(link.paceTimer);
+        }
     }
 
     // Issues #20 and #38: reconnect teardown + mismatch release, stop() cancels reconnect timer &

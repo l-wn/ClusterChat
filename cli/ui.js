@@ -257,7 +257,9 @@ function reason(err) {
 // Send console output from the web/ code to the log.
 // The GPU self-check is left out when it passes: a failure is shown, and
 // is the reason lending stopped.
-const QUIET = /^\s*PASS\s|^WebGPU adapter:|^kernel tests: (\d+)\/\1 passed|^link to peer \d+:/;
+// A link's transport is left out only when it is the relay this peer asked
+// for: a direct link, or a direct peer's fallback to the relay, is logged.
+const QUIET = /^\s*PASS\s|^WebGPU adapter:|^kernel tests: (\d+)\/\1 passed|^link to peer \d+.*as this tab asks for\)$/;
 export function capture() {
     const say = (...a) => {
         const text = stripControl(a.map((x) => typeof x === 'string' ? x : x?.message ?? String(x)).join(' '));

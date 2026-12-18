@@ -326,6 +326,13 @@
             <option value="on" selected>on</option>
           </select>
         </label>
+        <label class="field" title="DeepSeek V4.1 with the DSpark drafter only; ignored on other models. The head peer streams each drafted block into the mesh one token at a time, several in flight, instead of verifying the block in one pass and waiting for it. The reply is the same. Needs speculative decoding. ?pipelined=1 in the address turns it on.">
+          <span><span class="name">Pipelined speculation</span><span class="desc">DeepSeek V4.1: keep drafts in flight across the peers</span></span>
+          <select id="pipelined" autocomplete="off">
+            <option value="off" selected>off</option>
+            <option value="on">on</option>
+          </select>
+        </label>
         <label class="field" title="pass = one GPU timestamp pair per hop; kernel = one per dispatch, which slows the token down but shows which kernels the time is in.">
           <span><span class="name">Profile</span><span class="desc">Time each token on every peer it crosses; shown under the reply</span></span>
           <select id="prof" autocomplete="off">

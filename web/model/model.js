@@ -18,6 +18,7 @@ import {
 } from './kernels.js';
 import { recurrentStateBytes, replayLayerBytes, qsaStateBytes, pleRingBytes, kvRowBytes,
          kvQB, SPEC_COLS, rowWidth } from '../split.js';
+import { dsScratchBytes } from './dsv41.js';
 
 // --- Shapes ---
 
@@ -27,7 +28,8 @@ export function checkDims(d) {
     const problems = [];
     // Hybrid full-attention layers have n_heads*head_dim != hidden
     // (Qwen3.8-27B: 24*256 = 6144 vs 5120). o_proj maps qDim back to hidden.
-    if (!d.hybrid && !d.qkNorm && d.n_heads * d.head_dim !== d.hidden)
+    // DeepSeek V4.1 uses low-rank Q/O-LoRA projections (wo_b maps back).
+    if (!d.hybrid && !d.qkNorm && !d.ds && d.n_heads * d.head_dim !== d.hidden)
         problems.push(`n_heads*head_dim (${d.n_heads * d.head_dim}) != hidden (${d.hidden})`);
     if (d.linear && d.linear.nV % d.linear.nK !== 0)
         problems.push(`linear.nV (${d.linear.nV}) not divisible by linear.nK (${d.linear.nK})`);
@@ -454,7 +456,8 @@ const newStorage = makeStorage, newReadback = makeReadback;
 // The bytes makeScratch() would allocate, computed by running it on a stub
 // device that allocates nothing, so the two always agree.
 export const scratchBytes = (d, T_max, N_max) =>
-    makeScratch({ createBuffer: () => ({}) }, d, T_max, N_max).bytes;
+    d.ds ? dsScratchBytes(d, T_max, N_max)
+         : makeScratch({ createBuffer: () => ({}) }, d, T_max, N_max).bytes;
 
 // The most bytes of attention scores one dispatch writes. fullBlock runs
 // attention over the job's rows in chunks of attnRows(), so the scores buffer
@@ -1215,7 +1218,7 @@ const rowsOf = (segs) => segs.reduce((n, seg) => n + seg.n, 0);
 
 // The bytes makeSegScratch() would allocate, without allocating.
 export const segScratchBytes = (d, rows) =>
-    makeSegScratch({ createBuffer: () => ({}) }, d, rows, {}).bytes;
+    d.ds ? 0 : makeSegScratch({ createBuffer: () => ({}) }, d, rows, {}).bytes;
 
 // The per-segment scratch blockSegs() needs, for segments of up to `rows`
 // rows. The attention scores are shared with `s`, since segments run one

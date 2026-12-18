@@ -79,10 +79,10 @@ export class EngineClient {
     // The same options Engine takes, plus `wire`: 'bc' swaps the datachannel
     // for a BroadcastChannel inside the worker (tools/mesh.gpu.test.mjs's
     // --wire bc), in which case no RTC crosses the boundary at all.
-    constructor({ onEvent = () => {}, mtp = false, warm = true, batch = true, share = true,
-                  wire = 'rtc' } = {}) {
+    constructor({ onEvent = () => {}, mtp = false, dspark = mtp, dsparkBlock = null, warm = true, batch = true,
+                  share = true, wire = 'rtc', dsDebug = null, netDebug = null } = {}) {
         this.#onEvent = onEvent;
-        this.#opts = { mtp, warm, batch, share, wire };
+        this.#opts = { mtp, dspark, dsparkBlock, warm, batch, share, wire, dsDebug, netDebug };
     }
 
     // Lazy, and the only place a Worker is constructed.

@@ -144,7 +144,10 @@ console.log('\nreadNormalizer: accepts null/NFC, rejects everything else');
     eq('NFC normalizer -> "NFC"', readNormalizer({ type: 'NFC' }), 'NFC');
     throws('NFKC normalizer is refused', () => readNormalizer({ type: 'NFKC' }), 'unsupported normalizer');
     throws('Lowercase normalizer is refused', () => readNormalizer({ type: 'Lowercase' }), 'unsupported normalizer');
-    throws('Sequence normalizer is refused', () => readNormalizer({ type: 'Sequence', normalizers: [] }), 'unsupported normalizer');
+    // An empty Sequence is a no-op (DeepSeek V4.1 ships one); a Sequence
+    // holding an unsupported normalizer is still refused.
+    throws('Sequence of an unsupported normalizer is refused',
+        () => readNormalizer({ type: 'Sequence', normalizers: [{ type: 'Lowercase' }] }), 'unsupported normalizer');
 }
 
 console.log('\ndigitSplit: every digit its own pre-token, runs between them intact');
@@ -220,6 +223,16 @@ const REFERENCE_LLAMA = [
     ["CAFÉ", [82418, 27887]],
 ];
 
+{
+    // Chained Isolated splits keep the text between matches.
+    const pre = readPreTokenizer({ type: 'Sequence', pretokenizers: [
+        { type: 'Split', pattern: { Regex: '\\p{N}{1,3}' }, behavior: 'Isolated', invert: false },
+        { type: 'Split', pattern: { Regex: '[a-z]+' }, behavior: 'Isolated', invert: false },
+        { type: 'ByteLevel', add_prefix_space: false, use_regex: false }] });
+    ok('several Split steps read as a chain', pre.splitChain?.length === 2 && pre.splitRe === null);
+    eq('the empty normalizer Sequence is none', readNormalizer({ type: 'Sequence', normalizers: [] }), null);
+}
+
 const CANDIDATES = [
     ['weights/smollm2/tokenizer/tokenizer.json',           'bare ByteLevel (135M snapshot)',
      REFERENCE],
@@ -229,6 +242,10 @@ const CANDIDATES = [
      REFERENCE],
     ['weights/llama-3.1-8b-instruct/tokenizer/tokenizer.json',
      'Sequence[Split, ByteLevel{use_regex:false}] (Llama 3.1)', REFERENCE_LLAMA],
+    // DeepSeek V4.1: three chained Isolated splits (digit runs, CJK runs,
+    // words / punctuation). Ids from HuggingFace tokenizers, committed.
+    ['weights/.hf-dsv41-meta/tokenizer.json', 'Sequence[Split x3, ByteLevel] (DeepSeek V4.1)',
+     JSON.parse(readFileSync('oracle/dsv41-tokenizer-cases.json', 'utf8')).map((c) => [c.text, c.ids])],
 ];
 
 for (const [path, label, reference] of CANDIDATES) {

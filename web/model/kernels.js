@@ -323,7 +323,7 @@ export function uniform(device, data) {
 // needs more unique dynamic payloads in one turn than `ring.slots`, the ring
 // doubles into a fresh buffer and retires the old one safely so earlier
 // dispatches in the same unsubmitted encoder are never overwritten.
-function dynUniform(device, pass, data) {
+export function dynUniform(device, pass, data) {
     let ring = dynUniformCache.get(device);
     if (!ring) {
         const align = Math.max(256, device.limits?.minUniformBufferOffsetAlignment ?? 256);
@@ -825,12 +825,23 @@ ${vec4 ? `
 }
 `);
 
-// The q8 GEMV with R rows per workgroup, on the same terms as above.
+// The q8 GEMV with R rows per workgroup, on the same terms as above. The
+// rows' accumulators are named values, unrolled at build time: a private
+// array indexed by a loop counter lives in local memory on NVIDIA (Dawn/
+// Vulkan), which made 5 to 8 rows cost twice what 1 to 3 do on the LM head.
+// Each row's expression and the reduction order are unchanged.
+export const gemvRowsQ8Cols = (R) => (R >= 4 ? 2 : 1);
 export const matmulGemvRowsQ8Src = (group, R) =>
     memoSrc(`matmul_gemv_rows_q8:${group}:${R}`, () => {
         const LANES = group / 4;
         const COLS  = Math.max(1, Math.floor(256 / LANES));
         const WG    = LANES * COLS;
+        const RED   = Math.min(R, 8);
+        // C output columns per thread share each load of X (5+ rows were
+        // bound by those loads, not by the weights).
+        const C = gemvRowsQ8Cols(R);
+        const rs = [...Array(R).keys()], cs = [...Array(C).keys()];
+        const each = (xs, f) => xs.map(f).join('\n');
         return /* wgsl */ `
 struct U { M: u32, K: u32, N: u32, _p: u32 }
 @group(0) @binding(0) var<storage, read>       X: array<vec4<f32>>;
@@ -839,56 +850,49 @@ struct U { M: u32, K: u32, N: u32, _p: u32 }
 @group(0) @binding(3) var<uniform>             u: U;
 @group(0) @binding(4) var<storage, read>       S: array<f32>;
 
-const R = ${R}u;
-const RED = ${Math.min(R, 8)}u;
-var<workgroup> red: array<f32, ${WG * Math.min(R, 8)}u>;
+var<workgroup> red: array<f32, ${WG * RED}u>;
 
 @compute @workgroup_size(${WG})
 fn main(@builtin(workgroup_id) wg: vec3<u32>,
         @builtin(local_invocation_id) lid: vec3<u32>) {
     let tid  = lid.x;
     let lane = tid % ${LANES}u;
-    let col  = wg.x * ${COLS}u + tid / ${LANES}u;
-    let liveCol = col < u.N;
+    let colB = (wg.x * ${COLS}u + tid / ${LANES}u) * ${C}u;
 
     let K4     = u.K / 4u;
     let nGroup = (u.K + ${group}u - 1u) / ${group}u;
 
-    var acc: array<f32, ${R}>;
-    for (var r = 0u; r < R; r++) { acc[r] = 0.0; }
-    if (liveCol) {
-        let wBase = col * K4;
-        let sBase = col * nGroup;
+${each(cs, (c) => `    let col${c} = colB + ${c}u;
+    let live${c} = col${c} < u.N;
+    let wBase${c} = min(col${c}, u.N - 1u) * K4;
+    let sBase${c} = min(col${c}, u.N - 1u) * nGroup;
+${each(rs, (r) => `    var acc${c}_${r} = 0.0;`)}`)}
+    if (live0) {
         for (var g = 0u; g < nGroup; g++) {
             let idx = g * ${LANES}u + lane;
             if (idx < K4) {
-                let q  = vec4<f32>(unpack4xI8(W[wBase + idx]));
-                let sc = S[sBase + g];
-                for (var r = 0u; r < R; r++) {
-                    if (r < u.M) { acc[r] += sc * dot(X[r * K4 + idx], q); }
-                }
+${each(cs, (c) => `                let q${c}  = vec4<f32>(unpack4xI8(W[wBase${c} + idx]));
+                let sc${c} = S[sBase${c} + g];`)}
+${each(rs, (r) => `                if (${r}u < u.M) {
+                    let x = X[${r}u * K4 + idx];
+${each(cs, (c) => `                    acc${c}_${r} += sc${c} * dot(x, q${c});`)}
+                }`)}
             }
         }
     }
-
-    for (var r0 = 0u; r0 < R; r0 += RED) {
-        for (var r = 0u; r < RED; r++) { red[r * ${WG}u + tid] = acc[r0 + r]; }
-        workgroupBarrier();
-        for (var s = ${LANES}u / 2u; s > 0u; s >>= 1u) {
-            if (lane < s) {
-                for (var r = 0u; r < RED; r++) {
-                    red[r * ${WG}u + tid] += red[r * ${WG}u + tid + s];
-                }
-            }
-            workgroupBarrier();
-        }
-        if (lane == 0u && liveCol) {
-            for (var r = 0u; r < RED; r++) {
-                if (r0 + r < u.M) { Y[(r0 + r) * u.N + col] = red[r * ${WG}u + tid]; }
-            }
+${each(cs, (c) => each([...Array(R / RED).keys()], (b) => `
+${each([...Array(RED).keys()], (r) => `    red[${r * WG}u + tid] = acc${c}_${b * RED + r};`)}
+    workgroupBarrier();
+    for (var s = ${LANES}u / 2u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+${each([...Array(RED).keys()], (r) => `            red[${r * WG}u + tid] += red[${r * WG}u + tid + s];`)}
         }
         workgroupBarrier();
     }
+    if (lane == 0u && live${c}) {
+${each([...Array(RED).keys()], (r) => `        if (${b * RED + r}u < u.M) { Y[${b * RED + r}u * u.N + col${c}] = red[${r * WG}u + tid]; }`)}
+    }
+    workgroupBarrier();`))}
 }
 `;
     });
@@ -922,6 +926,10 @@ export const matmulRowsQ8Src = (group, R) =>
         const COLS  = Math.floor(256 / LANES);
         const WG    = LANES * COLS;
         const KCW   = rowsKcw(group);
+        // Named accumulators, as matmulGemvRowsQ8Src (a run-time indexed
+        // private array cost 5x here on NVIDIA).
+        const rs = [...Array(R).keys()];
+        const each = (xs, f) => xs.map(f).join('\n');
         return /* wgsl */ `
 struct U { M: u32, K: u32, N: u32, _p: u32 }
 @group(0) @binding(0) var<storage, read>       X: array<vec4<f32>>;
@@ -947,8 +955,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
     let wBase  = col * K4;
     let sBase  = col * nGroup;
 
-    var acc: array<f32, ${R}>;
-    for (var r = 0u; r < R; r++) { acc[r] = 0.0; }
+${each(rs, (r) => `    var acc${r} = 0.0;`)}
 
     for (var k0 = 0u; k0 < K4; k0 += ${KCW}u) {
         for (var i = tid; i < ${R * KCW}u; i += ${WG}u) {
@@ -965,33 +972,26 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
                 if (idx < K4) {
                     let q  = vec4<f32>(unpack4xI8(W[wBase + idx]));
                     let sc = S[sBase + idx / ${LANES}u];
-                    for (var r = 0u; r < R; r++) {
-                        acc[r] += sc * dot(xs[r * ${KCW}u + j * ${LANES}u + lane], q);
-                    }
+${each(rs, (r) => `                    acc${r} += sc * dot(xs[${r * KCW}u + j * ${LANES}u + lane], q);`)}
                 }
             }
         }
         workgroupBarrier();
     }
 
-    for (var r0 = 0u; r0 < R; r0 += 8u) {
-        for (var r = 0u; r < 8u; r++) { red[r * ${WG}u + tid] = acc[r0 + r]; }
-        workgroupBarrier();
-        for (var s = ${LANES}u / 2u; s > 0u; s >>= 1u) {
-            if (lane < s) {
-                for (var r = 0u; r < 8u; r++) {
-                    red[r * ${WG}u + tid] += red[r * ${WG}u + tid + s];
-                }
-            }
-            workgroupBarrier();
-        }
-        if (lane == 0u && liveCol) {
-            for (var r = 0u; r < 8u; r++) {
-                if (r0 + r < u.M) { Y[(r0 + r) * u.N + col] = red[r * ${WG}u + tid]; }
-            }
+${each([...Array(R / 8).keys()], (c) => `
+${each([...Array(8).keys()], (r) => `    red[${r * WG}u + tid] = acc${c * 8 + r};`)}
+    workgroupBarrier();
+    for (var s = ${LANES}u / 2u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+${each([...Array(8).keys()], (r) => `            red[${r * WG}u + tid] += red[${r * WG}u + tid + s];`)}
         }
         workgroupBarrier();
     }
+    if (lane == 0u && liveCol) {
+${each([...Array(8).keys()], (r) => `        if (${c * 8 + r}u < u.M) { Y[${c * 8 + r}u * u.N + col] = red[${r * WG}u + tid]; }`)}
+    }
+    workgroupBarrier();`)}
 }
 `;
     });
@@ -3482,7 +3482,7 @@ export function matmulNobias(device, pass, X, W, Y, M, K, N) {
         // its columns per workgroup depend on the group size.
         const cols = Math.max(1, Math.floor(256 / (q8.group / 4)));
         if (gemv) dispatch(pass, p, bg, Math.ceil(N / cols), M, 1, name);
-        else if (rows) dispatch(pass, p, bg, Math.ceil(N / cols), 1, 1, name);
+        else if (rows) dispatch(pass, p, bg, Math.ceil(N / (many ? cols : cols * gemvRowsQ8Cols(R))), 1, 1, name);
         else dispatch(pass, p, bg, Math.ceil(N / TILE_N), Math.ceil(M / TILE_M), 1, name);
         return;
     }

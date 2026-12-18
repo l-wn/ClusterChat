@@ -29,6 +29,9 @@ export const FAMILIES = [
     { name: 'Qwen2 / 2.5', types: ['qwen2'] },
     { name: 'Llama', types: ['llama'] },
     { name: 'Qwen 4', types: ['qwen4_moe', 'qwen4_moe_text', 'qwen4_exp', 'qwen4_exp_text'] },
+    // Published only quantized (FP8 dense, MXFP4 experts), which web/hf/dsv41.js
+    // reads as it is: its fp8 / 8-bit tags don't mean "no way back".
+    { name: 'DeepSeek V4.1', types: ['deepseek_v41', 'deepseek_v41_text'], nativeQuant: true },
 ];
 export const familyOf = (type) => FAMILIES.find((f) => f.types.includes(type))?.name ?? null;
 
@@ -189,6 +192,7 @@ export const browseUrl = (type) =>
 const QUANT_TAGS = new Set(['gguf', 'fp8', '4-bit', '8-bit', 'awq', 'gptq', 'mlx', 'nvfp4', 'mxfp4', 'mxfp8',
     'bitsandbytes', 'bnb', 'compressed-tensors', 'modelopt', 'exl2', 'onnx']);
 const FAMILY_TYPES = new Set(FAMILIES.flatMap((f) => f.types));
+const NATIVE_QUANT_TYPES = new Set(FAMILIES.filter((f) => f.nativeQuant).flatMap((f) => f.types));
 
 // A search result's badge, from the listing's tags alone (no request per
 // result): `runs` (on the known-good list: passed the full check),
@@ -201,6 +205,9 @@ export function badge({ id, tags = [] }, known = new Set()) {
     const family = tags.some((t) => FAMILY_TYPES.has(t));
     const quantized = tags.some((t) => QUANT_TAGS.has(t.toLowerCase()));
     const original = baseOf(tags);
+    if (quantized && tags.includes('safetensors') && tags.some((t) => NATIVE_QUANT_TYPES.has(t))) {
+        return { kind: 'likely', label: 'Should run' };
+    }
     if (quantized) {
         return original && family ? { kind: 'original', label: 'Loads original', original }
             : { kind: 'no', label: 'Not yet' };

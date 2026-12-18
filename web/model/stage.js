@@ -15,7 +15,7 @@
 // See docs/architecture.md (KV cache and admission, Routing, Failures).
 
 import { F32, makeStorage, makeReadback, readF32, gatherEmbedNoPos, rmsnorm, matmulNobias,
-         withPass, counters, copyF32, topkRows, topkPairs, roundF16, GEMV_ROWS_MAX } from './kernels.js';
+         withPass, counters, copyF32, topkRows, topkPairs, argmaxRows, roundF16, GEMV_ROWS_MAX } from './kernels.js';
 import { destroyTensors } from './loader.js';
 import { blockSegs, blockAttnSegs, blockRound, moeFfnRoute, moeFfnExperts,
          makeSegScratch, makeCache, makeScratch, makeRecurrentState, recurrentStateBytes,
@@ -24,12 +24,19 @@ import { blockSegs, blockAttnSegs, blockRound, moeFfnRoute, moeFfnExperts,
          dropIndex, putIndex, adoptPages, refPages, unrefPages, takePage, makeReplayLayer,
          replayLayerBytes, mtpBlock, mtpChain, makeMtpScratch } from './model.js';
 import { makeGpuProf } from './gpuprof.js';
+import { makeWarmKernel, warmLanes } from './keepwarm.js';
+import { makeDsCache, makeDsScratch, dsAllocLayer, dsFreeLayer, dsDestroyCache,
+         dsEmbed, dsLayer, dsLayerRoute, dsLayerExperts, dsHead, makeDsDrafter, dsAttachMainHidden,
+         makeDsDraftCache, dsDestroyDraftCache, dsDraftAdvance, dsDraft, dsDraftCopy, dsDraftRead, dsDraftTake,
+         dsSeek, dsPoison } from './dsv41.js';
+import { sideNeed, hasSide, parseSide, packSide, writeSideIn, copySideOut, readSideOut,
+         logSide } from './dsv41-side.js';
 import { mapRead, KICK_DEFAULT } from './mapkick.js';
 import { sampleFromLogitsRow } from './generate.js';
 import { sampleFromCandidates, candidatesFor, TOPK_MAX } from './sampling.js';
 import { toF16, fromF16 } from '../f16.js';
 import { positions, blockRange, kvRowBytes, rowWidth, pleRingBytes, PAGE_TOKENS, IDLE_MS,
-         WAIT_MS, LEASE_MS, SNAP_SLOTS, SNAP_EVERY, SPEC_COLS } from '../split.js';
+         WAIT_MS, LEASE_MS, SNAP_SLOTS, SNAP_EVERY, SPEC_COLS, DS_SPEC_DEPTH } from '../split.js';
 
 // The session id a warm-up pass runs under. Peer-minted ids are
 // `${peerId}-${base36}`, so it cannot collide with a chat.
@@ -46,6 +53,10 @@ const LOG_CHUNK = 256;
 // can take.
 export const MAX_QUEUE = 32;
 export const MAX_SESSION_QUEUE = 8;
+// A pipelined-speculation session (route.js S4b) streams up to W one-row
+// frames without waiting, W <= the Runner's rollback depth (`specDepth`), so
+// a frame carrying an `epoch` may queue that many deep (on a one-peer line
+// every frame of the burst lands on the same Runner at once).
 
 // How long a capacity refusal is remembered for its session (see #cold()).
 const REFUSED_MS = 60_000;
@@ -54,55 +65,20 @@ const REFUSED_MS = 60_000;
 // the gap between a reply's tokens and a short pause between turns.
 export const ACTIVE_MS = 5000;
 
-// Keep-warm: while jobs are arriving, the GPU runs a small kernel whenever
-// this Runner's queue is empty, so the driver does not drop the clocks
-// between tokens. It stops KEEP_WARM_MS after the last job. WARM_DEPTH rounds
-// are kept in flight, because a round's completion is reported about 2 ms
-// after it ends: with one, the GPU is busy under 20% of the time and an
-// RTX 3090 stays at P5. Three hold it at P0. A round of WARM_ITERS takes about
-// 0.5 ms there, so a new job waits at most about 1.5 ms behind them.
+// Keep-warm (keepwarm.js): while jobs are arriving, the GPU runs small
+// rounds so the driver does not drop the clocks between tokens. It stops
+// KEEP_WARM_MS after the last job. The rounds go on while a job runs: the
+// queue runs in order, so a round submitted after a job's pass runs after it,
+// and stopping would leave the GPU idle around each job, which keeps the
+// clocks down. They hold off only while a job waits at an offload cut (#cut),
+// when a round would run ahead of the job's second half.
 export const KEEP_WARM_MS = 3000;
-const WARM_DEPTH = 3;
-const WARM_ITERS = 16384;
 
 // How many of a session's chaining prefill chunks one pass may carry under
 // expert offload (#coalesce). Matches route.js's PREFILL_WINDOW: more would
 // never be queued at once anyway. The scratch must hold the window's rows —
 // engine.js sizes tMax for it when a store is attached.
 export const COALESCE_WINDOW = 4;
-
-// One workgroup running a dependent fma chain: the GPU counts as busy while
-// it runs, and it uses one SM and no memory bandwidth. b = [x0, a, c, out].
-const WARM_WGSL = /* wgsl */`
-@group(0) @binding(0) var<storage, read_write> b: array<f32, 4>;
-@group(0) @binding(1) var<uniform> n: u32;
-@compute @workgroup_size(64)
-fn main(@builtin(local_invocation_index) i: u32) {
-    var x = b[0] + f32(i);
-    let a = b[1];
-    let c = b[2];
-    for (var k = 0u; k < n; k++) { x = fma(x, a, c); }
-    if (i == 0u) { b[3] = x; }
-}`;
-
-function makeWarmKernel(device) {
-    const buf = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    device.queue.writeBuffer(buf, 0, new Float32Array([0, 0.5, 0.25, 0]));
-    const iters = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    device.queue.writeBuffer(iters, 0, new Uint32Array([WARM_ITERS]));
-    const pipe = device.createComputePipeline({
-        layout: 'auto',
-        compute: { module: device.createShaderModule({ code: WARM_WGSL }), entryPoint: 'main' },
-    });
-    const bind = device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [
-        { binding: 0, resource: { buffer: buf } },
-        { binding: 1, resource: { buffer: iters } },
-    ] });
-    const k = { pipe, bind, buf, iters, bytes: 32, lost: false };
-    // On a lost device a round completes at once, so the lanes stop.
-    device.lost?.then(() => { k.lost = true; });
-    return k;
-}
 
 // Destroy every GPU buffer belonging to a replay layer (model.js
 // makeReplayLayer: S, hist{Q,K,V}, lin{Q,K,V,A,B}, plus optional PLE buffers).
@@ -132,7 +108,8 @@ export class Runner {
                                 specSlots = slots, snapSlots = SNAP_SLOTS,
                                 snapEvery = SNAP_EVERY,
                                 keepWarmMs = 0, batchRows = GEMV_ROWS_MAX, share = true,
-                                peerId = '' }) {
+                                peerId = '', f32Cache = false, specDepth = DS_SPEC_DEPTH,
+                                dsDebug = null }) {
         const [blockLo, blockHi] = blockRange(lo, hi, d.n_layer);
         const held = blockRange(lo, have, d.n_layer)[1] - blockLo;
         if (held !== w.layers.length) {
@@ -157,15 +134,22 @@ export class Runner {
         // operate on regardless of offload coalescing.
         this.tMax = tMax;
         this.chunkTokens = chunkTokens;
-        this.scratch = makeScratch(device, d, tMax, nMax);
+        this.f32Cache = !!f32Cache;
+        // DeepSeek V4.1's rollback depth W (#dsSeek), and a test's mutations
+        // of it: { skip: Set of 'kv' | 'g' | 'pendN', poison, ringSlack }.
+        this.specDepth = d.ds ? specDepth : 0;
+        this.dsDebug = dsDebug;
+        this.scratch = d.ds ? makeDsScratch(device, d, tMax, nMax)
+                            : makeScratch(device, d, tMax, nMax);
         // Batching (see #batchWith): the most rows one pass carries for
         // several jobs. 1 turns it off. Capped where the projections stop
         // giving each row a one-row call's bits (kernels.js GEMV_ROWS_MAX).
-        this.batchRows = Math.max(1, Math.min(batchRows, GEMV_ROWS_MAX, tMax));
+        // DeepSeek V4.1 runs one session per pass.
+        this.batchRows = d.ds ? 1 : Math.max(1, Math.min(batchRows, GEMV_ROWS_MAX, tMax));
         // Rows the head may sample in one pass: a verify job's, or a batch's.
-        this.sampleRows = Math.max(SPEC_COLS, this.batchRows);
+        this.sampleRows = d.ds ? Math.min(SPEC_COLS, tMax) : Math.max(SPEC_COLS, this.batchRows);
         this.seg = this.batchRows > 1 ? makeSegScratch(device, d, this.batchRows, this.scratch) : null;
-        this.ids = makeStorage(device, tMax * F32);          // token ids, for the embedding
+        this.ids = d.ds ? null : makeStorage(device, tMax * F32);          // token ids, for the embedding
         // The expert store, when this Runner's MoE layers are offloaded
         // (attachExperts). selReadback is the cut's selection readback,
         // allocated on first use.
@@ -188,26 +172,35 @@ export class Runner {
         this.pageTokens = Math.min(pageTokens, nMax);
         // Pages per session. The pool has `slots` times that.
         this.maxPages = Math.ceil(nMax / this.pageTokens);
-        // A layer's K pool buffer is bound whole, so it must fit the device's
-        // binding limit.
-        const poolBuffer = kvRowBytes(d) * this.pageTokens * slots * this.maxPages;
-        const bindMax = device.limits?.maxStorageBufferBindingSize;
-        if (bindMax && poolBuffer > bindMax) {
-            throw new Error(`this GPU can bind at most ${(bindMax / 2 ** 20).toFixed(0)} MiB, and a ` +
-                `${nMax}-token context for ${sessions} chats needs a ${(poolBuffer / 2 ** 20).toFixed(0)} ` +
-                `MiB KV buffer per layer. A cluster with a shorter context or fewer chats in memory fits.`);
-        }
-        this.pool = makePagePool(device, d, {
-            pageTokens: this.pageTokens,
-            nPages: slots * this.maxPages,
-            n_layer: this.blocks,
-            layerLo: this.blockLo,
-        });
         this.slots = slots;
         this.sessions = sessions;
-        this.free = Array.from({ length: sessions },
-            () => makeSessionFrame(device, d, this.pool, this.maxPages,
-                                   this.blocks, this.blockLo));
+        if (d.ds) {
+            this.pool = { bytes: 0, free: [], nPages: 0, pageTokens: this.pageTokens,
+                          index: new Map(), byPage: [], K: [], V: [] };
+            this.free = Array.from({ length: sessions },
+                () => makeDsCache(device, d, nMax, tMax,
+                                  { lo: this.blockLo, hi: blockHi, f32: this.f32Cache,
+                                    spec: this.specDepth, ringSlack: dsDebug?.ringSlack }));
+        } else {
+            // A layer's K pool buffer is bound whole, so it must fit the device's
+            // binding limit.
+            const poolBuffer = kvRowBytes(d) * this.pageTokens * slots * this.maxPages;
+            const bindMax = device.limits?.maxStorageBufferBindingSize;
+            if (bindMax && poolBuffer > bindMax) {
+                throw new Error(`this GPU can bind at most ${(bindMax / 2 ** 20).toFixed(0)} MiB, and a ` +
+                    `${nMax}-token context for ${sessions} chats needs a ${(poolBuffer / 2 ** 20).toFixed(0)} ` +
+                    `MiB KV buffer per layer. A cluster with a shorter context or fewer chats in memory fits.`);
+            }
+            this.pool = makePagePool(device, d, {
+                pageTokens: this.pageTokens,
+                nPages: slots * this.maxPages,
+                n_layer: this.blocks,
+                layerLo: this.blockLo,
+            });
+            this.free = Array.from({ length: sessions },
+                () => makeSessionFrame(device, d, this.pool, this.maxPages,
+                                       this.blocks, this.blockLo));
+        }
         this.live = new Map();                               // session -> frame, LRU order
         // session -> (entry cursor -> exit position): the cut, fixed when the
         // session first runs here. See #exit().
@@ -276,9 +269,8 @@ export class Runner {
                         // (#reused). In lockstep `indexed` is one prompt's
                         // worth and `reused` is every other session's.
                         reused: 0, reusedPages: 0,
-                        // n-gram rows injected at the PLE block (16 per
-                        // token on Flash-Next); milestone E's success bar.
-                        pleRows: 0 };
+                        // n-gram rows injected at the PLE / Engram blocks.
+                        pleRows: 0, engramRows: 0 };
 
         // Speculative decoding's replay slots (see #specSlot()): at most
         // `specSlots` sessions speculate through this Runner's linear_attention
@@ -317,7 +309,8 @@ export class Runner {
         this.warmKernel = null;
         this.warming = false;
         this.activeAt = 0;                                   // when run() last took or settled a job
-        this.onIdle = [];                                    // resolved when the queue drains
+        this.warmHeld = false;                               // keep-warm held off by an offload cut
+        this.warmWake = [];                                  // its lanes, waiting for the release
     }
 
     // `embed` needs `w.wte`. `head` needs `w.norm` and `w.lm_head` (or `w.wte`
@@ -330,7 +323,7 @@ export class Runner {
     // allocations, so it can be checked against a VRAM limit.
     get vramBytes() {
         let bytes = this.weightBytes + this.pool.bytes + this.scratch.bytes
-            + Math.max(this.tMax * F32, 16) + (this.seg?.bytes ?? 0);
+            + (this.ids ? Math.max(this.tMax * F32, 16) : 0) + (this.seg?.bytes ?? 0);
         for (const frame of this.free) bytes += frame.bytes;
         for (const frame of this.live.values()) bytes += frame.bytes;
         if (this.warm) bytes += this.warm.bytes;
@@ -387,12 +380,16 @@ export class Runner {
         }
         // KV pool, session frames, scratch, segment scratch, token ids.
         dropObj(this.pool);
-        for (const frame of [...this.free, ...this.live.values()]) {
-            if (!frame) continue;
-            drop(frame.pageTable);
-            drop(frame.mtpH);
-            for (const rc of frame.recurrent ?? []) dropObj(rc);
-            for (const qs of frame.qsa ?? []) dropObj(qs);
+        if (this.d.ds) {
+            for (const frame of [...this.free, ...this.live.values()]) dsDestroyCache(frame);
+        } else {
+            for (const frame of [...this.free, ...this.live.values()]) {
+                if (!frame) continue;
+                drop(frame.pageTable);
+                drop(frame.mtpH);
+                for (const rc of frame.recurrent ?? []) dropObj(rc);
+                for (const qs of frame.qsa ?? []) dropObj(qs);
+            }
         }
         dropObj(this.scratch);
         dropObj(this.seg);
@@ -415,6 +412,14 @@ export class Runner {
         dropObj(this.topk);
         dropObj(this.warmKernel);
         dropObj(this.mtp);
+        if (this.dspark) {
+            for (const st of this.dspark.m.stages) { dropObj(st); dropObj(st.experts); }
+            dropObj(this.dspark.s);
+            dropObj(this.dspark);
+            drop(this.scratch?.mainHidden);
+            drop(this.dsparkWte);
+            for (const frame of [...this.free, ...this.live.values()]) dsDestroyDraftCache(frame?.dc);
+        }
         drop(this.mtpK);
         drop(this.mtpV);
         dropObj(this.mtpScratch);
@@ -437,6 +442,7 @@ export class Runner {
     // The layer's K/V buffers are laid out as a pool layer, so each session's
     // page table addresses them too.
     attachMtp(m) {
+        if (this.d.ds) throw new Error('MTP draft head is not supported on DeepSeek V4.1');
         const { device, d } = this;
         const kv = this.#poolBufferBytes();
         this.mtp = m;
@@ -451,6 +457,73 @@ export class Runner {
         this.weightBytes += m.bytes ?? 0;
         this.mtpBytes = 2 * kv + this.mtpScratch.bytes + (SPEC_COLS + this.tMax) * F32
             + frames.length * row;
+    }
+
+    // DeepSeek V4.1's DSpark drafter (loader.js loadDspark, dsv41.js
+    // makeDsDrafter), on the peer holding the head and the target layers
+    // (dsparkHolds). dsLayerRoute fills s.mainHidden for the target layers;
+    // each session's frame keeps its drafter rings (`frame.dc`,
+    // makeDsDraftCache, made on first use and reused with the frame).
+    //   - Every job that crosses all the target layers and reaches the end of
+    //     the line (the last prompt chunk, a prefill chunk, a plain decode
+    //     job, a replay) advances the rings over its rows in its own pass
+    //     (#dsPass). A verify advances over its kept rows only, after
+    //     sampling (#dsAfter).
+    //   - After sampling, a loop job with speculation on (`h.loop.spec`) is
+    //     drafted from: one block of `h.loop.block` (else `dsparkBlock`, the
+    //     trained size) after the sampled token, in a second submit before
+    //     the next pass overwrites s.mainHidden. The ids and the confidence
+    //     come back as `mtp` / `mtpConf` (route.js feed()).
+    // `wte`: the embedding, when this peer does not hold position 0 (the
+    // drafter embeds its block; engine.js loads client.bin's table for it).
+    // `blockMax` sizes the drafter's scratch: the largest block a draft may
+    // ask for (default the larger of SPEC_COLS - 1, the most a serial verify
+    // carries, and `blockSize`: pipelined one-row frames (S4b) are not capped
+    // by SPEC_COLS, so block 8 runs).
+    attachDspark(m, { blockMax = null, wte = null, wteBytes = 0, blockSize = null } = {}) {
+        const { device, d } = this;
+        if (!d.ds || !d.mtp?.dspark) throw new Error('attachDspark: not a DeepSeek V4.1 checkpoint with a DSpark drafter');
+        if (!this.dsparkHolds()) {
+            throw new Error(`attachDspark: the drafter needs blocks ${d.mtp.dspark.targets.join(', ')} and the head `
+                + `on this peer (it holds positions ${this.lo}–${this.hi - 1})`);
+        }
+        const table = wte ?? this.w.wte;
+        const head = this.w.lm_head ?? table;
+        if (!table || !head) throw new Error('attachDspark: the drafter needs the embedding and the head on this peer');
+        const trained = d.mtp.dspark.blockSize;
+        blockMax = Math.max(1, blockMax ?? Math.max(SPEC_COLS - 1, blockSize ?? 0), trained);
+        this.dspark = makeDsDrafter(device, d, m, { wte: table, head, blockMax, tMax: this.tMax });
+        this.dsparkWte = wte && wte !== this.w.wte ? wte : null;
+        this.dsparkBlock = Math.max(1, Math.min(blockSize ?? trained, blockMax));
+        const mh = this.scratch.mainHidden ? 0 : this.tMax * d.mtp.dspark.targets.length * d.hidden * F32;
+        dsAttachMainHidden(device, d, this.scratch);
+        this.scratch.bytes -= mh;                    // counted in mtpBytes below, not twice
+        this.weightBytes += (m.bytes ?? 0) + (this.dsparkWte ? wteBytes : 0);
+        this.#dsparkBytes(mh);
+    }
+
+    // Whether this Runner's claim covers the drafter's inputs: every target
+    // layer and the head, so one pass computes main_hidden and samples.
+    dsparkHolds() {
+        const p = this.d.mtp?.dspark;
+        if (!this.d.ds || !p) return false;
+        return this.head && this.lo <= Math.min(...p.targets) + 1;
+    }
+
+    #dsparkBytes(mh = this.mtpMainHidden ?? 0) {
+        this.mtpMainHidden = mh;
+        let rings = 0;
+        for (const f of this.#dsFrames()) rings += f.dc?.bytes ?? 0;
+        this.mtpBytes = this.dspark.bytes + mh + rings;
+    }
+
+    // The session frame's drafter rings, made on first use.
+    #dsDc(cache) {
+        if (!cache.dc) {
+            cache.dc = makeDsDraftCache(this.device, this.dspark, { f32: this.f32Cache });
+            this.#dsparkBytes();
+        }
+        return cache.dc;
     }
 
     #mtpCache(frame) {
@@ -533,6 +606,10 @@ export class Runner {
             // pool (measurement showed it dead). The nospec refusal reaches the
             // enqueuer, which re-sends plain and decodes the rest of the turn
             // without speculation — no new flag, no protocol change.
+            // DeepSeek V4.1 never leases one: its rollback lives in the
+            // session's frame (#dsSeek), and it verifies on an offloading
+            // Runner too (short verifies; route.js pickDepth prices them).
+            if (this.d.ds) throw new Error('#specSlot: DeepSeek V4.1 has no replay slots');
             if (this.experts) throw refuse('expert offload');
             let slot = this.specFree.pop() ?? this.#specSteal();
             if (!slot) {
@@ -645,6 +722,7 @@ export class Runner {
         const warm = this.warm;
         this.warm = null;
         if (!warm) return;
+        if (this.d.ds) { dsDestroyCache(warm); return; }
         for (const buf of [...warm.K, ...warm.V]) buf?.destroy();
         for (const rc of warm.recurrent) {
             if (rc) for (const b of stateBufs(rc)) rc[b].destroy();
@@ -661,6 +739,7 @@ export class Runner {
     // `wte`, the head needs its `norm` (and `lm_head` if untied), and every
     // other position is one block.
     append(weights) {
+        if (this.d.ds) return this.#dsAppend(weights);
         const p = this.have;
         if (p >= this.hi) throw new Error(`nothing left to append: ${this.lo}–${this.hi - 1} is full`);
         // The pre-head collapse: `norm`, or an hc checkpoint's mixer trio.
@@ -698,6 +777,7 @@ export class Runner {
     // neither. This method changes `blockLo`, `lo` and the arrays in one
     // synchronous step, so no running job sees them out of sync.
     prepend(weights, reserved) {
+        if (this.d.ds) return this.#dsPrepend(weights, reserved);
         const p = this.lo - 1;
         if (p < 0) throw new Error('nothing left to prepend: position 0 is already the lowest');
         if (p === 0) {
@@ -758,6 +838,7 @@ export class Runner {
     // The new position is `this.lo - 1`, so its global block index (the key
     // into `d.layer_types`) is `this.lo - 2`.
     growLeft() {
+        if (this.d.ds) return this.#dsGrowLeft();
         if (this.lo <= 0) throw new Error('nothing left to grow: already at position 0');
         if (this.lo <= 1) return null;
         const idx = this.lo - 2;
@@ -795,6 +876,7 @@ export class Runner {
     // Destroy GPU buffers reserved by growLeft() that were never committed by
     // prepend() (e.g., on OOM, download failure, or runner replacement).
     cancelGrowLeft(reserved) {
+        if (this.d.ds) return this.#dsCancelGrowLeft(reserved);
         if (!reserved) return;
         reserved.K?.destroy();
         reserved.V?.destroy();
@@ -828,6 +910,7 @@ export class Runner {
     // The new position is `this.hi` before the increment, so its global block
     // index is `this.hi - 1`.
     growRight() {
+        if (this.d.ds) return this.#dsGrowRight();
         const N = positions(this.d.n_layer);
         if (this.hi >= N) throw new Error('nothing left to grow: already at the last position');
         if (this.hi < N - 1) {
@@ -877,6 +960,7 @@ export class Runner {
     // Roll back an uncommitted growRight() step: destroy the newly allocated
     // pool/frame buffers and decrement blocks and hi.
     cancelGrowRight() {
+        if (this.d.ds) return this.#dsCancelGrowRight();
         if (this.hi <= this.have) {
             throw new Error(`nothing to cancel: hi (${this.hi}) <= have (${this.have})`);
         }
@@ -911,6 +995,7 @@ export class Runner {
     // Roll back a committed prepend() when the warm-up check fails without
     // losing the device, keeping local state aligned with the mesh roster.
     undoPrepend(weights, prevEnd = null) {
+        if (this.d.ds) return this.#dsUndoPrepend(weights, prevEnd);
         const p = this.lo;
         if (p >= this.have) throw new Error('nothing to undo: range is empty');
         if (p === 0) {
@@ -956,6 +1041,7 @@ export class Runner {
     // Roll back a committed append() (and its preceding growRight()) when the
     // warm-up check fails without losing the device.
     undoAppend(weights, prevEnd = null) {
+        if (this.d.ds) return this.#dsUndoAppend(weights, prevEnd);
         const p = this.have - 1;
         if (p < this.lo) throw new Error('nothing to undo: range is empty');
         const N = positions(this.d.n_layer);
@@ -992,17 +1078,19 @@ export class Runner {
     //
     // Refused with `busy` once MAX_QUEUE sessions have jobs queued, or its
     // session has MAX_SESSION_QUEUE. A job waiting for a frame counts.
-    run(h, hidden, want, ple = null) {
+    run(h, hidden, want, ple = null, side = null) {
         const s = h.s;
         const mine = this.pending.get(s) ?? 0;
-        if (mine >= MAX_SESSION_QUEUE || (!mine && this.pending.size >= MAX_QUEUE)) {
+        const cap = h.epoch != null && this.specDepth ? Math.max(MAX_SESSION_QUEUE, this.specDepth + 1)
+            : MAX_SESSION_QUEUE;
+        if (mine >= cap || (!mine && this.pending.size >= MAX_QUEUE)) {
             return Promise.reject(this.#atCapacity('queue slot', s));
         }
         this.backlog++;
         this.pending.set(s, (this.pending.get(s) ?? 0) + 1);
         this.#keepWarm();
         return new Promise((resolve, reject) => {
-            this.#submit({ h, hidden, want, ple, queuedAt: performance.now(), resolve, reject });
+            this.#submit({ h, hidden, want, ple, side, queuedAt: performance.now(), resolve, reject });
         }).finally(() => {
             this.activeAt = performance.now();
             this.backlog--;
@@ -1048,9 +1136,9 @@ export class Runner {
                 ? this.#runJobs([task.job, ...this.#batchWith(task.job), ...this.#coalesce(task.job)])
                 : task.run();
             try { await run; } catch { /* a task reports its own failure */ }
+            this.#releaseWarm();
         }
         this.draining = false;
-        for (const wake of this.onIdle.splice(0)) wake();
     }
 
     // Start the keep-warm loop, unless it is off or already running.
@@ -1062,28 +1150,24 @@ export class Runner {
             .finally(() => { this.warming = false; });
     }
 
-    // WARM_DEPTH lanes, each submitting one round at a time while the queue
-    // is empty.
+    // Warm rounds while jobs keep arriving (see KEEP_WARM_MS).
     async #warmLoop() {
-        const { device } = this;
-        const k = this.warmKernel ??= makeWarmKernel(device);
-        const lane = async () => {
-            while (!k.lost && performance.now() - this.activeAt < this.keepWarmMs) {
-                if (this.draining) {
-                    await new Promise((wake) => this.onIdle.push(wake));
-                    continue;
-                }
-                const enc = device.createCommandEncoder();
-                const pass = enc.beginComputePass();
-                pass.setPipeline(k.pipe);
-                pass.setBindGroup(0, k.bind);
-                pass.dispatchWorkgroups(1);
-                pass.end();
-                device.queue.submit([enc.finish()]);
-                await device.queue.onSubmittedWorkDone();
-            }
-        };
-        await Promise.all(Array.from({ length: WARM_DEPTH }, lane));
+        const k = this.warmKernel ??= makeWarmKernel(this.device);
+        await warmLanes(this.device, k, {
+            active: () => performance.now() - this.activeAt < this.keepWarmMs,
+            paused: () => (this.warmHeld ? new Promise((wake) => this.warmWake.push(wake)) : null),
+        });
+    }
+
+    // An offload cut submits a pass's first half and waits on the CPU for the
+    // second: hold the keep-warm rounds off until the job's task ends, so none
+    // runs ahead of the second half.
+    #holdWarm() { this.warmHeld = true; }
+
+    #releaseWarm() {
+        if (!this.warmHeld) return;
+        this.warmHeld = false;
+        for (const wake of this.warmWake.splice(0)) wake();
     }
 
     // Which queued task runs next: the oldest. A task carries its session and
@@ -1113,6 +1197,7 @@ export class Runner {
     // the cut: an offloaded layer's experts are fetched once per window
     // instead of once per chunk. Resident scheduling is untouched.
     #coalesce(lead) {
+        if (this.d.ds) return [];
         if (!this.experts || !lead.h.fill || lead.h.s === WARMUP || lead.h.replay) return [];
         const jobs = [];
         let end = lead.h.past + lead.h.n, rows = lead.h.n;
@@ -1175,6 +1260,7 @@ export class Runner {
     }
 
     #batchable(h) {
+        if (this.d.ds) return false;
         return h.s !== WARMUP && !h.replay && !h.fill && !h.prof
             && Number.isInteger(h.n) && h.n >= 1 && h.n <= this.batchRows;
     }
@@ -1321,7 +1407,7 @@ export class Runner {
         const cache = this.live.get(session);
         if (cache) {
             this.live.delete(session);
-            freePages(this.pool, cache);
+            if (!this.d.ds) freePages(this.pool, cache);
             this.free.push(cache);
             this.counts.released++;
         }
@@ -1426,6 +1512,7 @@ export class Runner {
     }
 
     #cacheFor(session, past, adopt = null) {
+        if (this.d.ds) return this.#dsCacheFor(session, past);
         // Warm-up has its own one-row cache, so warming a new position while
         // serving never evicts a live chat.
         if (session === WARMUP) {
@@ -1759,6 +1846,7 @@ export class Runner {
     // the answer and the prompt's first job safe, instead of a mid-prompt
     // rebuild when an entry is reclaimed inside it.
     probe(h, want) {
+        if (this.d.ds) return 0;
         this.#sweepLeases();
         // Resolve the candidate cut without pinning it yet: `to` is part of
         // the page key, and we only pin it in `this.cuts` if this probe
@@ -1851,6 +1939,7 @@ export class Runner {
     // `to`. route.js's plan() reads it so prefix affinity is an input to the
     // Join rule it already has, rather than a second rule beside it.
     hasPrefix(h, to) {
+        if (this.d.ds) return false;
         if (!this.share || !Array.isArray(h.hashes) || !h.hashes.length) return false;
         const i = this.#chunkFor(0);
         if (i >= h.hashes.length) return false;
@@ -2171,7 +2260,7 @@ export class Runner {
             const h = job.h;
             const chainFrom = h.fill && ends.get(h.s) === h.past ? h.past : null;
             let plan;
-            try { plan = await this.#prepare(job.h, job.hidden, job.want, chainFrom, job.ple); } catch (err) {
+            try { plan = await this.#prepare(job.h, job.hidden, job.want, chainFrom, job.ple, job.side); } catch (err) {
                 this.#failed(job, err);
                 ends.delete(h.s);
                 continue;
@@ -2232,7 +2321,8 @@ export class Runner {
     // Check a job and get its session ready to run: the cut, the frame, the
     // rows each block holds, the replay slot, the KV pages. Throws before
     // anything changes if the job cannot run. Returns what #pass needs.
-    async #prepare(h, hidden, want, chainFrom = null, ple = null) {
+    async #prepare(h, hidden, want, chainFrom = null, ple = null, side = null) {
+        if (this.d.ds) return this.#dsPrepare(h, hidden, want, ple, side);
         const { d } = this;
         const T = h.n, H = rowWidth(d);
 
@@ -2425,6 +2515,7 @@ export class Runner {
     // order from row 0 (see model.js blockSegs). Returns one { value } or
     // { err } per job.
     async #pass(plans, queued, t0, c0) {
+        if (this.d.ds) return this.#dsPass(plans, queued, t0, c0);
         const { device, d, scratch: s } = this;
         const H = d.hidden, RW = rowWidth(d);
         const one = plans.length === 1;
@@ -2698,6 +2789,7 @@ export class Runner {
         const t0 = performance.now();
         const rb = this.selReadback ??= makeReadback(device, this.tMax * K * 4);
         enc.copyBufferToBuffer(s.moeSel, 0, rb, 0, bytes);
+        this.#holdWarm();
         device.queue.submit([enc.finish()]);
         try {
             await mapRead(device, rb, 0, bytes, KICK_DEFAULT);
@@ -2788,22 +2880,27 @@ export class Runner {
                 if (i === T - 1 || t !== drafts[i]) break;
             }
             phases.sample = ms(tf, performance.now());
-            const next = mtp ? await this.#mtpAfter(h, cache, tokens.length - 1, tokens.at(-1), p.rowOff) : null;
-            if (mtp) phases.mtp = ms(tf, performance.now()) - phases.sample;
+            const next = mtp ? await this.#mtpAfter(h, cache, tokens.length - 1, tokens.at(-1), p.rowOff)
+                : p.dsp ? await this.#dsAfter(p, tokens.length, tokens.at(-1)) : null;
+            if (mtp || p.dsp) phases.mtp = ms(tf, performance.now()) - phases.sample;
             timed();
             return { at: to, token: tokens[tokens.length - 1], tokens, phases, ...(gpu && { gpu }),
-                     ...(next && { mtp: next }) };
+                     ...(next && (p.dsp ? { mtp: next.ids, mtpConf: next.confidence } : { mtp: next })) };
         }
+        if (head && p.pipe) return this.#dsPipeFinish(p, sampleRow(0), tf, phases, gpu, to, timed);
         if (head) {
             // h.opts already holds the repetition summary, computed from the
             // token history by the enqueuer or by the head in a closed loop
             // (route.js's jobOpts()).
             const token = sampleRow(0);
             phases.sample = ms(tf, performance.now());
-            const next = mtp ? await this.#mtpAfter(h, cache, T - 1, token, p.rowOff) : null;
-            if (mtp) phases.mtp = ms(tf, performance.now()) - phases.sample;
+            if (h.s !== WARMUP && cache?.pf) cache.pf = null;
+            const next = mtp ? await this.#mtpAfter(h, cache, T - 1, token, p.rowOff)
+                : p.dsp ? await this.#dsAfter(p, T, token) : null;
+            if (mtp || p.dsp) phases.mtp = ms(tf, performance.now()) - phases.sample;
             timed();
-            return { at: to, token, phases, ...(gpu && { gpu }), ...(next && { mtp: next }) };
+            return { at: to, token, phases, ...(gpu && { gpu }),
+                     ...(next && (p.dsp ? { mtp: next.ids, mtpConf: next.confidence } : { mtp: next })) };
         }
         // The rows leave as half bits, rounded once here: the next peer, the
         // boundary log and any replay of it all see the same values.
@@ -2817,9 +2914,17 @@ export class Runner {
             p.remember.ready = true;
         }
         this.#log(h.s, to, h.past, bits);
+        if (p.outSideData && h.s !== WARMUP) {
+            const log = this.logs.get(h.s)?.get(to);
+            if (log && log.len >= h.past + T) {
+                logSide(log, d, p.outSideData.need, p.outSideData, h.past, T,
+                        { nMax: this.nMax, chunk: LOG_CHUNK });
+            }
+        }
         phases.log = ms(tf, performance.now());
         timed();
-        return { at: to, hidden: bits, phases, ...(gpu && { gpu }), ...(h.s === WARMUP && { f32: out }) };
+        return { at: to, hidden: bits, ...(p.outSide && { side: p.outSide }),
+                 phases, ...(gpu && { gpu }), ...(h.s === WARMUP && { f32: out }) };
     }
 
     // Update the timings route.js balances on, after a job. `t0` is when it
@@ -2837,5 +2942,679 @@ export class Runner {
         this.msPerPos = this.decoded ? 0.9 * this.msPerPos + 0.1 * per : per;
         this.overheadMs = this.overheadMs == null ? over : 0.9 * this.overheadMs + 0.1 * over;
         this.decoded = true;
+    }
+
+    // --- DeepSeek V4.1 isolated single-session path ---
+
+    #dsFrames() {
+        return [...this.free, ...this.live.values()];
+    }
+
+    #dsAppend(weights) {
+        const p = this.have;
+        if (p >= this.hi) throw new Error(`nothing left to append: ${this.lo}–${this.hi - 1} is full`);
+        if (p === 0) {
+            if (!weights?.wte) throw new Error('position 0 is the embedding and needs wte');
+            this.w.wte = weights.wte;
+            this.w.norm ??= weights.norm;
+        } else if (p === positions(this.d.n_layer) - 1) {
+            if (!weights?.norm) throw new Error('the last position is the head and needs the final norm');
+            this.w.norm = weights.norm;
+            this.w.lm_head = weights.lm_head ?? weights.wte ?? this.w.wte;
+        } else {
+            if (!weights?.wq_a) throw new Error(`position ${p} is a block and needs its tensors`);
+            this.w.layers.push(weights);
+        }
+        this.weightBytes += weights.bytes ?? 0;
+        this.have = p + 1;
+        return this.have;
+    }
+
+    #dsGrowLeft() {
+        if (this.lo <= 0) throw new Error('nothing left to grow: already at position 0');
+        if (this.lo <= 1) return null;
+        const idx = this.lo - 2;
+        for (const frame of this.#dsFrames()) dsAllocLayer(this.device, this.d, frame, idx);
+        return { idx };
+    }
+
+    #dsCancelGrowLeft(reserved) {
+        if (!reserved) return;
+        for (const frame of this.#dsFrames()) dsFreeLayer(this.device, this.d, frame, reserved.idx);
+    }
+
+    #dsPrepend(weights, reserved) {
+        const p = this.lo - 1;
+        if (p < 0) throw new Error('nothing left to prepend: position 0 is already the lowest');
+        if (p === 0) {
+            if (!weights?.wte) throw new Error('position 0 is the embedding and needs wte');
+            this.w.wte = weights.wte;
+            this.w.norm ??= weights.norm;
+        } else {
+            if (!weights?.wq_a) throw new Error(`position ${p} is a block and needs its tensors`);
+            const idx = reserved?.idx ?? (p - 1);
+            for (const frame of this.#dsFrames()) dsAllocLayer(this.device, this.d, frame, idx);
+            this.w.layers.unshift(weights);
+            this.#dropWarm();
+            this.blocks++;
+            this.blockLo--;
+            this.layoutGen++;
+        }
+        this.weightBytes += weights.bytes ?? 0;
+        this.lo = p;
+        return this.lo;
+    }
+
+    #dsGrowRight() {
+        const N = positions(this.d.n_layer);
+        if (this.hi >= N) throw new Error('nothing left to grow: already at the last position');
+        if (this.hi < N - 1) {
+            const idx = this.hi - 1;
+            for (const frame of this.#dsFrames()) dsAllocLayer(this.device, this.d, frame, idx);
+            this.#dropWarm();
+            this.blocks++;
+            this.layoutGen++;
+        }
+        this.hi++;
+    }
+
+    #dsCancelGrowRight() {
+        if (this.hi <= this.have) {
+            throw new Error(`nothing to cancel: hi (${this.hi}) <= have (${this.have})`);
+        }
+        const p = this.hi - 1;
+        const N = positions(this.d.n_layer);
+        if (p < N - 1) {
+            const idx = p - 1;
+            for (const frame of this.#dsFrames()) dsFreeLayer(this.device, this.d, frame, idx);
+            this.#dropWarm();
+            this.blocks--;
+            this.layoutGen++;
+        }
+        this.hi--;
+    }
+
+    #dsUndoPrepend(weights, prevEnd = null) {
+        const p = this.lo;
+        if (p >= this.have) throw new Error('nothing to undo: range is empty');
+        if (p === 0) {
+            if (prevEnd) {
+                if (prevEnd.wte === undefined) delete this.w.wte; else this.w.wte = prevEnd.wte;
+                if (prevEnd.norm === undefined) delete this.w.norm; else this.w.norm = prevEnd.norm;
+            } else {
+                delete this.w.wte;
+            }
+        } else {
+            const idx = p - 1;
+            this.w.layers.shift();
+            for (const frame of this.#dsFrames()) dsFreeLayer(this.device, this.d, frame, idx);
+            this.#dropWarm();
+            this.blocks--;
+            this.blockLo++;
+            this.layoutGen++;
+        }
+        this.weightBytes -= weights?.bytes ?? 0;
+        this.lo = p + 1;
+        return this.lo;
+    }
+
+    #dsUndoAppend(weights, prevEnd = null) {
+        const p = this.have - 1;
+        if (p < this.lo) throw new Error('nothing to undo: range is empty');
+        const N = positions(this.d.n_layer);
+        if (p === N - 1) {
+            if (prevEnd) {
+                if (prevEnd.lm_head === undefined) delete this.w.lm_head; else this.w.lm_head = prevEnd.lm_head;
+                if (prevEnd.norm === undefined) delete this.w.norm; else this.w.norm = prevEnd.norm;
+            } else {
+                delete this.w.lm_head;
+            }
+        } else if (p > 0) {
+            this.w.layers.pop();
+        }
+        this.weightBytes -= weights?.bytes ?? 0;
+        this.have = p;
+        if (this.hi > this.have) this.#dsCancelGrowRight();
+        return this.have;
+    }
+
+    #dsCacheFor(session, past) {
+        if (session === WARMUP) {
+            return this.warm ??= makeDsCache(this.device, this.d, 1, 1,
+                { lo: this.blockLo, hi: this.blockLo + this.blocks, f32: this.f32Cache });
+        }
+        const live = this.live.get(session);
+        if (live) {
+            this.live.delete(session);
+            this.live.set(session, live);
+            live.lastUse = performance.now();
+            return live;
+        }
+        if (this.waiting.some((j) => j.h.s === session)) throw WAIT;
+        if (past > 0) throw this.#cold(session, `session ${session} is no longer cached here`);
+        if (this.waiting.length && this.turn !== session) throw WAIT;
+
+        let cache = this.free.pop();
+        if (!cache) {
+            const oldest = this.#evictable();
+            if (oldest == null) throw this.waitMs > 0 ? WAIT : this.#atCapacity('session', session);
+            this.counts.evicted++;
+            cache = this.live.get(oldest);
+            this.live.delete(oldest);
+            this.cuts.delete(oldest);
+            this.logs.delete(oldest);
+            this.#unlease(oldest);
+        }
+        for (const k of Object.keys(cache.pendN)) cache.pendN[k] = 0;
+        cache.fed = new Map();
+        cache.dsVerify = new Map();
+        cache.hi = 0;
+        cache.floor = 0;
+        cache.epoch = null;
+        cache.pf = null;
+        if (cache.dc) cache.dc.fed = 0;
+        cache.lastUse = performance.now();
+        this.live.set(session, cache);
+        this.counts.admitted++;
+        return cache;
+    }
+
+    // --- DeepSeek V4.1 rollback (W-deep, pipelined-speculation ready) ---
+    //
+    // A job's start position is the rewind command: a job at `past` below
+    // the rows its blocks hold (a verify's rejected rows, or W one-row frames
+    // streamed past a draft the head then rejected) restarts there. Window
+    // rows and compressed rows are addressed by position and rewritten before
+    // they are read; the ratio > 1 compressors' carry is put back from the
+    // session's checkpoints (dsv41.js header, dsSeek). Every job leaves one
+    // checkpoint per position it ran, so any start within `specDepth` (W) rows
+    // of the frontier is reachable, on every peer, driven by `past` alone.
+    //
+    // Two optional header fields (pipelined speculation, route.js S4b):
+    //   cpos   the settled watermark: positions <= cpos are committed, so no
+    //          later job of the session may start at or below it. A rewind
+    //          there is refused, loudly, as is one deeper than W.
+    //   epoch  the speculation generation, bumped on each cancel. A job of an
+    //          older epoch than the session has seen is refused `fenced`
+    //          before it touches anything (route.js passes it on, computing
+    //          nothing, marked `fenced`, so every later peer does the same).
+    //          This is the fence a head-fed (`auto`) job behind the frontier
+    //          goes through when it carries an epoch: within its epoch it is
+    //          a rewind (a correction frame), in an older one it is fenced.
+    //          Without an epoch the S3/S4 duplicate rule below applies. A job
+    //          from the enqueuer (not `auto`) opening a newer epoch also
+    //          lifts the watermark: it starts a new pipelined generation.
+
+    // Which blocks this job rewinds and the owners whose carry it restores.
+    // Throws (changing nothing) for a start it cannot reach.
+    #dsSeekPlan(h, cache, first, last, reset) {
+        const ds = this.d.ds;
+        if (h.epoch != null && cache.epoch != null && h.epoch < cache.epoch && !this.dsDebug?.noFence) {
+            throw Object.assign(new Error(`session ${h.s}'s job at ${h.past} is from epoch ${h.epoch}, `
+                + `fenced by epoch ${cache.epoch}`), { fenced: true, stale: true });
+        }
+        let seek = null;
+        for (let p = first; p < last; p++) {
+            const b = p - 1;
+            const fed = cache.fed.get(b) ?? 0;
+            if (reset || h.past === fed) continue;
+            // A head-fed job behind the frontier is a stale duplicate, unless
+            // it is the closed loop's next job after a verify whose drafts
+            // were rejected: it starts inside that verify's rows (`dsVerify`,
+            // the block's last job), as stage.js #checkFed allows on the
+            // other paths. (Pipelined frames, S4b, fence with `epoch`.)
+            const lv = cache.dsVerify?.get(b);
+            const inVerify = lv && h.past > lv.base && h.past < lv.base + lv.n && fed === lv.base + lv.n;
+            if (h.epoch == null && h.auto && h.past < fed && !inVerify) {
+                throw Object.assign(new Error(`a duplicate of session ${h.s}'s job at ${h.past} `
+                    + `(block ${b} is already at ${fed})`), { stale: true });
+            }
+            if (h.past > fed) {
+                throw this.#cold(h.s, `session ${h.s} is no longer cached here `
+                    + `(block ${b} holds ${fed} rows, the job continues from ${h.past})`);
+            }
+            const depth = fed - h.past;
+            const opens = !h.auto && h.epoch != null && (cache.epoch == null || h.epoch > cache.epoch);
+            const floor = opens ? 0 : cache.floor ?? 0;
+            if (depth > this.specDepth || h.past < floor) {
+                this.counts.cold++;
+                this.counts.deepRewind = (this.counts.deepRewind ?? 0) + 1;
+                const why = depth > this.specDepth ? `${depth} rows back, past the rollback depth ${this.specDepth}`
+                    : `at or below the settled watermark ${floor - 1}`;
+                console.warn(`DeepSeek rollback refused: session ${h.s}, block ${b}, rewind to ${h.past} (${why})`);
+                throw Object.assign(new Error(`session ${h.s} is no longer cached here `
+                    + `(block ${b} holds ${fed} rows; a rewind to ${h.past} is ${why})`), { deep: true });
+            }
+            seek ??= { start: h.past, end: h.past, owners: [] };
+            seek.end = Math.max(seek.end, fed);
+            if (ds.owners.includes(b) && ds.ratios[b] > 1) seek.owners.push(b);
+        }
+        return seek;
+    }
+
+    // The job is accepted: note its epoch and settled watermark.
+    #dsCommit(h, cache, reset) {
+        if (reset || (!h.auto && h.epoch != null && (cache.epoch == null || h.epoch > cache.epoch))) cache.floor = 0;
+        if (h.epoch != null) cache.epoch = Math.max(cache.epoch ?? h.epoch, h.epoch);
+        if (Number.isInteger(h.cpos)) cache.floor = Math.max(cache.floor ?? 0, h.cpos + 1);
+    }
+
+    async #dsPrepare(h, hidden, want, eng = null, side = null) {
+        const { d } = this;
+        const T = h.n, RW = rowWidth(d);
+        if (h.s !== WARMUP) this.lastJobAt = performance.now();
+
+        const at = h.pos;
+        if (!this.holds(at)) {
+            throw new Error(`position ${at} is not held here `
+                + `(this peer has ${this.lo}–${this.have - 1})`);
+        }
+        const to = this.#planExit(h.s, at, want);
+        const end = to === positions(d.n_layer);
+        const filling = end && !h.replay && !!h.fill;
+        const head = end && !h.replay && !h.fill;
+        const spent = end && !!h.replay;
+        if (h.fill && h.drafts != null) throw new Error('a prefill chunk cannot carry drafts');
+        if (!Number.isInteger(T) || T < 1 || T > this.tMax) {
+            throw new Error(`a job of ${T} tokens is outside 1–${this.tMax}`);
+        }
+        if (!Number.isInteger(h.past) || h.past < 0) throw new Error(`past ${h.past} is not a position`);
+        if (h.past + T > this.nMax) throw new Error(`context ${h.past + T} exceeds ${this.nMax}`);
+
+        const gather = at === 0;
+        if (gather && !(Array.isArray(h.ids) && h.ids.length === T &&
+                        h.ids.every((id) => Number.isInteger(id) && id >= 0))) {
+            throw new Error(`a job at position 0 needs ${T} token ids`);
+        }
+        if (!gather && hidden?.length !== T * RW) {
+            throw new Error(`payload is ${hidden?.length ?? 0} floats, expected ${T * RW}`);
+        }
+        if (hidden instanceof Uint16Array) hidden = fromF16(hidden);
+
+        const drafts = h.drafts ?? null;
+        const verify = drafts !== null && h.s !== WARMUP && !h.replay;
+        if (drafts !== null && !(Array.isArray(drafts) && drafts.length >= 1
+                && drafts.length === T - 1 && T <= SPEC_COLS
+                && drafts.every((id) => Number.isInteger(id) && id >= 0))) {
+            throw new Error(`a verify job needs 1–${SPEC_COLS - 1} draft ids, one fewer than its ${T} tokens`);
+        }
+        // No replay slot to lease (#specSlot): the rollback state is the
+        // session frame's own checkpoints (#dsSeek).
+
+        if (h.adopt > 0 && h.s !== WARMUP && !this.live.has(h.s)) {
+            this.counts.adoptRefused++;
+            throw this.#atCapacity('adopted pages', h.s);
+        }
+
+        const cache = this.#dsCacheFor(h.s, h.past);
+        const first = Math.max(at, 1), last = Math.min(to, d.n_layer + 1);
+        const reset = h.past === 0 && !h.auto;
+        const seek = h.s !== WARMUP ? this.#dsSeekPlan(h, cache, first, last, reset) : null;
+
+        let engRows = null;
+        if (d.ds.engram) {
+            const engDim = d.ds.engram.cols * d.ds.engram.width;
+            engRows = d.ds.engram.layers.map((L, li) => {
+                if (L + 1 < first || L + 1 >= last) return null;
+                if (h.s === WARMUP) return new Float32Array(T * engDim);
+                const got = Array.isArray(eng) ? eng[li] : null;
+                if (!(got instanceof Float32Array) || got.length !== T * engDim) {
+                    throw new Error(`the Engram block at ${L + 1} needs ${T} n-gram rows `
+                        + `(got ${got?.length ?? 0} values, expected ${T * engDim})`);
+                }
+                return got;
+            });
+        }
+
+        const inSide = h.s === WARMUP ? null : parseSide(d, h, side, T, sideNeed(d, first));
+
+        // A verify samples every row (#finish's `head && verify`), row i with
+        // `rowOpts[i - 1]` when the enqueuer sent them, as #prepare does.
+        const sampled = head && !spent ? (verify ? T : 1) : 0;
+        const optsOf = (i) => (i === 0 ? h.opts : (h.rowOpts?.[i - 1] ?? h.opts));
+        const M = sampled ? candidatesFor(h.opts, d.vocab) : null;
+        // The DSpark drafter (attachDspark): a job reaching the end of the
+        // line that ran every target layer here feeds its rings, from a row
+        // they already hold or the next one (dc.fed; a session whose rows
+        // skipped this peer's target layers stops drafting until it restarts
+        // at 0). A head job of a loop with speculation on drafts after it.
+        //
+        // Pipelined speculation (route.js S4b, a loop with `pipe` whose jobs
+        // carry an `epoch`): the head runs the accept rule on two scalars
+        // per session, `cache.pf` = { cfront, mfront }: the last frame it
+        // judged committed and the token it sampled there. The one-row frame
+        // at q is on the committed path iff q == cfront + 1 and its token
+        // (frames keep their ids to the end of the line) is mfront; a
+        // rejected frame does not move cfront, so every frame behind it fails
+        // too. The opener (the enqueuer's prompt job of the loop) seeds them.
+        // Only a committed frame advances the drafter, by its one row, and
+        // drafts after its sample — lazily: `dnxt` (the token the coordinator
+        // has already streamed at q + 1) or `dprev` (the head of the block the
+        // frame at q - 1 returned) says the block is consumed only if the
+        // sample disagrees. An unhinted committed frame drafts in its own
+        // pass when greedy (the GPU's argmax is the sample), one submit and
+        // one readback with the forward.
+        let pipe = null;
+        if (head && h.epoch != null && h.s !== WARMUP && h.loop?.pipe) {
+            const pf = cache.pf;
+            if (!h.auto) {
+                pipe = { opener: true, acc: true, nxt: null };
+            } else {
+                const acc = !!pf && T === 1 && h.past === pf.cfront + 1 && h.ids?.[0] === pf.mfront;
+                let nxt = Number.isInteger(h.dnxt) ? h.dnxt : null;
+                if (nxt == null && h.dprev && pf?.last?.at === h.past - 1 && pf.last.ids.length) {
+                    nxt = pf.last.ids[0];
+                }
+                pipe = { opener: false, acc, nxt };
+            }
+        }
+        let dsp = null;
+        if (this.dspark && end && h.s !== WARMUP && (!pipe || pipe.acc)) {
+            const tg = d.mtp.dspark.targets;
+            const dc = this.#dsDc(cache);
+            const fed = reset ? 0 : dc.fed;
+            if (first <= Math.min(...tg) + 1 && last > Math.max(...tg) + 1 && h.past <= fed) {
+                // A serial verify carries at most SPEC_COLS - 1 drafts; a
+                // pipelined block streams as one-row frames, capped by the
+                // drafter's scratch only.
+                const want = h.loop?.block ?? this.dsparkBlock;
+                dsp = { dc, draft: head && (!!pipe || !!h.loop?.spec),
+                        block: Math.max(1, pipe ? Math.min(want, this.dspark.blockMax)
+                            : Math.min(want, this.dspark.blockMax, SPEC_COLS - 1)) };
+            }
+        }
+        if (pipe && dsp && pipe.nxt == null && M === 1 && h.past + T + dsp.block <= this.nMax) pipe.inPass = true;
+        this.#exit(h.s, at, to);
+        // Nothing above changed the session: a refused job leaves it as it
+        // was. The commit (cpos, epoch) is the job's last check.
+        if (h.s !== WARMUP) this.#dsCommit(h, cache, reset);
+        return { h, hidden, T, at, to, first, last, head, filling, spent, gather,
+                 verify, drafts: verify ? drafts : null, cache, reset, seek, mtp: false, dsp, pipe,
+                 sampled, sampledOff: 0, rowOff: 0, optsOf, M, engRows, inSide };
+    }
+
+    async #dsPass(plans, queued, t0, c0) {
+        const { device, d, scratch: s } = this;
+        const plan = plans[0];
+        const { h, T, at, to, first, last, head, filling, spent, gather, cache, reset, seek,
+                sampled, M, engRows, inSide } = plan;
+        const D = d.hidden, S4 = 4 * D, RW = rowWidth(d);
+
+        if (reset && h.s !== WARMUP) {
+            for (const o of Object.keys(cache.pendN)) cache.pendN[o] = 0;
+            if (cache.dc) cache.dc.fed = 0;
+            cache.pf = null;
+        }
+        const dbg = this.dsDebug;
+        if (seek && dbg?.poison) dsPoison(device, d, cache, seek.start, seek.end);
+        if (gather) {
+            device.queue.writeBuffer(s.ids, 0, Float32Array.from(h.ids));
+        } else {
+            const xIn = new Float32Array(T * S4);
+            const mixIn = new Float32Array(T * 24);
+            for (let t = 0; t < T; t++) {
+                const base = t * RW;
+                xIn.set(plan.hidden.subarray(base, base + S4), t * S4);
+                mixIn.set(plan.hidden.subarray(base + S4, base + RW), t * 24);
+            }
+            device.queue.writeBuffer(s.x, 0, xIn);
+            device.queue.writeBuffer(s.mixIn, 0, mixIn);
+        }
+        writeSideIn(device, d, cache, s, inSide, T);
+        if (engRows) {
+            engRows.forEach((rows, li) => {
+                if (!rows) return;
+                device.queue.writeBuffer(s.engRows[li], 0, rows);
+                if (h.s !== WARMUP) this.counts.engramRows += T * d.ds.engram.cols;
+            });
+        }
+
+        const prof = h.replay || h.s === WARMUP || this.experts ? null : makeGpuProf(device, h.prof);
+        const topk = M ? this.#topkBuffers() : null;
+        let picked = null;
+        const lbl = `positions ${at}–${to - 1}`;
+        let enc = device.createCommandEncoder({ label: lbl });
+        let pass = prof ? prof.pass(enc, lbl) : enc.beginComputePass({ label: lbl });
+        let prev = gather ? s.mixInit : s.mixIn;
+        try {
+            if (seek) {
+                prof?.at('seek');
+                dsSeek(device, pass, d, cache, seek.start, seek.owners, { skip: dbg?.skip });
+                this.counts.seeks = (this.counts.seeks ?? 0) + 1;
+            }
+            if (gather) {
+                prof?.at('embed');
+                dsEmbed(device, pass, d, this.w, s, T);
+            }
+            for (let p = first; p < last; p++) {
+                const L = p - 1, layer = L - this.blockLo;
+                if (this.experts?.held(layer)) {
+                    dsLayerRoute(device, pass, d, this.w.layers[layer], L, cache, s, T, h.past, prev);
+                    pass.end();
+                    pass = null;
+                    ({ enc, pass, prev } = await this.#dsCut(enc, layer, T, plan, lbl));
+                    continue;
+                }
+                prof?.at('ds');
+                prev = dsLayer(device, pass, d, this.w.layers[layer], L, cache, s, T, h.past, prev);
+            }
+            // The drafter's rings over this job's rows (a verify's: its kept
+            // rows, once sampled; #dsAfter).
+            if (plan.dsp && !plan.verify) {
+                prof?.at('dspark');
+                dsDraftAdvance(device, pass, this.dspark, plan.dsp.dc, s.mainHidden, T, h.past);
+            }
+            if (head) {
+                prof?.at('head');
+                // A verify's every row; otherwise the last row alone.
+                let xSrc = s.x, prevSrc = prev;
+                if (T > 1 && sampled === 1) {
+                    copyF32(device, pass, s.x, s.xHead, S4, (T - 1) * S4, 0);
+                    copyF32(device, pass, prev, s.mixHead, 24, (T - 1) * 24, 0);
+                    xSrc = s.xHead;
+                    prevSrc = s.mixHead;
+                }
+                dsHead(device, pass, d, this.w, s, sampled, prevSrc, xSrc);
+                if (topk) picked = topkRows(device, pass, s.logits, sampled, d.vocab, M,
+                                            topk.a, topk.b, 0);
+                // A pipelined committed frame's block, drafted after the
+                // greedy token in this same pass (#dsPrepare); #finish checks
+                // the token it was drafted after against the sample.
+                if (plan.pipe?.inPass) {
+                    prof?.at('dspark');
+                    const dr = this.dspark;
+                    argmaxRows(device, pass, s.logits, dr.tok, 1, d.vocab);
+                    dsDraft(device, pass, dr, plan.dsp.dc, { buf: dr.tok, off: 0 }, h.past + T,
+                            { blockSize: plan.dsp.block });
+                }
+            }
+        } finally {
+            pass?.end();
+        }
+
+        const xBytes = T * S4 * F32, mixBytes = T * 24 * F32;
+        const baseBytes = topk ? sampled * M * 8 : head ? sampled * d.vocab * F32 : xBytes + mixBytes;
+        const outNeed = !head && !filling && !spent && h.s !== WARMUP ? sideNeed(d, to) : null;
+        const hasOut = hasSide(outNeed);
+        let bytes = baseBytes, sideCopies = null;
+        const readback = topk ? topk.readback : head && sampled > 1 ? this.#verifyReadback() : s.readback;
+        if (topk) {
+            enc.copyBufferToBuffer(picked, 0, readback, 0, bytes);
+        } else if (!spent && !filling) {
+            if (head) {
+                enc.copyBufferToBuffer(s.logits, 0, readback, 0, bytes);
+            } else {
+                enc.copyBufferToBuffer(s.x, 0, readback, 0, xBytes);
+                enc.copyBufferToBuffer(prev, 0, readback, xBytes, mixBytes);
+                if (hasOut) {
+                    ({ copies: sideCopies, end: bytes } = copySideOut(enc, d, cache, s, readback, bytes,
+                        outNeed, h.past, T, first - 1, last - 1));
+                }
+            }
+        }
+        if (plan.pipe?.inPass) dsDraftCopy(enc, this.dspark, plan.dsp.block);
+        prof?.finish(enc);
+        const cmd = enc.finish();
+        const t1 = performance.now();
+        device.queue.submit([cmd]);
+        const t2 = performance.now();
+
+        if (h.s !== WARMUP) {
+            cache.hi = h.past + T;
+            cache.dsVerify ??= new Map();
+            for (let p = first; p < last; p++) {
+                cache.fed.set(p - 1, h.past + T);
+                if (plan.verify) cache.dsVerify.set(p - 1, { base: h.past, n: T });
+                else cache.dsVerify.delete(p - 1);
+            }
+        }
+        if (spent) return [{ value: { at: to } }];
+
+        const drBytes = plan.pipe?.inPass ? (1 + 2 * plan.dsp.block) * F32 : 0;
+        const [rbRes, profRes, drRes] = await Promise.allSettled([
+            filling ? device.queue.onSubmittedWorkDone()
+                    : readback.mapAsync(GPUMapMode.READ, 0, bytes),
+            prof?.map(),
+            drBytes ? this.dspark.readback.mapAsync(GPUMapMode.READ, 0, drBytes) : null,
+        ]);
+        const rbMapped = !filling && rbRes.status === 'fulfilled';
+        if (drBytes && drRes.status === 'fulfilled') {
+            plan.pipe.block = dsDraftTake(this.dspark, plan.dsp.block);
+            this.counts.dsparkInPass = (this.counts.dsparkInPass ?? 0) + 1;
+        }
+        if (rbRes.status === 'rejected' || profRes.status === 'rejected' || drRes.status === 'rejected') {
+            if (rbMapped) readback.unmap();
+            throw rbRes.status === 'rejected' ? rbRes.reason
+                : profRes.status === 'rejected' ? profRes.reason : drRes.reason;
+        }
+        const t3 = performance.now();
+        let out = null;
+        if (!filling) {
+            let mappedBuf;
+            try {
+                mappedBuf = readback.getMappedRange(0, bytes).slice(0);
+            } finally {
+                readback.unmap();
+            }
+            const raw = new Float32Array(mappedBuf, 0, baseBytes / F32);
+            if (head || topk) {
+                out = raw;
+            } else {
+                out = new Float32Array(T * RW);
+                for (let t = 0; t < T; t++) {
+                    out.set(raw.subarray(t * S4, (t + 1) * S4), t * RW);
+                    out.set(raw.subarray(T * S4 + t * 24, T * S4 + (t + 1) * 24), t * RW + S4);
+                }
+                if (hasOut) {
+                    const sideOut = readSideOut(d, cache, mappedBuf, sideCopies, outNeed, inSide, T);
+                    plan.outSide = packSide(T, sideOut.owners, sideOut.keep, sideOut.topk);
+                    plan.outSideData = { ...sideOut, need: outNeed };
+                }
+            }
+        }
+        const t4 = performance.now();
+        const gpu = prof?.collect();
+        const c1 = counters();
+        const done = { out, M, topk, t0, t1, t2, t3, t4, c0, c1, gpu, batch: 1 };
+        try {
+            return [{ value: await this.#finish(plan, queued[0], done) }];
+        } catch (err) {
+            return [{ err }];
+        }
+    }
+
+    // A pipelined head job's answer (#dsPrepare's accept rule): the opener
+    // seeds the frontier, a committed frame moves it, and either takes its
+    // block from its own pass or, when the block is consumed only on a
+    // disagreement (`nxt`) and the sample disagrees, from a second submit.
+    // `acc` is the head's judgment, which route.js's coordinator checks
+    // against its own.
+    async #dsPipeFinish(p, token, tf, phases, gpu, to, timed) {
+        const { h, T, cache, pipe } = p;
+        const ms = (a, b) => Math.round((b - a) * 100) / 100;
+        phases.sample = ms(tf, performance.now());
+        if (pipe.opener) cache.pf = { cfront: h.past + T - 1, mfront: token, last: null };
+        else if (pipe.acc) Object.assign(cache.pf, { cfront: h.past, mfront: token });
+        let next = null;
+        if (pipe.acc && p.dsp) {
+            if (pipe.block && pipe.block.token === token) {
+                next = pipe.block;
+            } else if (pipe.nxt == null || pipe.nxt !== token) {
+                next = await this.#dsAfter(p, T, token);
+                if (next) this.counts.dsparkLate = (this.counts.dsparkLate ?? 0) + 1;
+            }
+            phases.mtp = ms(tf, performance.now()) - phases.sample;
+        }
+        if (next) cache.pf.last = { at: h.past + T - 1, ids: next.ids };
+        timed();
+        return { at: to, token, acc: pipe.acc, phases, ...(gpu && { gpu }),
+                 ...(next && { mtp: next.ids, mtpConf: next.confidence }) };
+    }
+
+    // After the head sampled `token` from row `kept - 1` of a job: a
+    // verify's kept rows into the drafter's rings, then, when the job asks
+    // for drafts, one block after `token` at past + kept. One submit and one
+    // small readback; it runs before this Runner's next pass, which would
+    // overwrite s.mainHidden. Returns { ids, confidence } or null.
+    async #dsAfter(p, kept, token) {
+        const { device } = this;
+        const dr = this.dspark, { dc, block: B } = p.dsp, h = p.h;
+        const P = h.past + kept;
+        const want = p.dsp.draft && P + B <= this.nMax && token < this.d.vocab;
+        if (!p.verify && !want) return null;
+        const enc = device.createCommandEncoder({ label: 'dspark' });
+        let drafted = false;
+        withPass(enc, (pass) => {
+            if (p.verify) dsDraftAdvance(device, pass, dr, dc, this.scratch.mainHidden, kept, h.past);
+            if (want && dc.fed === P) {
+                dsDraft(device, pass, dr, dc, token, P, { blockSize: B });
+                drafted = true;
+            }
+        }, 'dspark');
+        if (drafted) dsDraftCopy(enc, dr, B);
+        device.queue.submit([enc.finish()]);
+        if (!drafted) return null;
+        this.counts.dsparkDrafts = (this.counts.dsparkDrafts ?? 0) + 1;
+        return dsDraftRead(device, dr, B, { copied: true });
+    }
+
+    async #dsCut(enc, layer, T, plan, lbl) {
+        const { device, d, scratch: s } = this;
+        const store = this.experts, K = d.moe.K;
+        const bytes = T * K * 4;
+        const t0 = performance.now();
+        const rb = this.selReadback ??= makeReadback(device, this.tMax * K * 4);
+        enc.copyBufferToBuffer(s.sel, 0, rb, 0, bytes);
+        this.#holdWarm();
+        device.queue.submit([enc.finish()]);
+        try {
+            await mapRead(device, rb, 0, bytes, KICK_DEFAULT);
+            let sel;
+            try {
+                sel = new Uint32Array(rb.getMappedRange(0, bytes).slice(0));
+            } finally {
+                rb.unmap();
+            }
+            await store.prepare(layer, sel, T, K);
+            const e2 = device.createCommandEncoder({ label: lbl });
+            const r = store.plan(e2, layer, sel, T, K, { admit: plan.h.s !== WARMUP });
+            let selBuf = s.sel, tables;
+            if (r.remap) {
+                device.queue.writeBuffer(store.selSlots, 0, r.remap);
+                selBuf = store.selSlots;
+                tables = store.pools(layer);
+            } else {
+                tables = store.regionTables();
+            }
+            const pass = e2.beginComputePass({ label: lbl });
+            const prev = dsLayerExperts(device, pass, d, this.w.layers[layer], s, T, tables, selBuf);
+            store.counts.moeCuts++;
+            store.counts.cutMs += performance.now() - t0;
+            return { enc: e2, pass, prev };
+        } catch (err) {
+            if (plan.h.s !== WARMUP) this.#release(plan.h.s);
+            throw Object.assign(new Error(`the expert cut at layer ${layer} failed `
+                + `(${err?.message ?? err})`), { cause: err });
+        }
     }
 }
