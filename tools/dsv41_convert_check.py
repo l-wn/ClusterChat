@@ -14,7 +14,11 @@ widened), then
   - an mxfp4 expert slice must be the source's packed nibbles and scales
     unchanged (and dequantize to what dsv41_ref.dequant_fp4 gives);
   - the Engram tables' recorded shard positions must hold exactly those
-    tensors' bytes, and the hash parameters must equal dsv41_ref's.
+    tensors' bytes, and the hash parameters must equal dsv41_ref's;
+  - with a DSpark draft head (dspark_block_size > 0), mtp.bin holds every
+    stage's dense tensors (as `mtp.<s>.<name>`) by the same rules, each
+    stage's routed experts are mtp.<s>.experts.bin, and manifest.mtp states
+    the config.
 The name table below is this file's own reading of the release layout.
 """
 
@@ -31,9 +35,9 @@ from convert_hf import quantize_q8
 from dsv41_ref import Weights, dequant_fp4, engram_multipliers, engram_primes
 
 
-def block_names(t, L):
-    """Manifest name -> release tensor name for block L."""
-    p = f"layers.{L}."
+def block_names(t, L, p=None):
+    """Manifest name -> release tensor name for block L (or under prefix p)."""
+    p = p or f"layers.{L}."
     out = {"attn_norm": "attn_norm.weight", "ffn_norm": "ffn_norm.weight",
            "hc_attn_fn": "hc_attn_fn", "hc_attn_base": "hc_attn_base", "hc_attn_scale": "hc_attn_scale",
            "hc_ffn_fn": "hc_ffn_fn", "hc_ffn_base": "hc_ffn_base", "hc_ffn_scale": "hc_ffn_scale",
@@ -55,12 +59,25 @@ def block_names(t, L):
     return {k: p + v for k, v in out.items()}
 
 
+def stage_names(t, s, stages):
+    """Manifest name -> release tensor name for DSpark stage s (mtp.bin)."""
+    p = f"mtp.{s}."
+    out = block_names(t, t["num_hidden_layers"] + s, p)   # a window-only layer: no compressor/indexer/Engram
+    if s == 0:
+        out.update(main_proj=p + "main_proj.weight", main_norm=p + "main_norm.weight")
+    if s == stages - 1:
+        out.update(norm=p + "norm.weight", markov_embed=p + "markov_head.embed.weight",
+                   markov_head=p + "markov_head.head.weight", confidence=p + "confidence_head.proj.weight")
+    return {p + k: v for k, v in out.items()}
+
+
 # Kept f32 in a q8 build although 2-D.
 F32_2D = {"hc_attn_fn", "hc_ffn_fn", "comp_wkv", "comp_wgate", "idx_wk", "idx_weights", "router",
-          "engram_q", "engram_k"}
+          "engram_q", "engram_k", "confidence"}
 
 
 def expected_dtype(name, shape, dtype):
+    name = name.split(".")[-1]   # mtp.<s>.<name>
     if dtype == "f32" or len(shape) < 2 or name in F32_2D:
         return "f32"
     return "q8"
@@ -119,20 +136,18 @@ def main():
             if not ok:
                 fail(f"{fname} {e['name']} ({exp}) differs")
 
-    check_file("client.bin", {"wte": "embed.weight", "norm": "norm.weight"})
-    check_file("lm_head.bin", {"lm_head": "head.weight"})
-    for L in range(t["num_hidden_layers"]):
-        check_file(f"block_{L:02d}.bin", block_names(t, L))
-        ex = man["experts"][f"block_{L:02d}"]
+    def check_experts(name, prefix, count):
+        nonlocal checked
+        ex = man["experts"][name]
         data = open(os.path.join(out, ex["file"]), "rb").read()
-        if len(data) != ex["experts"] * ex["record_bytes"] or ex["record_bytes"] % 4096:
-            fail(f"{ex['file']}: {len(data)} bytes for {ex['experts']} records of {ex['record_bytes']}")
-            continue
-        for e in range(t["n_routed_experts"]):
+        if ex["experts"] != count or len(data) != ex["experts"] * ex["record_bytes"] or ex["record_bytes"] % 4096:
+            fail(f"{ex['file']}: {len(data)} bytes for {ex['experts']} records of {ex['record_bytes']} (want {count})")
+            return
+        for e in range(count):
             rec = data[e * ex["record_bytes"]:(e + 1) * ex["record_bytes"]]
             end = 0
             for sl, m in zip(ex["slices"], ("w1", "w3", "w2")):
-                key = f"layers.{L}.ffn.experts.{e}.{m}"
+                key = f"{prefix}ffn.experts.{e}.{m}"
                 w, s = W.raw(key + ".weight"), W.raw(key + ".scale")
                 got_w = rec[sl["offset"]:sl["offset"] + sl["size"]]
                 got_s = rec[sl["scales_offset"]:sl["scales_offset"] + sl["scales_size"]]
@@ -148,6 +163,38 @@ def main():
                     fail(f"{ex['file']} expert {e} {sl['name']} differs")
             if any(rec[end:]):
                 fail(f"{ex['file']} expert {e}: record padding is not zero")
+
+    check_file("client.bin", {"wte": "embed.weight", "norm": "norm.weight"})
+    check_file("lm_head.bin", {"lm_head": "head.weight"})
+    for L in range(t["num_hidden_layers"]):
+        check_file(f"block_{L:02d}.bin", block_names(t, L))
+        check_experts(f"block_{L:02d}", f"layers.{L}.", t["n_routed_experts"])
+
+    # The DSpark draft head (absent when the config has none).
+    stages = t.get("num_nextn_predict_layers", 0) if t.get("dspark_block_size") else 0
+    if not stages:
+        if "mtp" in man or "mtp.bin" in man["files"]:
+            fail("manifest describes a draft head the config does not enable")
+    elif "mtp" not in man:
+        fail("the config enables DSpark but the manifest has no mtp section")
+    else:
+        names = {}
+        for s in range(stages):
+            names.update(stage_names(t, s, stages))
+        check_file("mtp.bin", names)
+        n_exp = t.get("dspark_n_routed_experts") or t["n_routed_experts"]
+        for s in range(stages):
+            check_experts(f"mtp.{s}", f"mtp.{s}.", n_exp)
+        want = {"stages": stages, "block_size": t["dspark_block_size"],
+                "noise_token_id": t["dspark_noise_token_id"], "target_layers": t["dspark_target_layer_ids"],
+                "markov_rank": t["dspark_markov_rank"], "n_routed_experts": n_exp,
+                "top_k": t.get("dspark_num_experts_per_tok") or t["num_experts_per_tok"],
+                "window": t["sliding_window"], "prefix": [f"mtp.{s}." for s in range(stages)],
+                "experts": [f"mtp.{s}" for s in range(stages)]}
+        got = man["mtp"]
+        if got.get("file") != "mtp.bin" or got.get("draft_vocab") != t["vocab_size"] or got.get("dspark") != want:
+            fail(f"manifest.mtp {got} != file mtp.bin, draft_vocab {t['vocab_size']}, dspark {want}")
+        checked += 1
 
     eng = man["engram"]
     if eng["primes"] != engram_primes(t):

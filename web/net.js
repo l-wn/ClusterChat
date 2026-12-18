@@ -3,8 +3,10 @@
 //
 // Every peer computes the same link set from the roster: a peer links to the
 // holders of every position it could hand a job over at, and to every holder
-// of position 0 (the hub). The lower id offers. Delivery is ordered and
-// reliable, which the KV caches depend on.
+// of position 0 (the hub). The lower id offers first; roles alternate on
+// failure, either side may re-offer after a drop, and simultaneous offers
+// resolve with the lower id impolite and the higher id polite. Delivery is
+// ordered and reliable, which the KV caches depend on.
 //
 // A Mesh belongs to one `room` (web/room.js): the global mesh or a private
 // one. By default every link goes through a TURN relay, so peers do not see
@@ -16,8 +18,8 @@
 //
 // See docs/architecture.md (Joining, Private meshes, Links, Wire format).
 
-import { holders, holding, covers, minDepth, served, coverage, PROTOCOL } from './split.js';
-import { toF16 } from './f16.js';
+import { holders, holding, covers, minDepth, served, coverage, PROTOCOL, Q8_BLOCK } from './split.js';
+import { toF16, fromF16 } from './f16.js';
 import { GLOBAL } from './room.js';
 import { isSource } from './model/sources.js';
 
@@ -55,6 +57,14 @@ export const LINK_OPEN_MS = 30000;
 // How long to wait for a range after stating a capacity. The server answers
 // from memory, so this fires only if the socket died.
 const ASSIGN_TIMEOUT_MS = 10000;
+
+// An ICE server list with every turn:/turns: URL taken out (STUN kept).
+export function withoutTurn(ice = []) {
+    return (ice ?? []).map((e) => {
+        const urls = [e.urls].flat().filter((u) => !/^turns?:/i.test(String(u)));
+        return urls.length ? { ...e, urls } : null;
+    }).filter(Boolean);
+}
 
 // Whether this ICE server list includes a TURN relay.
 export const hasTurn = (ice) => (ice ?? []).some((s) =>
@@ -102,24 +112,162 @@ export const REFUSED = { 4001: 'the signaling server did not accept this page. R
 // below, never another format). The payload is half bits (f16.js): a
 // Runner rounds its rows once as they leave it, so they arrive as a
 // Uint16Array and pass through unchanged. A Float32Array is rounded here.
-export function pack(header, payload = null) {
-    const json = new TextEncoder().encode(JSON.stringify(header));
+// An optional binary `side` Uint8Array (e.g. DeepSeek V4.1's upstream
+// compressed-KV / indexer-K rows and candidate bitmasks) is framed 4-byte
+// aligned right after the f16 payload, with its byte lengths stamped on
+// `header.side.{pBytes, sBytes}`.
+//
+// A job whose header asks for `wire: 'q8'` (DeepSeek V4.1, opt-in per request)
+// carries its `n` rows as q8 instead (quantQ8 below), and pack stamps `q8: W`,
+// the row width, so the receiver knows the framing. As with the side lengths,
+// the stamp says what was framed here: a header that arrived with one and is
+// re-packed as f16 loses it. q8 is a function of each row's f16 bits alone,
+// so the boundary log's f16 rows re-pack to the bytes the next peer first got,
+// whatever the replay's chunking; and rows that arrived as q8 and are passed
+// on re-pack to the bytes they arrived in (q8Arrived).
+export function pack(header, payload = null, side = null) {
+    const n = header?.n;
+    const q8W = payload && header?.k === 'job' && header.wire === 'q8' && Number.isInteger(n) && n > 0
+        && payload.length % n === 0 && payload.length > 0 ? payload.length / n : 0;
+    const bits = q8W ? (q8Arrived.get(payload)?.W === q8W ? q8Arrived.get(payload).bytes : quantQ8(payload, n, q8W))
+        : payload && (payload instanceof Uint16Array ? payload : toF16(payload));
+    if (q8W) header = { ...header, q8: q8W };
+    else if (header && typeof header === 'object' && 'q8' in header) {
+        const { q8: _q, ...rest } = header;
+        header = rest;
+    }
+    const sideBytes = side?.byteLength > 0
+        ? (side instanceof Uint8Array ? side : new Uint8Array(side.buffer, side.byteOffset, side.byteLength))
+        : null;
+    const pBytes = bits?.byteLength ?? 0;
+    const mainPad = sideBytes ? (4 - (pBytes % 4)) % 4 : 0;
+    const sBytes = sideBytes?.byteLength ?? 0;
+    // The lengths are stamped from what is framed here, never carried over:
+    // a header that arrived with a side and is re-packed without one must
+    // not promise the receiver bytes that are not there.
+    const meta = header?.side && typeof header.side === 'object' ? header.side : null;
+    let hdr = header;
+    if (sideBytes) hdr = { ...header, side: { ...meta, pBytes, sBytes } };
+    else if (meta && ('sBytes' in meta || 'pBytes' in meta)) {
+        const { pBytes: _p, sBytes: _s, ...rest } = meta;
+        hdr = { ...header, side: rest };
+    }
+    const json = new TextEncoder().encode(JSON.stringify(hdr));
     const start = 4 + json.length + ((4 - (json.length % 4)) % 4);
-    const bits = payload && (payload instanceof Uint16Array ? payload : toF16(payload));
-    const buf = new ArrayBuffer(start + (bits?.byteLength ?? 0));
+    const buf = new ArrayBuffer(start + pBytes + mainPad + sBytes);
     new DataView(buf).setUint32(0, json.length, true);
     new Uint8Array(buf, 4, json.length).set(json);
-    if (bits) new Uint16Array(buf, start).set(bits);
+    if (bits) new Uint8Array(buf, start, pBytes).set(new Uint8Array(bits.buffer, bits.byteOffset, pBytes));
+    if (sideBytes) new Uint8Array(buf, start + pBytes + mainPad, sBytes).set(sideBytes);
     return buf;
 }
 
-// The payload comes back as half bits, a Uint16Array.
+// --- q8 rows ---
+
+const pad4 = (b) => b + ((4 - (b % 4)) % 4);
+
+// Bytes of `n` q8 rows of width W: every row's block scales (f16), padded to
+// 4, then every row's int8 values, padded to 4.
+export const q8Bytes = (n, W) => pad4(n * Math.ceil(W / Q8_BLOCK) * 2) + pad4(n * W);
+
+// Rows that arrived as q8, dequantized, and the bytes they arrived in.
+// pack() re-sends those bytes when the same array goes on (a relay that
+// re-packs a header), so nothing is quantized twice.
+const q8Arrived = new WeakMap();
+
+// `n` rows of width W (f16 bits as a Uint16Array, or f32) as q8. Per row,
+// blocks of Q8_BLOCK values (the last may be short) share one scale
+// s = f16(max |x| / 127), and each value is round(x / s) clamped to ±127
+// (0 when s is 0). The scale is f16, so q * s is exact in f32, and a row that
+// is already q * s quantizes back to the same q and s.
+export function quantQ8(src, n, W) {
+    const x = src instanceof Uint16Array ? fromF16(src) : src;
+    const nb = Math.ceil(W / Q8_BLOCK);
+    const out = new Uint8Array(q8Bytes(n, W));
+    const raw = new Float32Array(n * nb);
+    for (let r = 0; r < n; r++) {
+        for (let b = 0; b < nb; b++) {
+            const lo = r * W + b * Q8_BLOCK, hi = Math.min(r * W + W, lo + Q8_BLOCK);
+            let amax = 0;
+            for (let i = lo; i < hi; i++) { const a = Math.abs(x[i]); if (a > amax) amax = a; }
+            raw[r * nb + b] = amax / 127;
+        }
+    }
+    const sBits = toF16(raw), sc = fromF16(sBits);
+    new Uint16Array(out.buffer, 0, n * nb).set(sBits);
+    const q = new Int8Array(out.buffer, pad4(n * nb * 2), n * W);
+    for (let r = 0; r < n; r++) {
+        for (let b = 0; b < nb; b++) {
+            const sv = sc[r * nb + b];
+            if (!(sv > 0)) continue;
+            const lo = r * W + b * Q8_BLOCK, hi = Math.min(r * W + W, lo + Q8_BLOCK);
+            for (let i = lo; i < hi; i++) {
+                const v = Math.round(x[i] / sv);
+                q[i] = v > 127 ? 127 : v < -127 ? -127 : v;
+            }
+        }
+    }
+    return out;
+}
+
+// The inverse: `n` rows of width W as f32 (q * s, exact).
+export function dequantQ8(bytes, n, W) {
+    const nb = Math.ceil(W / Q8_BLOCK);
+    if (bytes.byteLength < q8Bytes(n, W)) throw new Error('truncated q8 rows');
+    const own = bytes.byteOffset % 4 === 0 ? bytes : bytes.slice();
+    const sc = fromF16(new Uint16Array(own.buffer, own.byteOffset, n * nb));
+    const q = new Int8Array(own.buffer, own.byteOffset + pad4(n * nb * 2), n * W);
+    const out = new Float32Array(n * W);
+    for (let r = 0; r < n; r++) {
+        for (let b = 0; b < nb; b++) {
+            const sv = sc[r * nb + b];
+            const lo = r * W + b * Q8_BLOCK, hi = Math.min(r * W + W, lo + Q8_BLOCK);
+            for (let i = lo; i < hi; i++) out[i] = q[i] * sv;
+        }
+    }
+    return out;
+}
+
+// A q8 payload of `len` bytes at `off`, per the header's stamp, as f32 rows.
+function unpackQ8(buf, header, off, len) {
+    const W = header.q8, n = header.n;
+    if (!Number.isInteger(W) || W <= 0 || !Number.isInteger(n) || n <= 0 || len !== q8Bytes(n, W)) {
+        throw new Error('invalid q8 rows');
+    }
+    const bytes = new Uint8Array(buf, off, len).slice();
+    const rows = dequantQ8(bytes, n, W);
+    q8Arrived.set(rows, { W, bytes });
+    return rows;
+}
+
+// The payload comes back as half bits, a Uint16Array, or as f32 rows when it
+// was framed as q8 (`header.q8`); `side` comes back as a Uint8Array when
+// `header.side.sBytes > 0`, else null.
 export function unpack(buf) {
     const n = new DataView(buf).getUint32(0, true);
     const header = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, n)));
     const start = 4 + n + ((4 - (n % 4)) % 4);
+    const sf = header?.side;
+    if (sf && typeof sf === 'object' && sf.sBytes > 0) {
+        const { pBytes = 0, sBytes } = sf;
+        if (!Number.isInteger(pBytes) || pBytes < 0 || pBytes % 2 !== 0
+            || !Number.isInteger(sBytes) || sBytes < 0) {
+            throw new Error('invalid side payload lengths');
+        }
+        const mainPad = (4 - (pBytes % 4)) % 4;
+        const sideOff = start + pBytes + mainPad;
+        if (sideOff + sBytes > buf.byteLength) throw new Error('truncated side payload');
+        const payload = pBytes === 0 ? null
+            : header.q8 != null ? unpackQ8(buf, header, start, pBytes)
+            : new Uint16Array(buf, start, pBytes / 2);
+        const side = new Uint8Array(buf, sideOff, sBytes);
+        return { header, payload, side };
+    }
+    if (header?.q8 != null && buf.byteLength > start) {
+        return { header, payload: unpackQ8(buf, header, start, buf.byteLength - start), side: null };
+    }
     const payload = buf.byteLength > start ? new Uint16Array(buf, start) : null;
-    return { header, payload };
+    return { header, payload, side: null };
 }
 
 // --- Fragmentation ---
@@ -251,6 +399,19 @@ export const SEND_HIGH_WATER = 8 * 1024 * 1024;
 export const SEND_SMALL = 4096;
 export const SEND_CEILING = 12 * 1024 * 1024;
 
+// Pacing (send()'s `pace`, DeepSeek V4.1's row-carrying jobs): a message that
+// would take the link past SEND_HIGH_WATER waits in a per-link queue, in
+// order, and goes out as the channel drains, instead of being refused. A
+// refusal there turns into a `busy` error for the user's request; a wide
+// DeepSeek row (~40 KB at f16) makes one prefill window of chunks a few MiB,
+// so a slow link fills up on an ordinary prompt. The queue is checked every
+// PACE_POLL_MS while it holds anything. PACE_MAX bounds it: past it send()
+// refuses as before, which is the congestion-collapse path (route.js).
+export const PACE_POLL_MS = 10;
+export const PACE_MAX = 32 * 1024 * 1024;
+// Least time between two backed-up warnings for one link while pacing.
+const PACE_WARN_MS = 2000;
+
 // --- Rate limiting ---
 
 // What one link may deliver to this tab, as [per second, burst]. Anything over
@@ -328,14 +489,18 @@ export class Mesh {
     // `server` is the signaling server's origin, e.g. 'https://clusterchat.io'.
     // `WebSocket` and `RTCPeerConnection` are the constructors to use.
     constructor({ onMessage, onChange, onRelease = null, rate = RATE, room = GLOBAL, chats = null, sessions = null,
-                  snaps = null, ctx = null, relayOnly = true,
+                  snaps = null, ctx = null, relayOnly = true, noRelay = false,
                   server = location.origin,
                   WebSocket = globalThis.WebSocket,
                   RTCPeerConnection = globalThis.RTCPeerConnection,
                   client = null, ran = null,
                   linkWait = LINK_WAIT_MS, readyTimeout = READY_TIMEOUT_MS,
                   linkRetry = LINK_RETRY_MS, linkOpen = LINK_OPEN_MS,
-                  fullRetry = FULL_RETRY_MS } = {}) {
+                  fullRetry = FULL_RETRY_MS,
+                  // Test-only (tools/mesh.gpu.test.mjs --high-water, --no-pace):
+                  // a lower high-water mark, and pacing off (send() then
+                  // refuses as it did before pacing).
+                  highWater = SEND_HIGH_WATER, pace = true } = {}) {
         this.id = null;
         this.blocks = 0;            // L, the model's depth, from the welcome
         this.positions = 0;         // L + 2: what peers are placed on
@@ -347,6 +512,13 @@ export class Mesh {
         this.onChange = onChange;
         this.onRelease = onRelease;
         this.rate = rate;
+        // Jobs with rows this tab sent, their rows and their bytes on the
+        // wire (header and side included): bytes per row is what a hop costs.
+        this.rowStats = { jobs: 0, rows: 0, bytes: 0 };
+        // Messages send()'s `pace` queued, and ones dropped from a queue.
+        this.pacing = { queued: 0, dropped: 0 };
+        this.highWater = highWater;
+        this.paceOn = pace;
         this.ice = ICE;             // until the welcome brings the real list
         this.links = new Map();     // id -> { pc, ch, offerer, transport }
         this.room = room;
@@ -368,6 +540,11 @@ export class Mesh {
         // the server sends none (split.js's runnerCtx() then picks the default).
         this.ctx = null;
         this.relayOnly = relayOnly;
+        // `noRelay` (the CLI's --no-relay): a direct peer that leaves the TURN
+        // servers out of its own ICE config, so a link to another direct peer
+        // can only take a direct pair, or fails. A link to a relay-only peer
+        // still works: that side's relay candidate pairs with this one's address.
+        this.noRelay = noRelay && !relayOnly;
         this.server = server;
         this.client = client;       // what this peer says it is in its join; null for a page
         this.#ran = ran;            // tokens this peer's GPU has run (route.js's ran)
@@ -415,7 +592,8 @@ export class Mesh {
     #WebSocket;
     #RTCPeerConnection;
     #hang = null;               // this socket's wait for its welcome
-    #retries = new Map();       // peer id -> { delay, timer }: re-offering a failed link
+    #retries = new Map();       // peer id -> { delay, timer, attempt }: retrying a failed link
+    #waits = new Map();         // peer id -> timer: waiting for the other peer's turn to offer
     #assigned = null;
     #watchdog = null;
     #reconnectTimer = null;     // backoff timer for #connect()
@@ -536,6 +714,11 @@ export class Mesh {
         if (n) this.#ws({ type: 'ran', n });
     }
 
+    #clearWait(id) {
+        clearTimeout(this.#waits.get(id));
+        this.#waits.delete(id);
+    }
+
     #closeLinks() {
         for (const link of this.links.values()) {
             clearTimeout(link.openTimer);
@@ -544,6 +727,8 @@ export class Mesh {
         this.links.clear();
         for (const r of this.#retries.values()) clearTimeout(r.timer);
         this.#retries.clear();
+        for (const t of this.#waits.values()) clearTimeout(t);
+        this.#waits.clear();
     }
 
     stop() {
@@ -921,43 +1106,146 @@ export class Mesh {
 
     // Send a message to a peer I link to. Returns false if the link is not
     // open or is backed up; the caller treats the route as broken.
-    send(id, header, payload = null) {
+    //
+    // `pace`: a message the link has no room for waits in the link's queue
+    // (see PACE_POLL_MS) and send() returns true. Once anything waits, every
+    // later message of a stream's size waits behind it, and so does a small
+    // one for a session with something waiting (an ack excepted), so a link
+    // still delivers in the order send() was called.
+    send(id, header, payload = null, side = null, { pace = false } = {}) {
         if (!this.#live(id)) return false;
         const link = this.links.get(id);
 
-        const buf = header instanceof ArrayBuffer ? header : pack(header, payload);
+        const raw = header instanceof ArrayBuffer;
+        const buf = raw ? header : pack(header, payload, side);
+        const small = buf.byteLength < SEND_SMALL;
+        if (!raw && header?.k === 'job' && payload) {
+            this.rowStats.jobs++;
+            this.rowStats.rows += header.n ?? 0;
+            this.rowStats.bytes += buf.byteLength;
+        }
+
+        const s = raw ? null : header?.s;
+        if (link.paced?.length && (!small
+            || (s != null && header.k !== 'ack' && link.paced.some((e) => e.s === s)))) {
+            return this.#enqueue(link, buf, s);
+        }
 
         // A backed-up channel takes no more jobs. Sending more would overrun
         // the buffer, and Chrome would close the channel and break every
         // session on this link. The router uses backedUp() to tell this
         // refusal from a link that is down.
-        const mark = buf.byteLength < SEND_SMALL ? SEND_CEILING : SEND_HIGH_WATER;
+        const mark = small ? SEND_CEILING : this.highWater;
         const queued = link.ch.bufferedAmount ?? 0;
         if (queued + buf.byteLength > mark) {
+            if (pace && this.paceOn && !small) return this.#enqueue(link, buf, s);
             link.refusedAt = queued;
-            console.warn(`link to peer ${id} is backed up (` +
-                `${(queued / 1048576).toFixed(1)} MiB queued)`);
+            console.warn(`link to peer ${id} is backed up (${this.#backlog(link)})`);
             return false;
         }
-        if (buf.byteLength >= SEND_SMALL) link.refusedAt = null;
+        if (!small) link.refusedAt = null;
+        return this.#transmit(link, buf);
+    }
 
-        // Every fragment is sent before this returns, so the far end can
-        // reassemble without reordering.
+    // Every fragment is sent before this returns, so the far end can
+    // reassemble without reordering.
+    #transmit(link, buf) {
         link.frag = (link.frag ?? 0) + 1;
         try {
             for (const part of fragment(buf, wireLimit(link.pc), link.frag)) link.ch.send(part);
         } catch (err) {
             link.refusedAt = null;
+            this.#unpace(link);
             this.#linkFailed(link, `send failed (${err?.message ?? err})`);
             link.dead = true;
             return false;
         }
+        link.sent = (link.sent ?? 0) + buf.byteLength;
         return true;
     }
 
-    // Bytes queued to go out on the link to `id`. route.js watches this while
-    // waiting for an ack, to tell a slow link from a dead one.
-    buffered(id) { return this.links.get(id)?.ch?.bufferedAmount ?? 0; }
+    // Queue `buf` on a backed-up link (send()'s `pace`). False past PACE_MAX.
+    #enqueue(link, buf, s) {
+        const waiting = link.pacedBytes ?? 0;
+        if (waiting + buf.byteLength > PACE_MAX) {
+            link.refusedAt = link.ch.bufferedAmount ?? 0;
+            console.warn(`link to peer ${link.id} is backed up (${this.#backlog(link)}); refusing`);
+            return false;
+        }
+        (link.paced ??= []).push({ buf, s });
+        link.pacedBytes = waiting + buf.byteLength;
+        this.pacing.queued++;
+        const now = performance.now();
+        if (now - (link.paceWarned ?? -Infinity) >= PACE_WARN_MS) {
+            link.paceWarned = now;
+            console.warn(`link to peer ${link.id} is backed up (${this.#backlog(link)}); pacing`);
+        }
+        if (!link.paceTimer) link.paceTimer = setTimeout(() => this.#drain(link), PACE_POLL_MS);
+        return true;
+    }
+
+    // Hand queued messages to the channel while it has room. A message goes
+    // when it fits under SEND_HIGH_WATER, or when the channel is empty.
+    #drain(link) {
+        link.paceTimer = null;
+        if (this.links.get(link.id) !== link || link.dead || link.ch?.readyState !== 'open') {
+            return this.#unpace(link);
+        }
+        const q = link.paced ?? [];
+        while (q.length) {
+            const queued = link.ch.bufferedAmount ?? 0;
+            if (queued > 0 && queued + q[0].buf.byteLength > this.highWater) break;
+            const { buf } = q.shift();
+            link.pacedBytes -= buf.byteLength;
+            if (!this.#transmit(link, buf)) return;
+        }
+        if (q.length) link.paceTimer = setTimeout(() => this.#drain(link), PACE_POLL_MS);
+        else this.onChange?.();
+    }
+
+    // Forget what a link has queued: all of it (the link is gone), or one
+    // session's (route.js gave up on it there).
+    #unpace(link, s = undefined) {
+        if (!link.paced?.length) return;
+        const keep = s === undefined ? [] : link.paced.filter((e) => e.s !== s);
+        this.pacing.dropped += link.paced.length - keep.length;
+        link.paced = keep;
+        link.pacedBytes = keep.reduce((n, e) => n + e.buf.byteLength, 0);
+        if (!keep.length) { clearTimeout(link.paceTimer); link.paceTimer = null; }
+    }
+
+    // Drop session `s`'s messages still queued for peer `id`.
+    unpace(id, s) {
+        const link = this.links.get(id);
+        if (link) this.#unpace(link, s);
+    }
+
+    // How a backed-up link stands, for its warning: what the channel holds,
+    // what waits behind it here, and how fast it drained since the last
+    // check (bytes the channel took from send() less its growth, over the
+    // time between). A stalled peer drains ~0; a slow link drains steadily.
+    #backlog(link) {
+        const now = performance.now(), queued = link.ch?.bufferedAmount ?? 0, sent = link.sent ?? 0;
+        const mib = (b) => (b / 1048576).toFixed(1);
+        let text = `${mib(queued)} MiB queued`;
+        if (link.pacedBytes > 0) text += `, ${mib(link.pacedBytes)} MiB waiting here`;
+        const m = link.drainMark;
+        if (m && now > m.at) {
+            const rate = Math.max(0, (sent - m.sent) - (queued - m.queued)) / ((now - m.at) / 1000);
+            text += `, draining ${rate >= 1048576 ? `${mib(rate)} MiB/s` : `${(rate / 1024).toFixed(1)} KiB/s`}`
+                + ` over the last ${((now - m.at) / 1000).toFixed(1)} s`;
+        }
+        link.drainMark = { at: now, sent, queued };
+        return text;
+    }
+
+    // Bytes queued to go out on the link to `id`, including any waiting here
+    // to be paced. route.js watches this while waiting for an ack, to tell a
+    // slow link from a dead one.
+    buffered(id) {
+        const link = this.links.get(id);
+        return (link?.ch?.bufferedAmount ?? 0) + (link?.pacedBytes ?? 0);
+    }
 
     // Whether the link to `id` is open but has too much queued for send() to
     // add a job (either past SEND_HIGH_WATER, or because send() just refused
@@ -966,7 +1254,7 @@ export class Mesh {
         const link = this.links.get(id);
         if (!this.#live(id) || link.dead) return false;
         const queued = this.buffered(id);
-        if (queued > SEND_HIGH_WATER) return true;
+        if (queued > this.highWater) return true;
         if (link.refusedAt != null && queued >= link.refusedAt) return true;
         link.refusedAt = null;
         return false;
@@ -1247,11 +1535,32 @@ export class Mesh {
         for (const [id, r] of this.#retries) {
             if (!want.has(id)) { clearTimeout(r.timer); this.#retries.delete(id); }
         }
+        for (const [id, t] of this.#waits) {
+            if (!want.has(id) || this.links.has(id)) { clearTimeout(t); this.#waits.delete(id); }
+        }
 
-        // The lower id offers. The higher id waits for the offer.
+        // The lower id offers first (attempt 0); on subsequent attempts after
+        // an open failure the offerer role alternates so asymmetric NATs try
+        // both directions. A peer waiting for the other side's turn arms a
+        // `linkOpen` fallback timer so a lost offer never deadlocks.
         for (const id of want) {
-            if (id > this.id && !this.links.has(id)) {
+            if (this.links.has(id)) continue;
+            const r = this.#retries.get(id);
+            if (r?.timer != null) continue;
+            const attempt = r?.attempt ?? 0;
+            const myTurn = (attempt % 2 === 0) ? (this.id < id) : (this.id > id);
+            if (myTurn) {
+                this.#clearWait(id);
                 this.#offer(id).catch((e) => console.warn(`offer to peer ${id}: ${e.message}`));
+            } else if (!this.#waits.has(id)) {
+                this.#waits.set(id, setTimeout(() => {
+                    this.#waits.delete(id);
+                    if (this.#closed || this.links.has(id)) return;
+                    const rec = this.#retries.get(id) ?? { delay: this.linkRetry[0], timer: null, attempt: 0 };
+                    rec.attempt++;
+                    this.#retries.set(id, rec);
+                    this.#sync();
+                }, this.linkOpen));
             }
         }
     }
@@ -1283,27 +1592,29 @@ export class Mesh {
             if (!(ev.data instanceof ArrayBuffer)) return drop('a message that is not binary');
             if (!bytes(ev.data.byteLength)) return drop('over the byte rate');
             if (!frames()) return drop('over the frame rate');
-            let raw, header, payload;
+            let raw, header, payload, side;
             try {
                 raw = reassemble(frag, ev.data);
                 if (!raw) return;             // more fragments to come
                 if (!msgs()) return drop('over the message rate');
                 // `raw` is the reassembled message. Forwarding fragments it
                 // again for the next link's limit.
-                ({ header, payload } = unpack(raw));
+                ({ header, payload, side } = unpack(raw));
                 if (header === null || typeof header !== 'object') throw new Error('header is not an object');
             } catch (err) {
                 console.warn(`peer ${link.id ?? '?'}: ${err.message}`);
                 return;
             }
-            this.onMessage?.(header, payload, raw, link.id);
+            this.onMessage?.(header, payload, raw, link.id, side);
         });
         // `connected` changes when a channel opens or closes, and no roster
         // message arrives then, so notify the UI here. A held announcement may
         // also be ready to send (#flush()).
         ch.addEventListener('open', () => {
-            // The link is up: reset this peer's retry backoff.
+            link.opened = true;
+            // The link is up: reset this peer's retry backoff and offerer turn.
             clearTimeout(link.openTimer);
+            this.#clearWait(link.id);
             clearTimeout(this.#retries.get(link.id)?.timer);
             this.#retries.delete(link.id);
             this.#flush();
@@ -1358,15 +1669,18 @@ export class Mesh {
             ? (this.relayOnly ? 'through the TURN relay, as this tab asks for'
                               : 'through the TURN relay: no direct route was found')
             : 'direct';
-        console.info(`link to peer ${link.id}: ${t.local} to ${t.remote} over `
+        // The peer's claim, so a log line says which stretch of the ring it is.
+        const p = this.peers.find((q) => q.id === link.id);
+        const at = p?.lo != null && p?.hi != null ? ` [positions ${p.lo}–${p.hi - 1}]` : '';
+        console.info(`link to peer ${link.id}${at}: ${t.local} to ${t.remote} over `
             + `${t.protocol ?? '?'} (${how})`);
         this.onChange?.();
     }
 
     // Detect a link that will not open or has failed: its ICE failed, its
     // channel closed, or it has not opened within `linkOpen`. Runs on both
-    // ends. The lower id offers again. The higher id drops the dead link and
-    // waits for that offer.
+    // ends. After an open failure the offerer role alternates; after a drop of
+    // a previously-open link, whichever side noticed it takes the next turn.
     #watch(link) {
         const { pc } = link;
         pc.addEventListener?.('connectionstatechange', () => {
@@ -1389,9 +1703,19 @@ export class Mesh {
     #linkFailed(link, why) {
         if (link.dead || this.#closed || this.links.get(link.id) !== link) return;
         link.dead = true;
+        this.#unpace(link);
         clearTimeout(link.openTimer);
         const [first, max] = this.linkRetry;
-        const r = this.#retries.get(link.id) ?? { delay: first, timer: null };
+        const r = this.#retries.get(link.id) ?? { delay: first, timer: null, attempt: 0 };
+        // If this link previously opened and later dropped, take the next turn
+        // immediately so a one-sided drop heals in one backoff. Otherwise (it
+        // never opened, e.g. asymmetric NAT/ICE), alternate roles so the other
+        // peer gets to offer.
+        if (link.opened) {
+            r.attempt = this.id < link.id ? 0 : 1;
+        } else {
+            r.attempt++;
+        }
         this.#retries.set(link.id, r);
         if (r.timer == null) {
             console.warn(`link to peer ${link.id} ${why}. Trying again in ${r.delay / 1000}s.`);
@@ -1408,7 +1732,7 @@ export class Mesh {
     async #offer(to) {
         if (this.#closed) return;
         const pc = new this.#RTCPeerConnection(this.#rtcConfig());
-        const link = { pc, ch: null, offerer: true, id: to };
+        const link = { pc, ch: null, offerer: true, id: to, opened: false, answered: false };
         this.links.set(to, link);                 // before any await, so #sync cannot offer twice
         this.#watch(link);
         this.#attach(link, pc.createDataChannel('mesh', { ordered: true }));
@@ -1439,7 +1763,8 @@ export class Mesh {
     }
 
     #rtcConfig() {
-        return { iceServers: this.ice, iceTransportPolicy: this.relayOnly ? 'relay' : 'all' };
+        const iceServers = this.noRelay ? withoutTurn(this.ice) : this.ice;
+        return { iceServers, iceTransportPolicy: this.relayOnly ? 'relay' : 'all' };
     }
 
     // Whether the welcome brought a TURN relay. In relay-only mode no link can
@@ -1463,29 +1788,41 @@ export class Mesh {
         if (!link?.offerer || this.#closed) return;
         if (!(await this.#verified(m))) return;
         if (this.links.get(m.from) !== link || this.#closed) return;     // replaced meanwhile
+        link.answered = true;
         await link.pc.setRemoteDescription(m.sdp);
     }
 
-    // Answer an offer. The offerer is always the lower id, so a peer never
-    // both offers to and answers the same peer. A repeat offer replaces the
-    // link.
+    // Answer an offer. Either peer may offer (lower id first; roles alternate
+    // on open failure, and either side may re-offer after a drop). If both
+    // peers have an unanswered, unopened outgoing offer in flight at once
+    // (glare), the lower id is impolite (keeps its offer and ignores the
+    // incoming one) and the higher id is polite (closes its pending offer and
+    // answers). An offer arriving after our offer was already answered, or
+    // while our link is dead or open, replaces the existing link.
     async #answer(m) {
         const { from, sdp } = m;
-        if (this.#closed) return;
-        if (this.id != null && from > this.id) return;   // the lower id offers
+        if (this.#closed || this.id == null) return;
         // Verified before the existing link is closed, so an unsealed offer
         // cannot close a working link.
         if (!(await this.#verified(m))) return;
         if (this.#closed) return;
         const existing = this.links.get(from);
         if (existing) {
+            const dead = existing.dead || existing.pc?.connectionState === 'failed'
+                || existing.pc?.connectionState === 'closed';
+            const glare = existing.offerer && !existing.answered && !existing.opened && !dead;
+            if (glare && this.id < from) return;     // impolite (lower id) keeps its offer
             this.links.delete(from);
             clearTimeout(existing.openTimer);
+            this.#unpace(existing);
             existing.pc?.close?.();
         }
+        this.#clearWait(from);
+        const r = this.#retries.get(from);
+        if (r?.timer != null) { clearTimeout(r.timer); r.timer = null; }
 
         const pc = new this.#RTCPeerConnection(this.#rtcConfig());
-        const link = { pc, ch: null, offerer: false, id: from };
+        const link = { pc, ch: null, offerer: false, id: from, opened: false, answered: false };
         this.links.set(from, link);
         this.#watch(link);
         pc.addEventListener('datachannel', (e) => {

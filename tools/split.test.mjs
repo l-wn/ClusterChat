@@ -6,9 +6,9 @@ import {
     holds, holders, depths, minDepth, covers, gaps, size, place, assign,
     blockBytes, blockWeightBytes, kvRowBytes, modelBytes, endBytes, kvShare, recurrentStateBytes, replayLayerBytes, floorBlocks, budgetBlocks, costDims, MIN_BYTES,
     positions, headPos, blockRange, served, filling, coverage, EMBED,
-    CONTEXTS, runnerCtx, mtpBytes, positionBytes,
+    CONTEXTS, runnerCtx, mtpBytes, positionBytes, dsparkSpan,
     SESSIONS, SLOTS, MAX_SESSIONS, SNAP_SLOTS, MAX_PRIVATE_SNAPS, poolSlots, runnerSessions,
-    runnerSnaps, expertCacheBytes, expertsTotalBytes,
+    runnerSnaps, expertCacheBytes, expertsTotalBytes, storedBytes, PAGE_TOKENS,
 } from '../web/split.js';
 import { claimCost, claimPositions } from '../web/model/budget.js';
 
@@ -997,6 +997,64 @@ console.log('\ncostDims / positionBytes / runnerCtx / claimCost: pricing & budge
     const qsa32k = makeQsaState(fakeDev, { indexer: { headDim: 128, ratio: 4, budget: 2048, nHeads: 4 } }, 32768);
     eq('makeQsaState succeeds at 32768 positions without allocating by n_pos',
         [qsa32k.rawK.size, qsa32k.pooled.size], [32768 * 64 * 4, 8192 * 64 * 4]);
+}
+
+console.log('\ndsv41: any block boundary is a peer boundary');
+{
+    // Real 40-layer DeepSeek-V4.1 geometry.
+    const ds40 = costDims({
+        hidden: 5120, n_layer: 40, n_head: 64, n_kv_head: 1, head_dim: 512, ffn: 2304,
+        vocab: 129280, tied_lm_head: false, dtype: 'q8',
+        moe_num_experts: 384, moe_top_k: 6, moe_intermediate_size: 2304,
+        moe_shared_expert_intermediate_size: 2304,
+        dsv41: {
+            q_lora_rank: 1280, o_lora_rank: 1024, o_groups: 8, window: 128,
+            compress_ratios: [0, 0, ...Array(18).fill(2), ...Array(20).fill(1)],
+            compress_rope_theta: 160000,
+            kv_source_layers: [2, 8, 14, 20],
+            index_source_layers: [2, 8, 14, 20, 24, 28, 32, 36],
+            index: { n_heads: 32, head_dim: 128, topk: 512 },
+            candidate: { source: 20, topk_blocks: 2048, block_size: 8 },
+            hc: { sinkhorn_iters: 20, eps: 1e-6 },
+            router: { route_scale: 1.5 },
+            swiglu_limit: 10,
+        },
+        engram: { layers: [1, 14], max_ngram: 4, n_heads: 8, head_dim: 256 },
+    });
+    // The side payload carries the state a block reads from upstream
+    // (model/dsv41-side.js), so placement needs no rule of its own.
+    eq('the floor on 40-layer DeepSeek-V4.1 is one block', floorBlocks(ds40, positions(40)), 1);
+    const fleet = [];
+    while (!covers(fleet, 42) && fleet.length < 20) {
+        fleet.push({ id: fleet.length, ...assign(fleet, 3, 42, 1), ready: true });
+    }
+    eq('fourteen 3-position peers (one 3090 each) cover all 42 positions',
+        [fleet.length, fleet.every((p) => p.hi - p.lo === 3)], [14, true]);
+
+    // The DSpark drafter (manifest.mtp.dspark) rides on the head position.
+    const st = storedBytes({ n_layer: 1, mtp: { file: 'mtp.bin' },
+        files: { 'block_00.bin': [{ name: 'w', size: 10 }], 'client.bin': [], 'mtp.bin': [{ name: 'mtp.0.w', size: 100 }] },
+        experts: { block_00: { size: 5 }, 'mtp.0': { size: 7 }, 'mtp.1': { size: 7 }, mtp: { size: 999 } } });
+    eq('storedBytes: the drafter is mtp.bin plus its stages\' expert files (not a Qwen mtp entry)',
+        [st.mtp, st.mtpExperts, st.experts], [114, 14, [5]]);
+    const rec = 18800640, ring = Math.max(16, (128 + PAGE_TOKENS) * 512 * 2);
+    const dsD = { ...ds40, mtp: { file: 'mtp.bin', draft_vocab: 129280,
+        dspark: { stages: 3, top_k: 3, n_routed_experts: 128 } },
+        stored: { ...ds40.stored, mtp: 1000 + 3 * 128 * rec, mtpExperts: 3 * 128 * rec } };
+    eq('mtpBytes(DSpark): its files plus one window ring per stage per session',
+        mtpBytes(dsD, { sessions: 2 }), 1000 + 3 * 128 * rec + 3 * ring * 2);
+    eq('offloaded, its experts cost K slots per stage',
+        mtpBytes(dsD, { sessions: 2, offload: true }), 1000 + 3 * 3 * rec + 3 * ring * 2);
+    eq('loader.js spelling (dsparkDims) prices the same',
+        mtpBytes({ ...dsD, mtp: { ...dsD.mtp, dspark: { stages: 3, K: 3, nExp: 128 } } }, { sessions: 2, offload: true }),
+        1000 + 3 * 3 * rec + 3 * ring * 2);
+    eq('with `wte`, the head peer\'s own copy of the embedding too (the drafter embeds its block)',
+        mtpBytes({ ...dsD, stored: { ...dsD.stored, wte: 777 } }, { sessions: 2, wte: true }),
+        1000 + 3 * 128 * rec + 3 * ring * 2 + 777);
+    eq('dsparkSpan: the target layers and the head, on one peer',
+        dsparkSpan({ ...ds40, mtp: { dspark: { target_layers: [37, 38, 39] } } }),
+        [38, positions(ds40.n_layer)]);
+    eq('dsparkSpan: none without a drafter', dsparkSpan(ds40), null);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

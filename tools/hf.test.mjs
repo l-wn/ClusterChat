@@ -751,7 +751,11 @@ console.log('verdicts: what a refusal says, and what to offer instead');
         badge({ id: 'u/X-GGUF', tags: ['gguf', 'qwen3'] }, known).kind,
         badge({ id: 'd/V3', tags: ['safetensors', 'deepseek_v3'] }, known).kind,
         badge({ id: 'd/V3-FP8', tags: ['safetensors', 'deepseek_v3', 'fp8', 'base_model:quantized:d/V3'] }, known).kind,
-    ], ['runs', 'likely', 'Q/X', 'no', 'no', 'no']);
+        // DeepSeek V4.1 is published only as FP8/MXFP4, which ingest reads as it is.
+        badge({ id: 'deepseek-ai/DeepSeek-V4.1-Flash-1214', tags: ['transformers', 'safetensors', 'deepseek_v41',
+            'text-generation', '8-bit', 'fp8'] }, known).kind,
+        badge({ id: 'u/V41-GGUF', tags: ['gguf', 'deepseek_v41'] }, known).kind,
+    ], ['runs', 'likely', 'Q/X', 'no', 'no', 'no', 'likely', 'no']);
     eq('typed words match known-good ids, any case or separator',
         matchKnown('qwen3 30b', [{ id: 'Q/Qwen3-30B-A3B' }, { id: 'Q/Qwen3-4B' }, { id: 'Q/Qwen2.5-30B' }]).map((e) => e.id), ['Q/Qwen3-30B-A3B']);
     eq('download counts', [countLabel(1_120_000), countLabel(90_400), countLabel(980), countLabel(0)], ['1.1M', '90K', '980', '']);
@@ -2212,6 +2216,68 @@ console.log('DeepSeek V4.1: FP8 + MXFP4, converted online');
     const badDtype = new Map(table); badDtype.set('layers.0.attn.wq_a.weight', { dtype: 'BF16', shape: [32, 64] });
     ok('a dense linear not stored as FP8 is refused', has(reasons(cfg, badDtype).errors, /wq_a\.weight is stored as BF16, expected F8_E4M3/));
     ok('f16 is refused (the experts are MoE)', has(reasons(cfg, table, 'f16').errors, /use q8/));
+
+    // The DSpark draft head: 2 stages built from layer 0's headers (window-only,
+    // no Engram), 8 experts each, stage 0's input projection, stage 1's heads.
+    {
+        const dc = structuredClone(cfg);
+        Object.assign(dc.text_config, { dspark_block_size: 3, num_nextn_predict_layers: 2, dspark_target_layer_ids: [3, 4, 5],
+            dspark_markov_rank: 32, dspark_n_routed_experts: 8, dspark_num_experts_per_tok: 2, dspark_noise_token_id: 299 });
+        dc.text_config.compress_ratios = [0, 0, 2, 2, 1, 1, 0, 0];
+        const D = dc.text_config.hidden_size, V = dc.text_config.vocab_size;
+        const dt = new Map([...table].filter(([k]) => !k.startsWith('mtp.')));
+        for (const s of [0, 1]) {
+            for (const [k, v] of table) {
+                const mm = /^layers\.0\.(.+)$/.exec(k);
+                if (!mm) continue;
+                const ex = /^ffn\.experts\.(\d+)\./.exec(mm[1]);
+                if (ex && Number(ex[1]) >= 8) continue;
+                const shape = /^ffn\.gate\.(weight|bias|bias_vl)$/.test(mm[1]) ? [8, ...v.shape.slice(1)] : v.shape;
+                dt.set(`mtp.${s}.${mm[1]}`, { ...v, shape });
+            }
+        }
+        dt.set('mtp.0.main_proj.weight', { dtype: 'F8_E4M3', shape: [D, 3 * D] });
+        dt.set('mtp.0.main_proj.scale', { dtype: 'F8_E8M0', shape: [D / 32, 3 * D / 32] });
+        dt.set('mtp.0.main_norm.weight', { dtype: 'BF16', shape: [D] });
+        dt.set('mtp.1.norm.weight', { dtype: 'BF16', shape: [D] });
+        dt.set('mtp.1.markov_head.embed.weight', { dtype: 'BF16', shape: [V, 32] });
+        dt.set('mtp.1.markov_head.head.weight', { dtype: 'BF16', shape: [V, 32] });
+        dt.set('mtp.1.confidence_head.proj.weight', { dtype: 'BF16', shape: [1, D + 32] });
+        const where = (k) => ({ path: 'x', at: 0, bytes: count(dt.get(k).shape) });
+        const count = (sh) => sh.reduce((a, b) => a + b, 1);
+        const dd = describe(dc, dt, { dtype: 'q8', where });
+        const dm = dd.manifest;
+        const mtpE = Object.fromEntries((dm?.files['mtp.bin'] ?? []).map((e) => [e.name, e.dtype]));
+        ok('DSpark: mtp.bin holds both stages\' block tensors, stage 0\'s main_proj/main_norm, stage 1\'s heads',
+            dd.errors.length === 0 && dd.warnings.length === 0 && mtpE['mtp.0.wq_a'] === 'q8' && mtpE['mtp.1.wo_b'] === 'q8'
+            && mtpE['mtp.0.main_proj'] === 'q8' && mtpE['mtp.0.main_norm'] === 'f32' && mtpE['mtp.0.router'] === 'f32'
+            && mtpE['mtp.1.markov_head'] === 'q8' && mtpE['mtp.1.confidence'] === 'f32' && !('mtp.1.main_proj' in mtpE)
+            && !('mtp.0.norm' in mtpE) && !Object.keys(mtpE).some((n) => /comp_|idx_|engram/.test(n)),
+            JSON.stringify({ errors: dd.errors, warnings: dd.warnings, mtpE }));
+        ok('DSpark: one expert file per stage, 8 mxfp4 records each, and the config in manifest.mtp.dspark',
+            dm.experts['mtp.0'].file === 'mtp.0.experts.bin' && dm.experts['mtp.1'].experts === 8
+            && dd.files['mtp.1.experts.bin'].count === 8 && dm.experts['mtp.1'].slices[0].dtype === 'mxfp4'
+            && same(dm.mtp, { file: 'mtp.bin', draft_vocab: V, dspark: { stages: 2, block_size: 3, noise_token_id: 299,
+                target_layers: [3, 4, 5], markov_rank: 32, n_routed_experts: 8, top_k: 2, window: 4,
+                prefix: ['mtp.0.', 'mtp.1.'], experts: ['mtp.0', 'mtp.1'] } }),
+            JSON.stringify(dm.mtp));
+        const miss = new Map(dt); miss.delete('mtp.1.markov_head.head.weight');
+        const dMiss = describe(dc, miss, { dtype: 'q8', where });
+        ok('DSpark: an incomplete draft head converts the backbone without it, with a warning naming the tensor',
+            dMiss.errors.length === 0 && !dMiss.manifest.mtp && !('mtp.bin' in dMiss.files)
+            && !Object.keys(dMiss.manifest.experts).some((k) => k.startsWith('mtp'))
+            && dMiss.warnings.some((w) => /skipped optional DSpark draft head: mtp\.1 is missing markov_head\.head\.weight/.test(w)),
+            JSON.stringify(dMiss.warnings));
+        const wide = new Map(dt); wide.set('mtp.0.main_proj.weight', { dtype: 'F8_E4M3', shape: [D, 2 * D] });
+        wide.set('mtp.0.main_proj.scale', { dtype: 'F8_E8M0', shape: [D / 32, 2 * D / 32] });
+        ok('DSpark: a main_proj that does not take every target layer is skipped with a warning',
+            describe(dc, wide, { dtype: 'q8', where }).warnings.some((w) => /main_proj is \[64,128\], expected \[64,192\]/.test(w)));
+        const ratio = structuredClone(dc); ratio.text_config.compress_ratios[7] = 1;
+        ok('DSpark: a compressed draft stage is skipped with a warning',
+            describe(ratio, dt, { dtype: 'q8', where }).warnings.some((w) => /window-only/.test(w)));
+        ok('without dspark_block_size, mtp.* tensors are dropped unread (the fixture\'s)',
+            !man.mtp && !('mtp.bin' in man.files));
+    }
 
     ok('the release is the original, not a re-quantized copy',
         reupload({ id: 'deepseek-ai/DeepSeek-V4.1-Flash-1214', files: ['model.safetensors.index.json'], config: cfg }) === null

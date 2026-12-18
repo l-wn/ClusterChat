@@ -265,6 +265,41 @@ registerFormat('qwen4', {
     },
 });
 
+// DeepSeek V4.1 (encoding/encoding.py, the release's authoritative
+// encoder; checked token for token in tools/prompt.test.mjs):
+//   first turn  <｜begin▁of▁sentence｜>[<｜System｜>[effort line]system]<｜User｜>text<｜Assistant｜>
+//   later turn  <｜end▁of▁sentence｜><｜User｜>text<｜Assistant｜>   (closing the cached reply)
+//   then        </think> (chat) or <think> (thinking)
+// Thinking adds the reasoning-effort line ("high" = 75) after <｜System｜>,
+// which then leads the first turn even without a system prompt. Only these
+// markers are special: the same strings in user text encode as text.
+const DSV41_EFFORT = 'Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n';
+registerFormat('deepseek_v41', {
+    stop: /<｜(?:User|Assistant|end▁of▁sentence)｜>/,
+    thinking: true,
+    wrapParts(text, { first, system, thinking = false } = {}) {
+        const sys = system === undefined ? SYSTEM : system;
+        const parts = [];
+        if (first) {
+            parts.push({ text: '<｜begin▁of▁sentence｜>', special: true });
+            if (sys || thinking) {
+                parts.push({ text: '<｜System｜>', special: true });
+                if (thinking) parts.push({ text: DSV41_EFFORT, special: false });
+                if (sys) parts.push({ text: sys, special: false });
+            }
+        } else {
+            parts.push({ text: '<｜end▁of▁sentence｜>', special: true });
+        }
+        parts.push(
+            { text: '<｜User｜>', special: true },
+            { text, special: false },
+            { text: '<｜Assistant｜>', special: true },
+            { text: thinking ? '<think>' : '</think>', special: true },
+        );
+        return parts;
+    },
+});
+
 registerFormat('llama3', {
     stop: /<\|(?:start_header_id|eot_id)\|>/,
     wrapParts(text, { first, system } = {}) {

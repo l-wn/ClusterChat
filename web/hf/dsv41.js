@@ -15,8 +15,17 @@
 // manifest says where each one lies in its shard, and its rows are read from
 // there a token at a time.
 //
-// Text only: the vision tower, the image routing bias (gate.bias_vl) and the
-// draft (MTP / DSpark) layers are dropped.
+// Text only: the vision tower and the image routing bias (gate.bias_vl) are
+// dropped.
+//
+// The DSpark draft head (mtp.0 .. mtp.{n-1}, the release's speculative
+// drafter) is described when the config enables it (dspark_block_size > 0):
+// its stages' dense tensors in mtp.bin, each named `mtp.<s>.<block name>`,
+// and each stage's routed experts in mtp.<s>.experts.bin. Like the Qwen MTP
+// head it is optional: a checkpoint whose draft tensors are incomplete still
+// converts, with a warning and no drafter. Files are produced on demand
+// (source.js), so only the peer that loads the drafter (the head peer) ever
+// reads the mtp shards.
 
 import { engramPrimes, engramOffsets, engramMultipliers } from '../engram-params.js';
 import { EXPERT_ALIGN, RecipeError, Recipes, layout, validate } from './ingest.js';
@@ -44,7 +53,7 @@ export const DSV41_READ = new Set([
     'candidate_block_size', 'hc_mult', 'hc_sinkhorn_iters', 'hc_eps', 'engram_layer_ids',
     'engram_num_embeddings', 'engram_max_ngram_size', 'engram_vocab_size', 'engram_n_heads',
     'engram_head_dim', 'engram_pad_token_id', 'engram_compressed_vocab_size',
-    // The draft head (MTP / DSpark): understood, not converted.
+    // The draft head (DSpark, under mtp.*): its stages are converted to mtp.bin.
     'num_nextn_predict_layers', 'dspark_block_size', 'dspark_noise_token_id', 'dspark_target_layer_ids',
     'dspark_markov_rank', 'dspark_n_routed_experts', 'dspark_num_experts_per_tok',
 ]);
@@ -137,6 +146,42 @@ export function configProblems(cfg) {
     return errs;
 }
 
+// The DSpark draft head's settings, or null when the config has none
+// (dspark_block_size 0: any mtp.* tensors are then dropped unread). Expert
+// counts of 0 fall back to the backbone's, as the release's ModelArgs does.
+export function dsparkOf(cfg) {
+    if (!cfg.dspark_block_size || !cfg.num_nextn_predict_layers) return null;
+    return {
+        stages: cfg.num_nextn_predict_layers, blockSize: cfg.dspark_block_size,
+        noise: cfg.dspark_noise_token_id, targets: cfg.dspark_target_layer_ids ?? [],
+        rank: cfg.dspark_markov_rank,
+        nExp: cfg.dspark_n_routed_experts || cfg.n_routed_experts,
+        K: cfg.dspark_num_experts_per_tok || cfg.num_experts_per_tok,
+    };
+}
+
+// Every reason the config gives for not converting its draft head.
+function dsparkConfigProblems(cfg, ds) {
+    const errs = [];
+    const must = (cond, why) => { if (!cond) errs.push(why); };
+    const n = cfg.num_hidden_layers;
+    must(int(ds.stages) && ds.stages >= 1, `num_nextn_predict_layers ${ds.stages} must be a positive integer`);
+    must(int(ds.blockSize) && ds.blockSize >= 1, `dspark_block_size ${ds.blockSize} must be a positive integer`);
+    must(int(ds.noise) && ds.noise >= 0 && ds.noise < cfg.vocab_size,
+        `dspark_noise_token_id ${ds.noise} is not a token id`);
+    must(Array.isArray(ds.targets) && ds.targets.length >= 1 && ascending(ds.targets)
+        && ds.targets.every((L) => int(L) && L >= 0 && L < n),
+        `dspark_target_layer_ids ${JSON.stringify(ds.targets)} must be ascending layer indices`);
+    must(int(ds.rank) && ds.rank >= 1, `dspark_markov_rank ${ds.rank} must be a positive integer`);
+    must(int(ds.nExp) && ds.nExp >= 1 && ds.nExp <= 1024, `dspark_n_routed_experts ${ds.nExp} outside [1, 1024]`);
+    must(int(ds.K) && ds.K >= 1 && ds.K <= ds.nExp, `dspark_num_experts_per_tok ${ds.K} outside [1, ${ds.nExp}]`);
+    // The stages are layers n .. n+stages-1 of compress_ratios: window-only.
+    const r = cfg.compress_ratios.slice(n, n + ds.stages);
+    must(r.length === ds.stages && r.every((x) => x === 0),
+        `compress_ratios for the draft stages are ${JSON.stringify(r)}: DSpark stages are window-only (0)`);
+    return errs;
+}
+
 // --- tensors ---
 
 const DENSE = ['wq_a', 'wq_b', 'wkv', 'wo_a', 'wo_b'];
@@ -144,7 +189,7 @@ const EXPERT_MATS = ['w1', 'w2', 'w3'];
 const fp8 = (m) => [`${m}.weight`, `${m}.scale`];
 
 // The tensors layer L holds, as suffixes after `layers.L.`.
-function layerSuffixes(cfg, L, { experts = true } = {}) {
+function layerSuffixes(cfg, L, { experts = true, nExp = cfg.n_routed_experts } = {}) {
     const ratio = cfg.compress_ratios[L];
     const out = ['attn_norm.weight', 'ffn_norm.weight',
         ...['attn', 'ffn'].flatMap((s) => ['fn', 'base', 'scale'].map((x) => `hc_${s}_${x}`)),
@@ -163,13 +208,66 @@ function layerSuffixes(cfg, L, { experts = true } = {}) {
         out.push(...fp8('engram.embed'), 'engram.q_weight', 'engram.k_weight', ...fp8('engram.wkv'));
     }
     if (experts) {
-        for (let e = 0; e < cfg.n_routed_experts; e++) out.push(...EXPERT_MATS.flatMap((m) => fp8(`ffn.experts.${e}.${m}`)));
+        for (let e = 0; e < nExp; e++) out.push(...EXPERT_MATS.flatMap((m) => fp8(`ffn.experts.${e}.${m}`)));
     }
     return out;
 }
 
+// The tensors DSpark stage s holds, as suffixes after `mtp.s.`: a window-only
+// block (no compressor, indexer or Engram) with the drafter's expert count,
+// plus the input projection on the first stage and the heads on the last.
+function stageSuffixes(cfg, ds, s) {
+    const out = layerSuffixes(cfg, cfg.num_hidden_layers + s, { nExp: ds.nExp });
+    if (s === 0) out.push(...fp8('main_proj'), 'main_norm.weight');
+    if (s === ds.stages - 1) {
+        out.push('norm.weight', 'markov_head.embed.weight', 'markov_head.head.weight', 'confidence_head.proj.weight');
+    }
+    return out;
+}
+
+// What is wrong with one layer's tensors (`got`, suffixes after `prefix`)
+// against the ones it must hold (`want`): missing, extra, or stored as
+// another dtype than the release's.
+function suffixProblems(prefix, got, want, keys, label = prefix) {
+    const errs = [];
+    const clip = (list) => list.slice(0, 8).join(', ') + (list.length > 8 ? ', ...' : '');
+    const missing = [...want].filter((s) => !got.has(s));
+    const more = [...got].filter((s) => !want.has(s));
+    if (missing.length) errs.push(`${label} is missing ${clip(missing)}`);
+    if (more.length) errs.push(`${label} carries tensors the forward pass ignores: ${clip(more)}. Converting would silently drop them`);
+    if (missing.length || more.length) return errs;
+    for (const s of want) {
+        const t = keys.get(`${prefix}.${s}`);
+        const expert = /^ffn\.experts\.\d+\.w\d\.weight$/.test(s);
+        const want8 = expert ? 'I8' : s.endsWith('.scale') ? 'F8_E8M0'
+            : want.has(s.replace(/\.weight$/, '.scale')) && s.endsWith('.weight') ? 'F8_E4M3' : null;
+        if (want8 ? t.dtype !== want8 : !FLOAT.has(t.dtype)) {
+            errs.push(`${prefix}.${s} is stored as ${t.dtype}, expected ${want8 ?? 'a float'}`);
+            break;
+        }
+    }
+    return errs;
+}
+
+// The draft head's tensors by stage (suffixes after `mtp.s.`), and any
+// mtp.* name outside a stage.
+function mtpPresent(keys) {
+    const stages = new Map();
+    const stray = [];
+    for (const k of keys.keys()) {
+        if (!k.startsWith('mtp.')) continue;
+        const m = /^mtp\.(\d+)\.(.+)$/.exec(k);
+        if (!m) { stray.push(k); continue; }
+        const s = Number(m[1]);
+        if (!stages.has(s)) stages.set(s, new Set());
+        stages.get(s).add(m[2]);
+    }
+    return { stages, stray };
+}
+
 // Top-level names the text model does not use: the vision tower and its
-// image delimiters, and the draft layers.
+// image delimiters. The draft layers (mtp.*) are checked apart from the
+// backbone: they are optional (describeDsv41 warns and leaves them out).
 const DROP = [/^vision\./, /^aligner\./, /^image_(start|end|newline)$/, /^mtp\./];
 const FLOAT = new Set(['F32', 'BF16', 'F16']);
 
@@ -195,25 +293,26 @@ export function checkTensors(cfg, keys, dtype) {
     if (orphans.length) errs.push(`checkpoint carries tensors this converter doesn't recognize: ${orphans.slice(0, 10).join(', ')}`);
     const extra = [...present.keys()].filter((L) => L >= n);
     if (extra.length) errs.push(`checkpoint carries layers beyond num_hidden_layers (${n}): ${extra.slice(0, 8).join(', ')}`);
-    const clip = (list) => list.slice(0, 8).join(', ') + (list.length > 8 ? ', ...' : '');
     for (let L = 0; L < n; L++) {
-        const got = present.get(L) ?? new Set();
-        const want = new Set(layerSuffixes(cfg, L));
-        const missing = [...want].filter((s) => !got.has(s));
-        const more = [...got].filter((s) => !want.has(s));
-        if (missing.length) errs.push(`layer ${L} is missing ${clip(missing)}`);
-        if (more.length) errs.push(`layer ${L} carries tensors the forward pass ignores: ${clip(more)}. Converting would silently drop them`);
-        if (missing.length || more.length) continue;
-        for (const s of want) {
-            const t = keys.get(`layers.${L}.${s}`);
-            const expert = /^ffn\.experts\.\d+\.w\d\.weight$/.test(s);
-            const want8 = expert ? 'I8' : s.endsWith('.scale') ? 'F8_E8M0'
-                : want.has(s.replace(/\.weight$/, '.scale')) && s.endsWith('.weight') ? 'F8_E4M3' : null;
-            if (want8 ? t.dtype !== want8 : !FLOAT.has(t.dtype)) {
-                errs.push(`layers.${L}.${s} is stored as ${t.dtype}, expected ${want8 ?? 'a float'}`);
-                break;
-            }
-        }
+        errs.push(...suffixProblems(`layers.${L}`, present.get(L) ?? new Set(), new Set(layerSuffixes(cfg, L)), keys,
+            `layer ${L}`));
+    }
+    return errs;
+}
+
+// Every reason the draft head cannot be converted (config, then tensors). An
+// empty list means mtp.bin and the stages' expert files can be described.
+export function dsparkProblems(cfg, keys) {
+    const ds = dsparkOf(cfg);
+    if (!ds) return [];
+    const errs = dsparkConfigProblems(cfg, ds);
+    if (errs.length) return errs;
+    const { stages, stray } = mtpPresent(keys);
+    if (stray.length) errs.push(`checkpoint carries draft tensors outside a stage: ${stray.slice(0, 8).join(', ')}`);
+    const extra = [...stages.keys()].filter((s) => s >= ds.stages);
+    if (extra.length) errs.push(`checkpoint carries draft stages beyond num_nextn_predict_layers (${ds.stages}): ${extra.join(', ')}`);
+    for (let s = 0; s < ds.stages; s++) {
+        errs.push(...suffixProblems(`mtp.${s}`, stages.get(s) ?? new Set(), new Set(stageSuffixes(cfg, ds, s)), keys));
     }
     return errs;
 }
@@ -224,8 +323,7 @@ export function checkTensors(cfg, keys, dtype) {
 // build's dtype; `f32` marks the 2-D tensors a q8 build keeps exact: each
 // feeds a discrete choice (router, indexer) or every channel (the HC mixes,
 // the compressor's gate, the Engram gate's query and key rows).
-function blockSpecs(R, cfg, L) {
-    const p = `layers.${L}`;
+function blockSpecs(R, cfg, L, p = `layers.${L}`) {
     const w = (name, key, opts = {}) => ({ ...R.whole(name, key), ...opts });
     const specs = [
         w('attn_norm', `${p}.attn_norm.weight`), w('ffn_norm', `${p}.ffn_norm.weight`),
@@ -260,13 +358,56 @@ function blockSpecs(R, cfg, L) {
 
 // One routed expert's record: gate (w1) | up (w3) | down (w2), each its packed
 // nibbles then its scales, copied from the checkpoint.
-function expertSpecs(R, L, e) {
-    const q = `layers.${L}.ffn.experts.${e}`;
+function expertSpecs(R, L, e, p = `layers.${L}`) {
+    const q = `${p}.ffn.experts.${e}`;
     return [['gate', 'w1'], ['up', 'w3'], ['down', 'w2']].map(([name, m]) => {
         const [out, half] = R.shapeOf(`${q}.${m}.weight`);
         return { name, shape: [out, 2 * half], stored: 'mxfp4', parts: [],
                  raw: { weight: `${q}.${m}.weight`, scale: `${q}.${m}.scale` } };
     });
+}
+
+// DSpark stage s's dense tensors, for mtp.bin: its block's tensors (blockSpecs
+// over a window-only layer) then the first stage's input projection and the
+// last stage's heads, every name prefixed `mtp.<s>.`. The confidence head
+// stays f32 in a q8 build (the release computes it in fp32), as the router
+// and HC mixes do.
+function stageSpecs(R, cfg, ds, s) {
+    const p = `mtp.${s}`;
+    const w = (name, key, opts = {}) => ({ ...R.whole(name, key), ...opts });
+    const specs = blockSpecs(R, cfg, cfg.num_hidden_layers + s, p);
+    if (s === 0) specs.push(w('main_proj', `${p}.main_proj.weight`), w('main_norm', `${p}.main_norm.weight`));
+    if (s === ds.stages - 1) {
+        specs.push(w('norm', `${p}.norm.weight`), w('markov_embed', `${p}.markov_head.embed.weight`),
+                   w('markov_head', `${p}.markov_head.head.weight`),
+                   w('confidence', `${p}.confidence_head.proj.weight`, { f32: true }));
+    }
+    return specs.map((x) => ({ ...x, name: `${p}.${x.name}` }));
+}
+
+// Each stage tensor's shape where the release fixes it: what the block's
+// counterpart in layer 0 has, and the drafter's own tensors.
+function stageShapeProblems(R, cfg, ds, s, specs) {
+    const D = cfg.hidden_size, p = `mtp.${s}.`;
+    const fixed = {
+        router: [ds.nExp, D], router_bias: [ds.nExp], main_proj: [D, ds.targets.length * D], main_norm: [D],
+        norm: [D], markov_embed: [cfg.vocab_size, ds.rank], markov_head: [cfg.vocab_size, ds.rank],
+        confidence: [1, D + ds.rank],
+    };
+    const layer0 = new Map(blockSpecs(R, cfg, 0).map((x) => [x.name, x.shape]));
+    for (const spec of specs) {
+        const name = spec.name.slice(p.length);
+        const want = fixed[name] ?? layer0.get(name);
+        if (want && !same(spec.shape, want)) {
+            return [`mtp.${s} ${name} is [${spec.shape}], expected [${want}]`];
+        }
+    }
+    const inter = cfg.moe_intermediate_size;
+    const [gate, , down] = expertSpecs(R, cfg.num_hidden_layers + s, 0, `mtp.${s}`);
+    if (!same(gate.shape, [inter, D]) || !same(down.shape, [D, inter])) {
+        return [`mtp.${s} experts are gate [${gate.shape}] / down [${down.shape}], expected [${inter}, ${D}] / [${D}, ${inter}]`];
+    }
+    return [];
 }
 
 // `where(key)` → { path, at, bytes }: a tensor's place in its shard, for the
@@ -360,7 +501,61 @@ export function describeDsv41(config, cfg, keys, { model, dtype, tok = {}, where
         if (e instanceof RecipeError) return { errors: [e.message] };
         throw e;
     }
-    return { errors: [], warnings: [], manifest, files };
+    const warnings = [];
+    const ds = dsparkOf(cfg);
+    if (ds) {
+        try {
+            const problems = dsparkProblems(cfg, keys);
+            if (problems.length) throw new RecipeError(problems.join('; '));
+            describeDspark(R, cfg, ds, keys, dtype, manifest, files);
+        } catch (e) {
+            if (!(e instanceof RecipeError)) throw e;
+            warnings.push(`skipped optional DSpark draft head: ${e.message}`);
+        }
+    }
+    return { errors: [], warnings, manifest, files };
+}
+
+// The draft head: mtp.bin (every stage's dense tensors), one expert file per
+// stage (mtp.<s>.experts.bin, its records laid out as a block's), and
+// manifest.mtp. Changes `manifest` and `files` only once all of it is valid.
+function describeDspark(R, cfg, ds, keys, dtype, manifest, files) {
+    const n = cfg.num_hidden_layers;
+    const specs = [];
+    for (let s = 0; s < ds.stages; s++) {
+        const st = stageSpecs(R, cfg, ds, s);
+        const bad = stageShapeProblems(R, cfg, ds, s, st);
+        if (bad.length) throw new RecipeError(bad[0]);
+        specs.push(...st);
+    }
+    validate(specs, keys);
+    const dense = layout(specs, dtype);
+    const experts = [];
+    for (let s = 0; s < ds.stages; s++) {
+        const expert = (e) => expertSpecs(R, n + s, e, `mtp.${s}`);
+        for (let e = 0; e < ds.nExp; e++) validate(expert(e), keys);
+        const { entries, size } = layout(expert(0), dtype);
+        const record = Math.ceil(size / EXPERT_ALIGN) * EXPERT_ALIGN;
+        experts.push({ key: `mtp.${s}`, file: `mtp.${s}.experts.bin`, expert, entries, record });
+    }
+    manifest.files['mtp.bin'] = dense.entries;
+    files['mtp.bin'] = { kind: 'tensors', specs, entries: dense.entries, size: dense.size };
+    for (const x of experts) {
+        manifest.experts[x.key] = { file: x.file, experts: ds.nExp, record_bytes: x.record, align: EXPERT_ALIGN,
+            size: ds.nExp * x.record, slices: x.entries };
+        files[x.file] = { kind: 'experts', count: ds.nExp, record: x.record, expert: x.expert, size: ds.nExp * x.record };
+    }
+    manifest.mtp = {
+        file: 'mtp.bin', draft_vocab: cfg.vocab_size,
+        dspark: {
+            stages: ds.stages, block_size: ds.blockSize, noise_token_id: ds.noise, target_layers: ds.targets,
+            markov_rank: ds.rank, n_routed_experts: ds.nExp, top_k: ds.K, window: cfg.sliding_window,
+            // Stage s: its mtp.bin tensors are named `${prefix[s]}<name>`, its
+            // routed experts are manifest.experts[experts[s]].
+            prefix: Array.from({ length: ds.stages }, (_, s) => `mtp.${s}.`),
+            experts: experts.map((x) => x.key),
+        },
+    };
 }
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);

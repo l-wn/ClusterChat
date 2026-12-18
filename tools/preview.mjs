@@ -17,6 +17,7 @@ const TYPES = {
     '.js': 'text/javascript; charset=utf-8', '.json': 'application/json',
     '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8',
     '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.jpg': 'image/jpeg',
+    '.mp4': 'video/mp4',
 };
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
     "connect-src 'self' https://weights.clusterchat.io https://huggingface.co https://*.huggingface.co https://*.hf.co; " +

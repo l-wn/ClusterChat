@@ -33,7 +33,7 @@
 // subgroup one where the device has `subgroups` with `subgroup_id` and
 // subgroups of at least 32 lanes, the other everywhere.
 
-import { getPipeline, uniform, bind, dispatch, makeStorage, uploadF32, isF16, q8Of } from './kernels.js';
+import { dispatch, dynUniform, makeStorage, uploadF32, isF16, q8Of } from './kernels.js';
 
 const memo = new Map();
 const memoSrc = (key, build) => {
@@ -101,28 +101,45 @@ export function uploadMxfp4(device, data, scales) {
     return buf;
 }
 
-// e2m1 values. The f32 build reads FP4_LUT; the integer build reads the
-// doubled LUT (every value an int8) against a halved scale, 2^(e - 128).
+// e2m1 values. The f32 build decodes them to f32 (deq); the integer build to
+// int8 of twice their value (widen) against a halved scale, 2^(e - 128).
+// e2m1 code c = sign | e1 e0 | m, decoded arithmetically. A constant table
+// indexed at run time is copied into per-thread local memory on NVIDIA
+// Vulkan, which made the MoE kernels bound by local-memory loads (~50 GB/s on
+// an RTX 3090). These give the table's values bit for bit:
+//   magnitude  e = 0: m / 2 (0, 0.5);  e > 0: 2^(e-1) * (1 + m/2)
+//   f32 bits   e > 0: exponent e + 126, top mantissa bit m;  e = 0, m = 1: 0.5
+//   int8 (x2)  e = 0: m;  e > 0: (2 + m) << (e - 1);  negated two's complement
 const FP4_WGSL = /* wgsl */ `
-const FP4 = array<f32, 16>(0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0);
-const FP4X2 = array<u32, 16>(0u, 1u, 2u, 3u, 4u, 6u, 8u, 12u, 0u, 0xffu, 0xfeu, 0xfdu, 0xfcu, 0xfau, 0xf8u, 0xf4u);
 fn byteAt(i: u32, w: u32) -> u32 { return (w >> ((i & 3u) * 8u)) & 0xffu; }
 fn e8(b: u32) -> f32 { return ldexp(1.0, i32(b) - 127); }
+// Four e2m1 codes (one per lane, low 4 bits) as f32.
+fn fp4x4(c: vec4<u32>) -> vec4<f32> {
+    let e = (c >> vec4<u32>(1u)) & vec4<u32>(3u);
+    let m = c & vec4<u32>(1u);
+    let normal = ((e + vec4<u32>(126u)) << vec4<u32>(23u)) | (m << vec4<u32>(22u));
+    let small = m * (126u << 23u);
+    return bitcast<vec4<f32>>(((c & vec4<u32>(8u)) << vec4<u32>(28u)) | select(small, normal, e > vec4<u32>(0u)));
+}
 // The 8 values of word w, as two vec4 of elements 0..3 and 4..7.
 fn deq(w: u32) -> mat2x4<f32> {
-    return mat2x4<f32>(vec4<f32>(FP4[w & 15u], FP4[(w >> 4u) & 15u], FP4[(w >> 8u) & 15u], FP4[(w >> 12u) & 15u]),
-                       vec4<f32>(FP4[(w >> 16u) & 15u], FP4[(w >> 20u) & 15u], FP4[(w >> 24u) & 15u], FP4[w >> 28u]));
+    let sh = vec4<u32>(0u, 4u, 8u, 12u);
+    return mat2x4<f32>(fp4x4((vec4<u32>(w) >> sh) & vec4<u32>(15u)),
+                       fp4x4((vec4<u32>(w >> 16u) >> sh) & vec4<u32>(15u)));
+}
+// Four e2m1 codes (one per lane) as int8 of twice their value, packed.
+fn fp4x2i8(c: vec4<u32>) -> u32 {
+    let e = (c >> vec4<u32>(1u)) & vec4<u32>(3u);
+    let m = c & vec4<u32>(1u);
+    let mag = select(m, (vec4<u32>(2u) + m) << (max(e, vec4<u32>(1u)) - vec4<u32>(1u)), e > vec4<u32>(0u));
+    let v = select(mag, (vec4<u32>(256u) - mag) & vec4<u32>(0xffu), (c & vec4<u32>(8u)) != vec4<u32>(0u));
+    return v.x | (v.y << 8u) | (v.z << 16u) | (v.w << 24u);
 }
 // Word w widened to int8: .x the even elements 0,2,4,6, .y the odd ones,
 // matching how quant_x32 packs the activations.
 fn widen(w: u32) -> vec2<u32> {
-    var lo = 0u;
-    var hi = 0u;
-    for (var b = 0u; b < 4u; b++) {
-        lo |= FP4X2[(w >> (8u * b)) & 15u] << (8u * b);
-        hi |= FP4X2[(w >> (8u * b + 4u)) & 15u] << (8u * b);
-    }
-    return vec2<u32>(lo, hi);
+    let bytes = vec4<u32>(w, w >> 8u, w >> 16u, w >> 24u);
+    return vec2<u32>(fp4x2i8(bytes & vec4<u32>(15u)), fp4x2i8((bytes >> vec4<u32>(4u)) & vec4<u32>(15u)));
 }
 `;
 
@@ -168,8 +185,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 export function quantX32(device, pass, x, xq, xd, rows, K) {
     if (K % 32) throw new Error(`quant_x32: K ${K} is not a multiple of 32`);
-    const p = getPipeline(device, quantX32Src());
-    dispatch(pass, p, bind(device, p, [x, xq, xd, uniform(device, u32s(rows, K))]),
+    dispatchU(device, pass, quantX32Src(), [x, xq, xd, u32s(rows, K)],
              Math.ceil(K / 32 / 64), rows, 1, pass.prof && 'quant_x32');
 }
 
@@ -215,8 +231,8 @@ const partSize = (sg, NV, WG) => (sg ? NV * 64 : rb(NV) * WG);
 // the blocks by WG/TPB; its activations are loaded once and used for the R
 // rows of every matrix. Two builds of the arithmetic:
 //
-//   f32   e8(s) * (x . FP4[nibbles]), activations as they are
-//   dot4  2^(s-128) * d_x * dot4I8Packed(FP4X2[nibbles], q_x), the activations
+//   f32   e8(s) * (x . deq(nibbles)), activations as they are
+//   dot4  2^(s-128) * d_x * dot4I8Packed(widen(nibbles), q_x), the activations
 //         quantized per 32 by quant_x32 (llama.cpp's MMVQ)
 //
 // Two shapes:
@@ -232,14 +248,14 @@ const partSize = (sg, NV, WG) => (sg ? NV * 64 : rb(NV) * WG);
 // faster here (the kernel is bound by memory, and widening costs 16 lookups
 // a word), so it is opt-in.
 export const MOE_CFG = { gus: { WG: 64, TPB: 2, R: 4 }, down: { WG: 64, TPB: 2, R: 8 } };
-export const moeMvFp4Src = (sg, dot4, NM, cfg) => memoSrc(`moe_mv_fp4:${sg}:${dot4}:${NM}:${cfg.WG}:${cfg.TPB}:${cfg.R}`, () => {
+export const moeMvFp4Src = (sg, dot4, NM, cfg, split = false) => memoSrc(`moe_mv_fp4:${sg}:${dot4}:${NM}:${cfg.WG}:${cfg.TPB}:${cfg.R}:${split}`, () => {
     const { WG, TPB, R } = cfg;
     const WPT = 4 / TPB, BL = WG / TPB;
     const WV = WPT === 4 ? 'vec4<u32>' : WPT === 2 ? 'vec2<u32>' : 'u32';
     const wAt = (v, i) => (WPT === 1 ? v : `${v}[${i}]`);
     const mats = NM === 2 ? ['A', 'B'] : ['A'];
     return /* wgsl */ `
-${sgEnable(sg)}struct U { T: u32, K: u32, Kin: u32, rows: u32, div: u32, lim: f32, _a: u32, _b: u32 }
+${sgEnable(sg)}struct U { T: u32, K: u32, Kin: u32, rows: u32, div: u32, lim: f32, eSplit: u32, _b: u32 }
 ${dot4 ? `@group(0) @binding(0) var<storage, read> xq: array<u32>;
 @group(0) @binding(9) var<storage, read> xd: array<f32>;`
        : '@group(0) @binding(0) var<storage, read> X: array<vec4<f32>>;'}
@@ -247,6 +263,8 @@ ${dot4 ? `@group(0) @binding(0) var<storage, read> xq: array<u32>;
 @group(0) @binding(2) var<storage, read>       AS:  array<u32>;
 ${NM === 2 ? `@group(0) @binding(3) var<storage, read>       B:   array<${WV}>;
 @group(0) @binding(4) var<storage, read>       BS:  array<u32>;` : ''}
+${split ? `@group(0) @binding(10) var<storage, read>      A2:  array<${WV}>;
+${NM === 2 ? `@group(0) @binding(11) var<storage, read>      B2:  array<${WV}>;` : ''}` : ''}
 @group(0) @binding(5) var<storage, read>       sel: array<u32>;
 @group(0) @binding(6) var<storage, read_write> out: array<f32>;
 @group(0) @binding(7) var<uniform>             u:   U;
@@ -264,6 +282,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     let nb = u.Kin / 32u;
     let wpr = u.Kin / 8u;
     let sub = tid % ${TPB}u;
+${split ? '    let hi = e >= u.eSplit;\n    let eLocal = select(e, e - u.eSplit, hi);' : ''}
 
     var acc: array<f32, ${NM * R}>;
     for (var b = tid / ${TPB}u; b < nb; b += ${BL}u) {
@@ -282,8 +301,13 @@ ${dot4 ? `        var xa: array<u32, ${WPT}>;
             if (c < u.rows) {
                 let wr = e * u.rows + c;
                 let si = wr * nb + b;
+${split ? '                let wIdx = ((eLocal * u.rows + c) * nb + b) * ' + TPB + 'u + sub;' : ''}
 ${mats.map((M, mi) => `                {
-                    let wv = ${M}[(wr * nb + b) * ${TPB}u + sub];
+${split ? `                    // A branch, not select(): select() would load both halves.
+                    // hi is the same for the whole workgroup (its expert).
+                    var wv: ${WV};
+                    if (hi) { wv = ${M}2[wIdx]; } else { wv = ${M}[wIdx]; }`
+         : `                    let wv = ${M}[(wr * nb + b) * ${TPB}u + sub];`}
                     var s = 0.0;
                     for (var i = 0u; i < ${WPT}u; i++) {
 ${dot4 ? `                        let q = widen(${wAt('wv', 'i')});
@@ -353,16 +377,39 @@ function scratch(device, name, bytes) {
     return s;
 }
 
+const gcd = (a, b) => (b ? gcd(b, a % b) : a);
+const bufSlice = (buffer, offset, size) => ({ __slice: true, buffer, offset, size });
+
 function moeMv(device, pass, x, mats, sel, out, T, K, Kin, rows, div, lim, opts, name) {
     checkFp4(name, Kin);
     const sg = opts?.sg ?? dsCaps(device).sg;
     const dot4 = opts?.dot4 ?? false;
     const cfg = opts?.cfg ?? MOE_CFG[mats.length === 2 ? 'gus' : 'down'];
-    const p = getPipeline(device, moeMvFp4Src(sg, dot4, mats.length, cfg));
-    const u = uniform(device, u32s(T, K, Kin, rows, div, f32bits(lim)));
+    // Dawn/Vulkan caps maxStorageBufferBindingSize at 2 GiB - 4 even when
+    // maxBufferSize is 4 GiB+. DeepSeek-V4.1's 384 MXFP4 experts take 2.11 GiB
+    // per slice, so tables past maxBind bind as two expert-aligned half-ranges
+    // [0, offBytes) and [offBytes, size) on the same GPUBuffer.
+    const maxBind = opts?.maxBind ?? device.limits?.maxStorageBufferBindingSize ?? Infinity;
+    const expBytes = rows * (Kin / 2);
+    const split = mats.some((m) => (m.size ?? 0) > maxBind);
+    let eSplit = 0, offBytes = 0;
+    if (split) {
+        const align = Math.max(256, device.limits?.minStorageBufferOffsetAlignment ?? 256);
+        const step = align / gcd(expBytes, align);
+        eSplit = Math.floor((maxBind / expBytes) / step) * step;
+        offBytes = eSplit * expBytes;
+        if (!(eSplit > 0) || mats.some((m) => m.size - offBytes > maxBind)) {
+            throw new Error(`${name}: expert table (${mats[0].size} B) exceeds two storage bindings (maxBind=${maxBind})`);
+        }
+    }
+    const u = u32s(T, K, Kin, rows, div, f32bits(lim), eSplit);
+    const m0 = split ? bufSlice(mats[0], 0, offBytes) : mats[0];
+    const m0Hi = split ? bufSlice(mats[0], offBytes, mats[0].size - offBytes) : null;
+    const m1 = mats.length === 2 ? (split ? bufSlice(mats[1], 0, offBytes) : mats[1]) : null;
+    const m1Hi = mats.length === 2 && split ? bufSlice(mats[1], offBytes, mats[1].size - offBytes) : null;
     const tabs = mats.length === 2
-        ? [mats[0], mxfp4Of(mats[0]).scales, mats[1], mxfp4Of(mats[1]).scales]
-        : [mats[0], mxfp4Of(mats[0]).scales, null, null];
+        ? [m0, mxfp4Of(mats[0]).scales, m1, mxfp4Of(mats[1]).scales]
+        : [m0, mxfp4Of(mats[0]).scales, null, null];
     const inRows = T * K / div;
     let bufs;
     if (dot4) {
@@ -372,7 +419,11 @@ function moeMv(device, pass, x, mats, sel, out, T, K, Kin, rows, div, lim, opts,
     } else {
         bufs = [x, ...tabs, sel, out, u];
     }
-    dispatch(pass, p, bindSparse(device, p, bufs), Math.ceil(rows / cfg.R), T * K, 1,
+    if (split) {
+        while (bufs.length < 10) bufs.push(null);
+        bufs.push(m0Hi, ...(mats.length === 2 ? [m1Hi] : []));
+    }
+    dispatchU(device, pass, moeMvFp4Src(sg, dot4, mats.length, cfg, split), bufs, Math.ceil(rows / cfg.R), T * K, 1,
              pass.prof && `${name} ${Kin}→${rows}×${K}`);
 }
 
@@ -388,29 +439,82 @@ export function moeDncFp4(device, pass, h, down, sel, selw, x, T, K, inter, H, o
     const y = scratch(device, 'moe_dnc_fp4:y', T * K * H * 4);
     moeMv(device, pass, h, [down], sel, y, T, K, inter, H, 1, 0, opts, 'moe_dnc_fp4');
     const { wgX, wgY, rowLen } = grid(T * H);
-    const p = getPipeline(device, moeCombineSrc());
-    dispatch(pass, p, bind(device, p, [y, selw, x, uniform(device, u32s(T, K, H, rowLen))]), wgX, wgY, 1, 'moe_combine');
+    dispatchU(device, pass, moeCombineSrc(), [y, selw, x, u32s(T, K, H, rowLen)], wgX, wgY, 1, 'moe_combine');
 }
 
-// bind() over a binding list with holes (an index the build does not
-// declare): the holes are left out of the bind group.
-const sparseMemo = new WeakMap();
-function bindSparse(device, pipeline, buffers) {
-    if (!buffers.includes(null)) return bind(device, pipeline, buffers);
-    let m = sparseMemo.get(pipeline);
-    if (!m) { m = new Map(); sparseMemo.set(pipeline, m); }
-    const key = buffers.map((b) => (b ? idOfBuf(b) : '-')).join(',');
+// --- dispatch ---
+// Every kernel here has one uniform block, and most carry a value that moves
+// every token (T_past, a row count). Through kernels.js's content-cached
+// uniform() each new value was a new buffer and a new bind group, every
+// token: about half a millisecond of CPU per block, during which the
+// keep-warm rounds cannot be refilled and the GPU idles (keepwarm.js). So
+// the values go in a slot of kernels.js's dynamic-uniform ring, bound by
+// dynamic offset: a kernel's bind group is the same on every token.
+//
+// A dynamic offset needs an explicit layout. It is read off the shader's
+// own declarations, once per shader: storage read, storage read_write, and
+// the uniform block. Unlike an 'auto' layout it keeps a binding a build
+// declares but does not use, so such a binding gets a placeholder.
+
+const BINDING_RE = /@binding\((\d+)\)\s*var(<[^>]*>)?/g;
+const pipelinesU = new WeakMap();      // device -> Map(code -> pipeline)
+function pipelineU(device, code) {
+    let m = pipelinesU.get(device);
+    if (!m) { m = new Map(); pipelinesU.set(device, m); }
+    let p = m.get(code);
+    if (p) return p;
+    const entries = [...code.matchAll(BINDING_RE)].map(([, n, kind = '']) => ({
+        binding: Number(n),
+        visibility: 0x4,               // GPUShaderStage.COMPUTE
+        buffer: kind.includes('uniform') ? { type: 'uniform', hasDynamicOffset: true }
+            : { type: kind.includes('read_write') ? 'storage' : 'read-only-storage' },
+    }));
+    const layout = device.createPipelineLayout({ bindGroupLayouts: [device.createBindGroupLayout({ entries })] });
+    p = device.createComputePipeline({ layout, compute: { module: device.createShaderModule({ code }), entryPoint: 'main' } });
+    p.declared = entries.map((e) => e.binding);
+    m.set(code, p);
+    return p;
+}
+
+// A placeholder for binding `i`: one per index, so two placeholders in one
+// dispatch never alias a writable binding.
+const placeholders = new WeakMap();
+function placeholder(device, i) {
+    let a = placeholders.get(device);
+    if (!a) { a = []; placeholders.set(device, a); }
+    return (a[i] ??= makeStorage(device, 16));
+}
+
+// Run `code` over `entries`, one per binding index: a buffer, a range of one
+// ({ __slice, buffer, offset, size }), null for an index the shader does not
+// declare, and at the uniform's index its values (u32s(...)).
+const groupsU = new WeakMap();         // pipeline -> Map(entries key -> bind group)
+function dispatchU(device, pass, code, entries, x, y, z, name) {
+    const p = pipelineU(device, code);
+    let offset = 0;
+    const res = entries.map((e) => {
+        if (!(e instanceof Uint32Array)) return e;
+        const u = dynUniform(device, pass, e);
+        offset = u.offset;
+        return bufSlice(u.buf, 0, u.size);
+    });
+    for (const i of p.declared) res[i] ??= placeholder(device, i);
+    let m = groupsU.get(p);
+    if (!m) { m = new Map(); groupsU.set(p, m); }
+    const key = res.map(keyOfEntry).join(',');
     let bg = m.get(key);
     if (!bg) {
         bg = device.createBindGroup({
-            layout: pipeline.getBindGroupLayout(0),
-            entries: buffers.flatMap((b, i) => (b ? [{ binding: i, resource: { buffer: b } }] : [])),
+            layout: p.getBindGroupLayout(0),
+            entries: res.flatMap((b, i) => (b ? [{ binding: i, resource: resOfEntry(b) }] : [])),
         });
         if (m.size > 256) m.clear();
         m.set(key, bg);
     }
-    return bg;
+    dispatch(pass, p, bg, x, y, z, name, [offset]);
 }
+const keyOfEntry = (b) => (!b ? '-' : b.__slice ? `${idOfBuf(b.buffer)}@${b.offset}:${b.size}` : String(idOfBuf(b)));
+const resOfEntry = (b) => (b.__slice ? { buffer: b.buffer, offset: b.offset, size: b.size } : { buffer: b });
 let nextBufId = 1;
 const bufIds = new WeakMap();
 function idOfBuf(b) {
@@ -500,9 +604,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 
 export function moeRouteSqsp(device, pass, logits, bias, sel, selw, T, nExp, K, stride, scale) {
     if (nExp > 1024) throw new Error(`moe_route_sqsp: ${nExp} experts exceed 1024`);
-    const p = getPipeline(device, moeRouteSqspSrc());
-    const u = uniform(device, u32s(T, nExp, K, stride, f32bits(scale)));
-    dispatch(pass, p, bind(device, p, [logits, bias, sel, selw, u]), T, 1, 1,
+    dispatchU(device, pass, moeRouteSqspSrc(), [logits, bias, sel, selw, u32s(T, nExp, K, stride, f32bits(scale))], T, 1, 1,
              pass.prof && `moe_route_sqsp ${nExp}→${K}`);
 }
 
@@ -539,9 +641,7 @@ const grid = (n) => {
 export function swigluClamp(device, pass, g, up, out, N, lim) {
     if (!N) return;
     const { wgX, wgY, rowLen } = grid(N);
-    const p = getPipeline(device, swigluClampSrc());
-    const u = uniform(device, u32s(N, f32bits(lim), rowLen));
-    dispatch(pass, p, bind(device, p, [g, up, out, u]), wgX, wgY, 1, 'swiglu_clamp');
+    dispatchU(device, pass, swigluClampSrc(), [g, up, out, u32s(N, f32bits(lim), rowLen)], wgX, wgY, 1, 'swiglu_clamp');
 }
 
 // --- hc_pre ---
@@ -696,20 +796,20 @@ ${mixes ? `    if (tid == 0u) {
 // h [T, D] = RMSNorm of the streams x [T, 4, D] collapsed by the pre of
 // mixPrev's rows, and, with `hc` = { fn, base, scale, mix, iters, hcEps },
 // this sub-block's mix rows into hc.mix. Without `hc`, the final norm.
+// opts.v: keep the collapse before its norm ([T, D]) in this buffer (the
+// DSpark confidence head reads it).
 export function hcPre(device, pass, x, mixPrev, w, h, T, D, eps, hc = null, opts) {
     if (!T) return;
     const sg = opts?.sg ?? dsCaps(device).sg;
     const mixes = Boolean(hc);
     const nb = Math.ceil(D / HCP_D);
     const NV = mixes ? 26 : 1;
-    const v = scratch(device, 'hc_pre:v', T * D * 4), parts = scratch(device, 'hc_pre:parts', T * nb * NV * 4);
-    const p1 = getPipeline(device, hcPrePartSrc(sg, mixes));
-    dispatch(pass, p1, bindSparse(device, p1, [x, mixPrev, mixes ? hc.fn : null, v, parts, uniform(device, u32s(T, D, nb))]),
-             nb, T, 1, 'hc_pre_part');
-    const p2 = getPipeline(device, hcPreFinSrc(mixes));
-    const u = uniform(device, u32s(T, D, nb, hc?.iters ?? 0, f32bits(eps), f32bits(hc?.hcEps ?? 0)));
-    dispatch(pass, p2, bindSparse(device, p2, [parts, v, w, h, ...(mixes ? [hc.base, hc.scale, hc.mix] : [null, null, null]), u]),
-             T, 1, 1, 'hc_pre_fin');
+    const v = opts?.v ?? scratch(device, 'hc_pre:v', T * D * 4), parts = scratch(device, 'hc_pre:parts', T * nb * NV * 4);
+    dispatchU(device, pass, hcPrePartSrc(sg, mixes), [x, mixPrev, mixes ? hc.fn : null, v, parts, u32s(T, D, nb)],
+              nb, T, 1, 'hc_pre_part');
+    const u = u32s(T, D, nb, hc?.iters ?? 0, f32bits(eps), f32bits(hc?.hcEps ?? 0));
+    dispatchU(device, pass, hcPreFinSrc(mixes), [parts, v, w, h, ...(mixes ? [hc.base, hc.scale, hc.mix] : [null, null, null]), u],
+              T, 1, 1, 'hc_pre_fin');
 }
 
 // --- hc_post ---
@@ -753,8 +853,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 export function hcPost(device, pass, x, o, mix, T, D) {
     if (!T) return;
     const { wgX, wgY, rowLen } = grid(T * D);
-    const p = getPipeline(device, hcPostSrc());
-    dispatch(pass, p, bind(device, p, [x, o, mix, uniform(device, u32s(T, D, rowLen))]), wgX, wgY, 1, 'hc_post');
+    dispatchU(device, pass, hcPostSrc(), [x, o, mix, u32s(T, D, rowLen)], wgX, wgY, 1, 'hc_post');
 }
 
 // --- rope_pairs ---
@@ -824,9 +923,8 @@ export function ropePairsTable(device, rd, theta, needPos, yarn = null) {
 
 export function ropePairs(device, pass, buf, T, nHeads, D, rd, rowStride, posBase, posStep, table, inverse = false) {
     if (!T || !nHeads) return;
-    const p = getPipeline(device, ropePairsSrc());
-    const u = uniform(device, u32s(T, nHeads, D, rd, rowStride, posBase, posStep, inverse ? 1 : 0));
-    dispatch(pass, p, bind(device, p, [buf, table, u]), Math.ceil(rd / 2 / 64), T, nHeads, 'rope_pairs');
+    const u = u32s(T, nHeads, D, rd, rowStride, posBase, posStep, inverse ? 1 : 0);
+    dispatchU(device, pass, ropePairsSrc(), [buf, table, u], Math.ceil(rd / 2 / 64), T, nHeads, 'rope_pairs');
 }
 
 // --- comp_pool ---
@@ -865,8 +963,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 export function compPool(device, pass, kv, g, out, n, HD, r) {
     if (!n) return;
     const { wgX, wgY, rowLen } = grid(n * HD);
-    const p = getPipeline(device, compPoolSrc());
-    dispatch(pass, p, bind(device, p, [kv, g, out, uniform(device, u32s(n, HD, r, rowLen))]), wgX, wgY, 1, 'comp_pool');
+    dispatchU(device, pass, compPoolSrc(), [kv, g, out, u32s(n, HD, r, rowLen)], wgX, wgY, 1, 'comp_pool');
 }
 
 // --- engram_gate ---
@@ -916,17 +1013,16 @@ ${reduceNV(sg, 3, ENG_WG)}
 
 export function engramGate(device, pass, x, kv, qw, kw, T, D, eps, opts) {
     const { sg } = pick(device, opts);
-    const p = getPipeline(device, engramGateSrc(sg));
-    dispatch(pass, p, bind(device, p, [x, kv, qw, kw, uniform(device, u32s(T, D, f32bits(eps)))]), 4, T, 1, 'engram_gate');
+    dispatchU(device, pass, engramGateSrc(sg), [x, kv, qw, kw, u32s(T, D, f32bits(eps))], 4, T, 1, 'engram_gate');
 }
 
 // --- store_rows ---
-// Rows into a KV store: dst row (base + i) % mod = src row i, as f32 or f16
-// (the store's type: isF16). The window is a ring (mod = its slots); a
+// Rows into a KV store: dst row (base + i) % mod = src row (src0 + i), as f32
+// or f16 (the store's type: isF16). The window is a ring (mod = its slots); a
 // compressed store appends (mod = capacity).
-// bindings: src, dst, u{n, D, base, mod}    dispatch: ceil(D/2 / 64), n
+// bindings: src, dst, u{n, D, base, mod, src0}    dispatch: ceil(D/2 / 64), n
 export const storeRowsSrc = (f16) => memoSrc(`store_rows:${f16}`, () => /* wgsl */ `
-${f16 ? 'enable f16;\n' : ''}struct U { n: u32, D: u32, base: u32, slots: u32 }
+${f16 ? 'enable f16;\n' : ''}struct U { n: u32, D: u32, base: u32, slots: u32, src0: u32, _a: u32, _b: u32, _c: u32 }
 @group(0) @binding(0) var<storage, read>       src: array<vec2<f32>>;
 @group(0) @binding(1) var<storage, read_write> dst: array<${f16 ? 'vec2<f16>' : 'vec2<f32>'}>;
 @group(0) @binding(2) var<uniform>             u:   U;
@@ -936,15 +1032,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let h = u.D / 2u;
     if (gid.x >= h || gid.y >= u.n) { return; }
     let row = (u.base + gid.y) % u.slots;
-    dst[row * h + gid.x] = ${f16 ? 'vec2<f16>' : 'vec2<f32>'}(src[gid.y * h + gid.x]);
+    dst[row * h + gid.x] = ${f16 ? 'vec2<f16>' : 'vec2<f32>'}(src[(u.src0 + gid.y) * h + gid.x]);
 }
 `);
 
-export function storeRows(device, pass, src, dst, n, D, base, mod) {
+export function storeRows(device, pass, src, dst, n, D, base, mod, src0 = 0, name = 'store_rows') {
     if (!n) return;
-    const p = getPipeline(device, storeRowsSrc(isF16(dst)));
-    dispatch(pass, p, bind(device, p, [src, dst, uniform(device, u32s(n, D, base, mod))]),
-             Math.ceil(D / 2 / 64), n, 1, 'store_rows');
+    dispatchU(device, pass, storeRowsSrc(isF16(dst)), [src, dst, u32s(n, D, base, mod, src0)],
+              Math.ceil(D / 2 / 64), n, 1, name);
 }
 
 // --- grouped_gemv ---
@@ -1021,21 +1116,6 @@ ${q8 ? `        let nGroup = (u.Kg + ${group}u - 1u) / ${group}u;
 `;
 });
 
-// Bind groups with offsets, cached per pipeline by buffers and ranges.
-const offsetMemo = new WeakMap();
-function offsetBind(device, pipeline, entries) {
-    let m = offsetMemo.get(pipeline);
-    if (!m) { m = new Map(); offsetMemo.set(pipeline, m); }
-    const key = entries.map((e) => `${idOfBuf(e.buffer)}@${e.offset ?? 0}+${e.size ?? ''}`).join(',');
-    let bg = m.get(key);
-    if (!bg) {
-        bg = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0),
-            entries: entries.map((resource, binding) => ({ binding, resource })) });
-        if (m.size > 256) m.clear();
-        m.set(key, bg);
-    }
-    return bg;
-}
 
 // Rows of X and Y are bound whole; a chunk of GG_ROWS rows is addressed by
 // binding offsets, which must be 256-byte aligned: every row size here is
@@ -1047,7 +1127,7 @@ export function groupedGemv(device, pass, X, W, Y, M, G, Kg, Rg) {
     // Rows per dispatch: M itself up to 8, rounded up to 1, 2, 4 or 8, so a
     // decode row gets the plain GEMV (a row's arithmetic is the same at any R).
     const R = M >= GG_ROWS ? GG_ROWS : 2 ** Math.ceil(Math.log2(M));
-    const p = getPipeline(device, groupedGemvSrc(q8 ? q8.group : 0, R));
+    const src = groupedGemvSrc(q8 ? q8.group : 0, R);
     const LANES = q8 ? q8.group / 4 : 32;
     const COLS = Math.max(1, Math.floor(256 / LANES));
     const N = G * Rg;
@@ -1055,13 +1135,12 @@ export function groupedGemv(device, pass, X, W, Y, M, G, Kg, Rg) {
         const rows = Math.min(R, M - m0);
         const xo = m0 * G * Kg * 4, yo = m0 * N * 4;
         if (xo % 256 || yo % 256) throw new Error('grouped_gemv: row chunks must be 256-byte aligned');
-        const u = uniform(device, u32s(rows, Kg, N, Rg));
-        // The first chunk (all of decode) binds whole buffers through bind()'s
-        // cache; later chunks need offsets and are cached here.
-        const bg = m0 === 0 ? bind(device, p, [X, W, Y, u, ...(q8 ? [q8.scales] : [])])
-            : offsetBind(device, p, [{ buffer: X, offset: xo, size: rows * G * Kg * 4 }, { buffer: W },
-                { buffer: Y, offset: yo, size: rows * N * 4 }, { buffer: u }, ...(q8 ? [{ buffer: q8.scales }] : [])]);
-        dispatch(pass, p, bg, Math.ceil(N / COLS), 1, 1, pass.prof && `grouped_gemv ${G}x${Kg}→${Rg}`);
+        // The first chunk (all of decode) binds X and Y whole; later chunks
+        // bind their rows' ranges.
+        const xs = m0 === 0 ? X : bufSlice(X, xo, rows * G * Kg * 4);
+        const ys = m0 === 0 ? Y : bufSlice(Y, yo, rows * N * 4);
+        dispatchU(device, pass, src, [xs, W, ys, u32s(rows, Kg, N, Rg), ...(q8 ? [q8.scales] : [])],
+                  Math.ceil(N / COLS), 1, 1, pass.prof && `grouped_gemv ${G}x${Kg}→${Rg}`);
     }
 }
 
@@ -1138,9 +1217,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 export function indexScores(device, pass, q, w, keys, keep, scores, T, nh, ID, N, stride, T_past, ratio, bs) {
     if (!T || !N) return;
     if (ID % 4) throw new Error(`index_scores: head dim ${ID} is not a multiple of 4`);
-    const u = uniform(device, u32s(T, nh, N, stride, T_past, ratio, bs || 1, keep ? 1 : 0));
-    const p = getPipeline(device, indexScoresSrc(ID, nh, isF16(keys)));
-    dispatch(pass, p, bind(device, p, [q, w, keys, keep ?? w, scores, u]), Math.ceil(N / 256), 1, 1,
+    const u = u32s(T, nh, N, stride, T_past, ratio, bs || 1, keep ? 1 : 0);
+    dispatchU(device, pass, indexScoresSrc(ID, nh, isF16(keys)), [q, w, keys, keep ?? w, scores, u], Math.ceil(N / 256), 1, 1,
              pass.prof && `index_scores ${N}`);
 }
 
@@ -1178,9 +1256,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 export function blockMax(device, pass, scores, bmax, T, n, stride, bs, T_past, ratio, bstride) {
     if (!T || !n) return;
-    const p = getPipeline(device, blockMaxSrc());
-    dispatch(pass, p, bind(device, p, [scores, bmax, uniform(device, u32s(T, n, stride, bs, T_past, ratio, bstride))]),
-             Math.ceil(Math.ceil(n / bs) / 64), T, 1, 'block_max');
+    dispatchU(device, pass, blockMaxSrc(), [scores, bmax, u32s(T, n, stride, bs, T_past, ratio, bstride)],
+              Math.ceil(Math.ceil(n / bs) / 64), T, 1, 'block_max');
 }
 
 // --- keep_bits ---
@@ -1207,8 +1284,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 
 export function keepBits(device, pass, idx, keep, T, k, words) {
     if (!T) return;
-    const p = getPipeline(device, keepBitsSrc());
-    dispatch(pass, p, bind(device, p, [idx, keep, uniform(device, u32s(T, k, words))]), T, 1, 1, 'keep_bits');
+    dispatchU(device, pass, keepBitsSrc(), [idx, keep, u32s(T, k, words)], T, 1, 1, 'keep_bits');
 }
 
 // --- topk_radix ---
@@ -1375,8 +1451,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 
 export function topkRadix(device, pass, vals, idx, rows, n, stride, k) {
     if (!rows) return;
-    const p = getPipeline(device, topkRadixSrc());
-    dispatch(pass, p, bind(device, p, [vals, idx, uniform(device, u32s(rows, n, stride, k))]), rows, 1, 1,
+    dispatchU(device, pass, topkRadixSrc(), [vals, idx, u32s(rows, n, stride, k)], rows, 1, 1,
              pass.prof && `topk_radix ${n}→${k}`);
 }
 
@@ -1413,13 +1488,16 @@ export const ATT_CFG = { HG: 4, CH: 64, TR: 4 };
 // Dawn/Vulkan (NVIDIA, 2026-12), and such arrays risk living in memory.
 export const sparseAttnSrc = (HD, f16, sg, cfg = ATT_CFG) => memoSrc(`sparse_attn:${HD}:${f16}:${sg}:${cfg.HG}:${cfg.CH}:${cfg.TR}`, () => {
     const { HG, CH, TR } = cfg;
-    const WG = HG * 32;
-    const PER = HD / 32, P4 = PER / 4;
+    // LN lanes per head, each holding P4 vec4 of q and o: 32 lanes from a
+    // head dim of 128 up, fewer below (the tiny oracle's 64).
+    const LN = Math.min(32, HD / 4);
+    const WG = HG * LN;
+    const P4 = HD / (4 * LN);
     const KV = f16 ? 'vec4<f16>' : 'vec4<f32>';
     const Cs = [...Array(P4).keys()], Ks = [...Array(TR).keys()];
     const each = (xs, f, sep = '\n') => xs.map(f).join(sep);
     return /* wgsl */ `
-${f16 ? 'enable f16;\n' : ''}${sgEnable(sg)}struct U { T: u32, H: u32, ring: u32, W: u32, T_past: u32, kc: u32, split: u32, nChunks: u32, scale: f32, _a: u32, _b: u32, _c: u32 }
+${f16 ? 'enable f16;\n' : ''}${sgEnable(sg)}struct U { T: u32, H: u32, ring: u32, W: u32, T_past: u32, kc: u32, split: u32, nChunks: u32, scale: f32, blk: u32, _b: u32, _c: u32 }
 @group(0) @binding(0) var<storage, read>       q:    array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read>       win:  array<${KV}>;
 @group(0) @binding(2) var<storage, read>       comp: array<${KV}>;
@@ -1444,13 +1522,18 @@ const NEG = -3.0e38;
 @compute @workgroup_size(${WG})
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let tid = lid.x;
-    let lane = tid % 32u;
-    let h = wg.x * ${HG}u + tid / 32u;
+    let lane = tid % ${LN}u;
+    let h = wg.x * ${HG}u + tid / ${LN}u;
     let t = wg.y;
     let hh = min(h, u.H - 1u);
+    // A causal row sees the W positions up to its own. A DSpark block (blk
+    // rows) has no mask inside it: every row sees the W positions before the
+    // block and the whole block.
     let p = u.T_past + t;
-    let p0 = select(0u, p + 1u - u.W, p + 1u > u.W);
-    let nw = p - p0 + 1u;
+    let pe = select(p, u.T_past + u.blk - 1u, u.blk != 0u);
+    let we = u.W + u.blk;
+    let p0 = select(0u, pe + 1u - we, pe + 1u > we);
+    let nw = pe - p0 + 1u;
     // Rows: the window's nw, then kc slots of idx (-1 padded at the end).
     let n = nw + u.kc;
 
@@ -1488,10 +1571,10 @@ ${each(Ks, (k) => `            let f${k} = offs[min(i0 + ${k}u, ${CH - 1}u)];
             let isWin${k} = v${k} && (f${k} & WINB) != 0u;
 ${each(Cs, (c) => `            let r${k}_${c} = select(vec4<f32>(comp[b${k} + ${c}u]), vec4<f32>(win[b${k} + ${c}u]), isWin${k});`)}
             var d${k} = ${Cs.map((c) => `dot(q${c}, r${k}_${c})`).join(' + ')};`)}
-${sg ? each([16, 8, 4, 2, 1], (mk) => each(Ks, (k) => `            d${k} += subgroupShuffleXor(d${k}, ${mk}u);`))
+${sg ? each([16, 8, 4, 2, 1].filter((mk) => mk < LN), (mk) => each(Ks, (k) => `            d${k} += subgroupShuffleXor(d${k}, ${mk}u);`))
      : `${each(Ks, (k) => `            red[${k * WG}u + tid] = d${k};`)}
             workgroupBarrier();
-            for (var s = 16u; s > 0u; s >>= 1u) {
+            for (var s = ${LN / 2}u; s > 0u; s >>= 1u) {
                 if (lane < s) {
 ${each(Ks, (k) => `                    red[${k * WG}u + tid] += red[${k * WG}u + tid + s];`)}
                 }
@@ -1586,6 +1669,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 
 // out [T, H, HD] = attention of q [T, H, HD] over each query's window and
 // selected compressed rows. comp/idx may be null (a window-only layer).
+// `blk` (the DSpark drafter): the T rows are one block at T_past with no
+// causal mask, each seeing the ring's W rows before it and the whole block
+// (the ring must hold W + T rows).
 // `split` (decode): one workgroup per chunk and a reduce, with `part`
 // scratch from sparseAttnPartBytes(); the result's bits are the same either way.
 // A writable binding nothing writes (fold mode's `part`): WebGPU forbids
@@ -1599,21 +1685,282 @@ const dummy = (device) => {
 export const sparseAttnChunks = (W, kc, cfg = ATT_CFG) => Math.ceil((W + kc) / cfg.CH);
 export const sparseAttnPartBytes = (T, H, HD, W, kc, cfg = ATT_CFG) => T * H * sparseAttnChunks(W, kc, cfg) * (HD + 2) * 4;
 export function sparseAttn(device, pass, q, win, comp, idx, sink, out, T, H, HD, ring, W, T_past, kc, scale,
-                           { split = false, part = null, sg, cfg = ATT_CFG } = {}) {
+                           { split = false, part = null, sg, cfg = ATT_CFG, blk = false } = {}) {
     if (!T) return;
-    if (HD % 128) throw new Error(`sparse_attn: head dim ${HD} is not a multiple of 128`);
+    if (HD % 4 || (HD > 128 && HD % 128) || (HD < 128 && (HD / 4) & (HD / 4 - 1)))
+        throw new Error(`sparse_attn: head dim ${HD} must be 4 x a power of two up to 128, or a multiple of 128`);
     const f16 = isF16(win);
     if (comp && isF16(comp) !== f16) throw new Error('sparse_attn: the window and compressed stores differ in type');
     const useSg = sg ?? dsCaps(device).sg;
-    const nChunks = sparseAttnChunks(W, comp ? kc : 0, cfg);
-    const p = getPipeline(device, sparseAttnSrc(HD, f16, useSg, cfg));
-    const u = uniform(device, u32s(T, H, ring, W, T_past, comp ? kc : 0, split ? 1 : 0, nChunks, f32bits(scale)));
+    if (blk && ring < W + T) throw new Error(`sparse_attn: a block of ${T} needs a ring of ${W + T}, not ${ring}`);
+    const nChunks = sparseAttnChunks(W + (blk ? T : 0), comp ? kc : 0, cfg);
+    const u = u32s(T, H, ring, W, T_past, comp ? kc : 0, split ? 1 : 0, nChunks, f32bits(scale), blk ? T : 0);
     const idxBuf = comp ? idx : sink;
-    dispatch(pass, p, bind(device, p, [q, win, comp ?? win, idxBuf, sink, out, split ? part : dummy(device), u]),
-             Math.ceil(H / cfg.HG), T, split ? nChunks : 1, pass.prof && `sparse_attn ${split ? 'split' : 'fold'}`);
+    dispatchU(device, pass, sparseAttnSrc(HD, f16, useSg, cfg),
+              [q, win, comp ?? win, idxBuf, sink, out, split ? part : dummy(device), u],
+              Math.ceil(H / cfg.HG), T, split ? nChunks : 1, pass.prof && `sparse_attn ${split ? 'split' : 'fold'}`);
     if (split) {
-        const r = getPipeline(device, sparseAttnReduceSrc(HD));
-        dispatch(pass, r, bind(device, r, [part, sink, out, uniform(device, u32s(T, H, nChunks))]), H, T, 1,
-                 'sparse_attn_reduce');
+        dispatchU(device, pass, sparseAttnReduceSrc(HD), [part, sink, out, u32s(T, H, nChunks)], H, T, 1,
+                  'sparse_attn_reduce');
     }
+}
+
+// --- scale_inplace ---
+// a[i] *= s: the indexer's head weights times index_head_dim^-0.5 * n_heads^-0.5
+// (applied after the projection, as the reference does).
+// bindings: a, u{N, s, rowLen}    dispatch: ceil(N/256) (2-D)
+export const scaleInplaceSrc = () => memoSrc('scale_inplace', () => /* wgsl */ `
+struct U { N: u32, s: f32, rowLen: u32, _a: u32 }
+@group(0) @binding(0) var<storage, read_write> a: array<f32>;
+@group(0) @binding(1) var<uniform>             u: U;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.y * u.rowLen + gid.x;
+    if (gid.x >= u.rowLen || i >= u.N) { return; }
+    a[i] = a[i] * u.s;
+}
+`);
+
+export function scaleInplace(device, pass, a, N, s) {
+    if (!N) return;
+    const { wgX, wgY, rowLen } = grid(N);
+    dispatchU(device, pass, scaleInplaceSrc(), [a, u32s(N, f32bits(s), rowLen)], wgX, wgY, 1, 'scale_inplace');
+}
+
+// --- DSpark drafter (dsv41.js dsDraft*) ---
+
+// stream_mean: out[t * stride + off + d] = mean over the 4 streams of
+// x[t, s, d] (summed in stream order, then / 4), the drafter's main_hidden
+// slice of one target layer (dsv41_ref layer(): x.mean(1)).
+// bindings: x, out, u{T, D, stride, off, rowLen}    dispatch: ceil(T*D/256) (2-D)
+export const streamMeanSrc = () => memoSrc('stream_mean', () => /* wgsl */ `
+struct U { T: u32, D: u32, stride: u32, off: u32, rowLen: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read>       x:   array<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+@group(0) @binding(2) var<uniform>             u:   U;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.y * u.rowLen + gid.x;
+    if (gid.x >= u.rowLen || i >= u.T * u.D) { return; }
+    let t = i / u.D;
+    let d = i % u.D;
+    let b = t * 4u * u.D + d;
+    var acc = x[b];
+    acc += x[b + u.D];
+    acc += x[b + 2u * u.D];
+    acc += x[b + 3u * u.D];
+    out[t * u.stride + u.off + d] = acc / 4.0;
+}
+`);
+
+export function streamMean(device, pass, x, out, T, D, stride, off) {
+    if (!T) return;
+    const { wgX, wgY, rowLen } = grid(T * D);
+    dispatchU(device, pass, streamMeanSrc(), [x, out, u32s(T, D, stride, off, rowLen)], wgX, wgY, 1, 'stream_mean');
+}
+
+// A [rows, R] table read four values at a time, in its stored format: f32,
+// f16, or q8 (int8 x4 per word, an f32 scale per `group` along R).
+const fmtOf = (buf) => {
+    const q8 = q8Of(buf);
+    return q8 ? `q8:${q8.group}` : isF16(buf) ? 'f16' : 'f32';
+};
+const tableWgsl = (name, fmt, binding, sBinding, R4) => {
+    if (fmt.startsWith('q8')) {
+        const group = Number(fmt.slice(3));
+        return {
+            decl: `@group(0) @binding(${binding}) var<storage, read> ${name}: array<u32>;
+@group(0) @binding(${sBinding}) var<storage, read> ${name}S: array<f32>;`,
+            fn: `fn ${name}At(v: u32, w: u32) -> vec4<f32> {
+    let nG = (${R4 * 4}u + ${group - 1}u) / ${group}u;
+    return vec4<f32>(unpack4xI8(${name}[v * ${R4}u + w])) * ${name}S[v * nG + (w * 4u) / ${group}u];
+}`,
+        };
+    }
+    const T = fmt === 'f16' ? 'vec4<f16>' : 'vec4<f32>';
+    return {
+        decl: `@group(0) @binding(${binding}) var<storage, read> ${name}: array<${T}>;`,
+        fn: `fn ${name}At(v: u32, w: u32) -> vec4<f32> { return vec4<f32>(${name}[v * ${R4}u + w]); }`,
+    };
+};
+const KEY_OF = /* wgsl */ `
+// argmax_rows' order key (kernels.js): monotone f32 -> u32, NaN lowest, -0 = +0.
+fn keyOf(v: f32) -> u32 {
+    let b = bitcast<u32>(select(v, 0.0, v == 0.0));
+    if ((b & 0x7f800000u) == 0x7f800000u && (b & 0x007fffffu) != 0u) { return 0u; }
+    return select(~b, b | 0x80000000u, (b & 0x80000000u) == 0u);
+}`;
+
+// dspark_markov: one Markov step of the draft at block row i, in place:
+//   me[i]        = markov_embed[tok[i]]                    (R values)
+//   logits[i, v] += markov_head[v] . me[i]
+// and each workgroup's best (key, index) of its MK_ROWS rows of logits[i]
+// into part, for dspark_pick. MK_LN lanes per vocab row.
+// bindings: logits, tok, head, headS, emb, embS, me, part, u{V, i}
+// dispatch: ceil(V / MK_ROWS)
+const MK_WG = 256, MK_LN = 8, MK_ROWS = MK_WG / MK_LN;
+export const dsparkMarkovSrc = (R, headFmt, embFmt) => memoSrc(`dspark_markov:${R}:${headFmt}:${embFmt}`, () => {
+    const R4 = R / 4;
+    const head = tableWgsl('head', headFmt, 2, 3, R4), emb = tableWgsl('emb', embFmt, 4, 5, R4);
+    const f16 = headFmt === 'f16' || embFmt === 'f16';
+    return /* wgsl */ `
+${f16 ? 'enable f16;\n' : ''}struct U { V: u32, i: u32, _a: u32, _b: u32 }
+@group(0) @binding(0) var<storage, read_write> logits: array<f32>;
+@group(0) @binding(1) var<storage, read>       tok:    array<f32>;
+${head.decl}
+${emb.decl}
+@group(0) @binding(6) var<storage, read_write> me:     array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read_write> part:   array<u32>;
+@group(0) @binding(8) var<uniform>             u:      U;
+${head.fn}
+${emb.fn}
+${KEY_OF}
+
+var<workgroup> mev: array<vec4<f32>, ${R4}u>;
+var<workgroup> red: array<f32, ${MK_WG}u>;
+var<workgroup> bk: array<u32, ${MK_ROWS}u>;
+var<workgroup> bi: array<u32, ${MK_ROWS}u>;
+
+@compute @workgroup_size(${MK_WG})
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    let prev = u32(tok[u.i]);
+    for (var w = tid; w < ${R4}u; w += ${MK_WG}u) {
+        let e = embAt(prev, w);
+        mev[w] = e;
+        if (wg.x == 0u) { me[u.i * ${R4}u + w] = e; }
+    }
+    workgroupBarrier();
+    let r = tid / ${MK_LN}u;
+    let lane = tid % ${MK_LN}u;
+    let v = wg.x * ${MK_ROWS}u + r;
+    var acc = 0.0;
+    if (v < u.V) {
+        for (var w = lane; w < ${R4}u; w += ${MK_LN}u) { acc += dot(headAt(v, w), mev[w]); }
+    }
+    red[tid] = acc;
+    workgroupBarrier();
+    for (var s = ${MK_LN / 2}u; s > 0u; s >>= 1u) {
+        if (lane < s) { red[tid] += red[tid + s]; }
+        workgroupBarrier();
+    }
+    if (lane == 0u) {
+        var k = 0u;
+        var at = 0xffffffffu;
+        if (v < u.V) {
+            let nv = logits[u.i * u.V + v] + red[tid];
+            logits[u.i * u.V + v] = nv;
+            k = keyOf(nv);
+            at = v;
+        }
+        bk[r] = k;
+        bi[r] = at;
+    }
+    workgroupBarrier();
+    for (var s = ${MK_ROWS / 2}u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            let k = bk[tid + s];
+            let j = bi[tid + s];
+            if (k > bk[tid] || (k == bk[tid] && j < bi[tid])) { bk[tid] = k; bi[tid] = j; }
+        }
+        workgroupBarrier();
+    }
+    if (tid == 0u) {
+        part[2u * wg.x] = bk[0];
+        part[2u * wg.x + 1u] = bi[0];
+    }
+}
+`;
+});
+
+// dspark_pick: the best of dspark_markov's partials, as an f32 id, into
+// tok[i + 1] (the next step's input). One workgroup.
+// bindings: part, tok, u{n, i}    dispatch: 1
+export const dsparkPickSrc = () => memoSrc('dspark_pick', () => /* wgsl */ `
+struct U { n: u32, i: u32, _a: u32, _b: u32 }
+@group(0) @binding(0) var<storage, read>       part: array<u32>;
+@group(0) @binding(1) var<storage, read_write> tok:  array<f32>;
+@group(0) @binding(2) var<uniform>             u:    U;
+
+var<workgroup> bk: array<u32, 256u>;
+var<workgroup> bi: array<u32, 256u>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    var k = 0u;
+    var at = 0xffffffffu;
+    for (var j = tid; j < u.n; j += 256u) {
+        let kj = part[2u * j];
+        let ij = part[2u * j + 1u];
+        if (kj > k || (kj == k && ij < at)) { k = kj; at = ij; }
+    }
+    bk[tid] = k;
+    bi[tid] = at;
+    workgroupBarrier();
+    for (var s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            let kj = bk[tid + s];
+            let ij = bi[tid + s];
+            if (kj > bk[tid] || (kj == bk[tid] && ij < bi[tid])) { bk[tid] = kj; bi[tid] = ij; }
+        }
+        workgroupBarrier();
+    }
+    if (tid == 0u) { tok[u.i + 1u] = f32(select(bi[0], 0u, bi[0] == 0xffffffffu)); }
+}
+`);
+
+// The Markov choice of a whole block on the GPU: for i in 0..B-1, logits[i]
+// += markov_head . markov_embed[tok[i]], tok[i + 1] = argmax(logits[i]) (the
+// lowest index on a tie). tok[0] is the block's first token; me [B, R] keeps
+// the embeddings the confidence head reads. `part` holds 2 * ceil(V / 32) u32.
+export const dsparkPartWords = (V) => 2 * Math.ceil(V / MK_ROWS);
+export function dsparkMarkov(device, pass, logits, tok, head, emb, me, part, B, V, R) {
+    if (R % 4) throw new Error(`dspark_markov: rank ${R} is not a multiple of 4`);
+    const code = dsparkMarkovSrc(R, fmtOf(head), fmtOf(emb));
+    const nWg = Math.ceil(V / MK_ROWS);
+    for (let i = 0; i < B; i++) {
+        dispatchU(device, pass, code, [logits, tok, head, q8Of(head)?.scales ?? null, emb, q8Of(emb)?.scales ?? null,
+                                       me, part, u32s(V, i)], nWg, 1, 1, 'dspark_markov');
+        dispatchU(device, pass, dsparkPickSrc(), [part, tok, u32s(nWg, i)], 1, 1, 1, 'dspark_pick');
+    }
+}
+
+// dspark_conf: out[off + t] = [h[t], me[t]] . w, the confidence head (f32
+// weights [1, D + R]), summed in one fixed order per row.
+// bindings: h, me, w, out, u{D, R, off}    dispatch: B
+export const dsparkConfSrc = () => memoSrc('dspark_conf', () => /* wgsl */ `
+struct U { D: u32, R: u32, off: u32, _a: u32 }
+@group(0) @binding(0) var<storage, read>       h:   array<f32>;
+@group(0) @binding(1) var<storage, read>       me:  array<f32>;
+@group(0) @binding(2) var<storage, read>       w:   array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<uniform>             u:   U;
+
+var<workgroup> red: array<f32, 256u>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = wg.x;
+    let tid = lid.x;
+    var acc = 0.0;
+    for (var j = tid; j < u.D + u.R; j += 256u) {
+        let a = select(me[t * u.R + select(0u, j - u.D, j >= u.D)], h[t * u.D + min(j, u.D - 1u)], j < u.D);
+        acc += a * w[j];
+    }
+    red[tid] = acc;
+    workgroupBarrier();
+    for (var s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) { red[tid] += red[tid + s]; }
+        workgroupBarrier();
+    }
+    if (tid == 0u) { out[u.off + t] = red[0]; }
+}
+`);
+
+export function dsparkConf(device, pass, h, me, w, out, B, D, R, off) {
+    if (q8Of(w) || isF16(w)) throw new Error('dspark_conf: the confidence head must be f32');
+    dispatchU(device, pass, dsparkConfSrc(), [h, me, w, out, u32s(D, R, off)], B, 1, 1, 'dspark_conf');
 }

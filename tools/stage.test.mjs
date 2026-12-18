@@ -18,8 +18,9 @@
 
 import { Runner, MAX_QUEUE, MAX_SESSION_QUEUE, COALESCE_WINDOW } from '../web/model/stage.js';
 import { adoptPages, freePages } from '../web/model/model.js';
+import { makeMxfp4Storage, mxfp4Of } from '../web/model/kernels-dsv41.js';
 import { fromF16 } from '../web/f16.js';
-import { pleRingBytes, qsaStateBytes, recurrentStateBytes, replayLayerBytes } from '../web/split.js';
+import { pleRingBytes, qsaStateBytes, recurrentStateBytes, replayLayerBytes, rowWidth, positions, blockRange } from '../web/split.js';
 import { device, D, L, N, SINGLE, BLOCK_TENSORS, marker, weightsFor, pieceFor,
          resetTrace, takeTrace, makeGpu, DH, LAYER_TYPES, hybridWeightsFor, hybridPieceFor } from './stub-gpu.mjs';
 
@@ -3155,6 +3156,430 @@ console.log('\nBucket 06: PLE speculative replay, forwardIds readback, conv1d/QS
             M.clearRecurrent(gpu.device, attnCache);
             eq('Issue #32: clearRecurrent is a no-op on non-hybrid cache', [cleared.length, submits], [0, 0]);
         }
+    }
+}
+
+// --- bucket 08: DeepSeek-V4.1 (d.ds) isolated Runner path ---
+console.log('\n--- bucket 08: DeepSeek-V4.1 (d.ds) Runner path');
+{
+    const fp4Dummy = makeGpu();
+    const fp4Marker = (tag) => {
+        const b = makeMxfp4Storage(fp4Dummy.device, 64, 16);
+        b.__tag = tag;
+        mxfp4Of(b).scales.__tag = tag;
+        return b;
+    };
+
+    // 4-layer tiny DeepSeek-V4.1 topology:
+    //   L0: window-only (ratio 0)
+    //   L1: ratio-1 owner + source + Engram layer 0 + candidate source
+    //   L2: consumer of L1 (ratio 1, non-owner, non-source: reuses L1's top-k)
+    //   L3: ratio-2 owner + source + Engram layer 1
+    const DS_L = 4;
+    const DS_N = positions(DS_L); // 6 positions: 0=wte, 1..4=L0..L3, 5=head
+    const DDS = {
+        hidden: 32,
+        n_layer: DS_L,
+        n_heads: 2,
+        n_kv_heads: 1,
+        head_dim: 32,
+        rot_dim: 16,
+        ffn: 64,
+        vocab: 37,
+        n_pos: 64,
+        group: 1,
+        rms_eps: 1e-6,
+        rope_theta: 10000,
+        tied_lm_head: false,
+        moe: { nExp: 4, K: 2, inter: 32, sharedInter: 32, topkProb: false },
+        ds: {
+            qLora: 32,
+            oLora: 16,
+            oGroups: 2,
+            window: 8,
+            compTheta: 100000,
+            yarn: { factor: 4, beta_fast: 32, beta_slow: 1, mscale: 1, mscale_all_dim: 1,
+                    original_max_position_embeddings: 16 },
+            ratios: [0, 1, 1, 2],
+            owners: [1, 3],
+            sources: [1, 3],
+            ownerOf: [-1, 1, 1, 3],
+            sourceOf: [-1, 1, 1, 3],
+            index: { nh: 2, dim: 32, topk: 4 },
+            cand: { bs: 2, topk: 2, source: 1 },
+            hc: { n: 4, iters: 4, eps: 1e-6 },
+            routeScale: 2.5,
+            swigluLimit: 7.0,
+            engram: { layers: [1, 3], cols: 4, width: 8 },
+        },
+    };
+    const DS_RW = rowWidth(DDS); // 4 * 32 + 24 = 152
+
+    const dsBlock = (b) => {
+        const tag = `L${b}`;
+        const base = ['attn_norm', 'hc_attn_fn', 'hc_attn_base', 'hc_attn_scale',
+                      'wq_a', 'q_norm', 'wq_b', 'wkv', 'kv_norm', 'attn_sink', 'wo_a', 'wo_b',
+                      'ffn_norm', 'hc_ffn_fn', 'hc_ffn_base', 'hc_ffn_scale',
+                      'router', 'router_bias', 'shared_gate', 'shared_up', 'shared_down'];
+        const obj = Object.fromEntries(base.map((k) => [k, marker(tag)]));
+        if (DDS.ds.owners.includes(b)) {
+            for (const k of ['comp_wkv', 'comp_norm', 'idx_wk', 'idx_k_norm']) obj[k] = marker(tag);
+            if (DDS.ds.ratios[b] > 1) obj.comp_wgate = marker(tag);
+        }
+        if (DDS.ds.sources.includes(b)) {
+            obj.idx_wq_b = marker(tag);
+            obj.idx_weights = marker(tag);
+        }
+        if (DDS.ds.engram.layers.includes(b)) {
+            for (const k of ['engram_wkv', 'engram_q', 'engram_k']) obj[k] = marker(`E${b}`);
+        }
+        obj.experts = { gate: fp4Marker(tag), up: fp4Marker(tag), down: fp4Marker(tag) };
+        return obj;
+    };
+
+    const dsWeightsFor = (lo, hi) => {
+        const [bLo, bHi] = blockRange(lo, hi, DS_L);
+        const w = { layers: [] };
+        for (let b = bLo; b < bHi; b++) w.layers.push(dsBlock(b));
+        if (lo === 0) w.wte = marker('wte');
+        if (hi === DS_N) { w.norm = marker('norm'); w.lm_head = marker('head'); }
+        return w;
+    };
+
+    const dsPieceFor = (p) => p === 0 ? { wte: marker('wte') }
+        : p === DS_N - 1 ? { norm: marker('norm'), lm_head: marker('head') }
+        : dsBlock(p - 1);
+
+    const dsEngFor = (T) => [
+        new Float32Array(T * DDS.ds.engram.cols * DDS.ds.engram.width),
+        new Float32Array(T * DDS.ds.engram.cols * DDS.ds.engram.width),
+    ];
+
+    const DS_SINGLE = ['wte', 'L0', 'E1', 'L1', 'L2', 'E3', 'L3', 'norm', 'head'];
+
+    // 1. Exact vramBytes tracking and clean destroy()
+    {
+        const gpu = makeGpu();
+        const r = new Runner(gpu.device, DDS, dsWeightsFor(0, DS_N),
+            { lo: 0, hi: DS_N, nMax: 16, tMax: 4, sessions: 2, idleMs: 0 });
+        eq('d.ds initial allocated bytes match vramBytes', gpu.allocated(), r.vramBytes);
+        eq('d.ds pool stub reports zero bytes and pages', [r.pool.bytes, r.pool.nPages], [0, 0]);
+        eq('d.ds probe returns 0 and hasPrefix returns false',
+            [r.probe({ k: 'probe', s: 'x', pos: 0, hashes: ['h'] }, DS_N), r.hasPrefix('h')], [0, false]);
+        r.destroy();
+        eq('d.ds destroy frees every Runner buffer', gpu.allocated(), 0);
+    }
+
+    // 2. Single-Runner full pass, warmup, Engram validation, and verify jobs
+    {
+        const gpu = makeGpu();
+        const r = new Runner(gpu.device, DDS, dsWeightsFor(0, DS_N),
+            { lo: 0, hi: DS_N, nMax: 16, tMax: 4, sessions: 1, idleMs: 0 });
+        await r.warmup();
+        eq('d.ds warmup does not count as real traffic', r.lastJobAt, 0);
+
+        // Missing Engram rows on an Engram layer must be rejected.
+        const noEng = await r.run({ k: 'job', s: 's1', pos: 0, past: 0, n: 2, ids: [1, 2], opts: {} },
+            null, DS_N, null).then(() => null, (e) => e.message);
+        ok('d.ds refuses missing Engram rows when holding an Engram layer',
+            /Engram block at 2 needs 2 n-gram rows/.test(noEng), `got ${noEng}`);
+
+        // A verify job runs (no nospec refusal): the head samples every row.
+        const ver = await r.run({ k: 'job', s: 'v0', pos: 0, past: 0, n: 2, ids: [1, 2],
+            drafts: [3], opts: { temperature: 0 } }, null, DS_N, dsEngFor(2)).then((v) => v, (e) => e);
+        ok('d.ds runs a verify job and answers its tokens', Array.isArray(ver?.tokens) && ver.tokens.length === 1,
+            ver?.message ?? JSON.stringify(ver));
+        await r.release('v0');
+
+        gpu.resetTrace();
+        const out = await r.run({ k: 'job', s: 's1', pos: 0, past: 0, n: 3, ids: [1, 2, 3],
+            opts: { temperature: 0 } }, null, DS_N, dsEngFor(3));
+        eq('d.ds single peer dispatches wte, L0..L3 (with E1, E3), norm, head',
+            gpu.takeTrace(), DS_SINGLE);
+        ok('d.ds head returns sampled token at DS_N', out.at === DS_N && Number.isInteger(out.token));
+
+        // A job past the rows held is refused; one below them is a rewind.
+        const badPast = await r.run({ k: 'job', s: 's1', pos: 0, past: 4, n: 1, ids: [4],
+            opts: { temperature: 0 } }, null, DS_N, dsEngFor(1)).then(() => null, (e) => e);
+        ok('d.ds refuses a job past the rows held',
+            /holds 3 rows, the job continues from 4/.test(badPast?.message),
+            `got ${badPast?.message}`);
+        const back = await r.run({ k: 'job', s: 's1', pos: 0, past: 2, n: 1, ids: [3],
+            opts: { temperature: 0 } }, null, DS_N, dsEngFor(1)).then((v) => v, (e) => e);
+        ok('d.ds rewinds a job below the rows held (rollback)', back?.at === DS_N, back?.message);
+
+        const step2 = await r.run({ k: 'job', s: 's1', pos: 0, past: 3, n: 1, ids: [4],
+            opts: { temperature: 0 } }, null, DS_N, dsEngFor(1));
+        eq('d.ds sequential decode step advances cleanly', step2.at, DS_N);
+        r.destroy();
+    }
+
+    // 3. Multi-Runner cursor walk with [T, 4*D + 24] f16 boundary hand-offs
+    {
+        const cuts = [0, 1, 3, 4, DS_N]; // [0,1)=wte, [1,3)=L0..L1, [3,4)=L2 (consumer of L1!), [4,6)=L3+head
+        const gpus = cuts.slice(0, -1).map(() => makeGpu());
+        const chain = cuts.slice(0, -1).map((lo, i) =>
+            new Runner(gpus[i].device, DDS, dsWeightsFor(lo, cuts[i + 1]),
+                { lo, hi: cuts[i + 1], nMax: 16, tMax: 4, sessions: 1, idleMs: 0 }));
+
+        // Consumer-only peer [3, 4) holds L2 whose owner is L1: warmup must still work
+        // because makeDsCache allocates mirror stores for referenced upstream owners.
+        for (const r of chain) await r.warmup();
+
+        for (const g of gpus) g.resetTrace();
+        const T = 2;
+        let pos = 0, hidden = null, token = null, side = null, sides = 0;
+        while (pos < DS_N) {
+            const idx = chain.findIndex((r) => r.holds(pos));
+            const r = chain[idx];
+            // Only supply the Engram entries this hop actually holds!
+            const eng = [
+                r.holds(2) ? dsEngFor(T)[0] : null,
+                r.holds(4) ? dsEngFor(T)[1] : null,
+            ];
+            const h = { k: 'job', s: 'walk', pos, past: 0, n: T, ids: [5, 6],
+                        opts: { temperature: 0 }, ...(side && { side: side.meta }) };
+            if (pos === 3) {
+                // L2 reads owner L1's compressed rows and L1's top-k:
+                // without the side the hop cannot run.
+                const bare = await r.run({ ...h, side: undefined }, hidden, cuts[idx + 1], eng)
+                    .then(() => null, (e) => e.message);
+                ok('d.ds hop into a consumer of an upstream owner refuses a missing side',
+                    /needs a side payload/.test(bare), `got ${bare}`);
+            }
+            const out = await r.run(h, hidden, cuts[idx + 1], eng, side?.bytes ?? null);
+            side = out.side ?? null;
+            if (side) {
+                sides++;
+                eq(`hop exiting at ${out.at} ships owner 1's ${T} compressed rows and L1's top-k`,
+                    [side.meta.owners.map(({ o, j0, n }) => [o, j0, n]), side.meta.topk],
+                    [[[1, 0, T]], DDS.ds.index.topk]);
+            }
+            if (out.hidden) {
+                eq(`hop exiting at ${out.at} packs ${T} * ${DS_RW} f16 boundary elements`,
+                    out.hidden.length, T * DS_RW);
+                hidden = fromF16(out.hidden);
+            } else {
+                hidden = null;
+            }
+            token = out.token ?? token;
+            pos = out.at;
+        }
+        const combined = gpus.flatMap((g) => g.takeTrace());
+        eq('d.ds multi-Runner walk dispatches identical weight list to single peer',
+            combined, DS_SINGLE);
+        ok('d.ds multi-Runner walk finishes with sampled token', Number.isInteger(token));
+        eq('d.ds only the hop into L2 (a consumer of L1) ships a side', sides, 1);
+
+        // A decode step ships only the new compressed row (j0 = T).
+        const h1 = await chain[0].run({ k: 'job', s: 'walk', pos: 0, past: T, n: 1, ids: [7],
+            opts: { temperature: 0 } }, null, 1, [null, null]);
+        const h2 = await chain[1].run({ k: 'job', s: 'walk', pos: 1, past: T, n: 1, ids: [7],
+            opts: { temperature: 0 } }, fromF16(h1.hidden), 3, [dsEngFor(1)[0], null]);
+        eq('d.ds a decode hop ships owner 1\'s one new row', h2.side.meta.owners, [{ o: 1, j0: T, n: 1 }]);
+
+        // The boundary log keeps the side at absolute positions, so a replay
+        // re-chunks it: [0, T + 1) is the walk's side and the decode's, joined.
+        const log = chain[1].logs.get('walk').get(3);
+        const all = log.sliceSide(0, T + 1);
+        eq('d.ds the boundary log slices the side of both jobs as one',
+            all.meta.owners, [{ o: 1, j0: 0, n: T + 1 }]);
+        const rowB = DDS.head_dim * 2, keyB = DDS.ds.index.dim * 2;
+        const joined = [...log.sliceSide(0, T).bytes.subarray(0, T * rowB),
+                        ...h2.side.bytes.subarray(0, rowB)];
+        eq('d.ds and its compressed rows are the ones shipped, in order',
+            [...all.bytes.subarray(0, (T + 1) * rowB)], joined);
+        // L2 reuses L1's top-k, so a top-k row per token follows; no mask
+        // (no masked source reads L1's store downstream).
+        const k = DDS.ds.index.topk;
+        ok('d.ds followed by the indexer keys, then a top-k row per token',
+            all.meta.keepWords === 0 && all.meta.topk === k
+                && all.meta.topk16 === true
+                && all.bytes.byteLength === (T + 1) * (rowB + keyB) + Math.ceil((T + 1) * k * 2 / 4) * 4,
+            JSON.stringify({ meta: all.meta, bytes: all.bytes.byteLength }));
+
+        // A replacement for [3, 4) rebuilt from the log alone (route.js
+        // replay()) then takes the live job after it.
+        const gR = makeGpu();
+        const fresh = new Runner(gR.device, DDS, dsWeightsFor(3, 4),
+            { lo: 3, hi: 4, nMax: 16, tMax: 4, sessions: 1, idleMs: 0 });
+        await fresh.warmup();
+        const H = DS_RW;
+        const rep = await fresh.run({ k: 'job', s: 'walk', pos: 3, past: 0, n: T, replay: true,
+            side: log.sliceSide(0, T).meta }, fromF16(log.rows.subarray(0, T * H)), 4, null,
+            log.sliceSide(0, T).bytes);
+        eq('d.ds a replayed chunk with its side rebuilds the replacement', rep.at, 4);
+        const live = await fresh.run({ k: 'job', s: 'walk', pos: 3, past: T, n: 1,
+            opts: { temperature: 0 }, side: h2.side.meta }, fromF16(h2.hidden), 4, null, h2.side.bytes);
+        eq('d.ds and the live decode job continues on it', live.at, 4);
+        fresh.destroy();
+        for (const r of chain) r.destroy();
+    }
+
+    // 4. Incremental fill and bidirectional growth / rollback keep vramBytes exact
+    {
+        const gpu = makeGpu();
+        const r = new Runner(gpu.device, DDS, { layers: [] },
+            { lo: 2, hi: 4, have: 2, nMax: 16, tMax: 4, sessions: 1, idleMs: 0 });
+        eq('d.ds empty Runner [2,4) have=2 vramBytes matches allocated', gpu.allocated(), r.vramBytes);
+        r.append(dsPieceFor(2));
+        r.append(dsPieceFor(3));
+        eq('d.ds filled [2,4) vramBytes matches allocated', gpu.allocated(), r.vramBytes);
+
+        // Grow left onto position 1 (L0) and cancel/undo/commit.
+        r.growLeft();
+        r.cancelGrowLeft();
+        eq('d.ds cancelGrowLeft leaves lo at 2', r.lo, 2);
+        r.growLeft();
+        r.prepend(dsPieceFor(1));
+        eq('d.ds prepend L0 updates lo and keeps vramBytes exact', [r.lo, gpu.allocated()], [1, r.vramBytes]);
+        r.undoPrepend();
+        eq('d.ds undoPrepend restores lo=2 and frees L0 cache', [r.lo, gpu.allocated()], [2, r.vramBytes]);
+        r.growLeft();
+        r.prepend(dsPieceFor(1));
+        r.growLeft();
+        r.prepend(dsPieceFor(0));
+
+        // Grow right onto positions 4 (L3) and 5 (head) with undoAppend check.
+        r.growRight();
+        r.cancelGrowRight();
+        eq('d.ds cancelGrowRight leaves hi at 4', r.hi, 4);
+        r.growRight();
+        r.append(dsPieceFor(4));
+        eq('d.ds growRight+append L3 keeps vramBytes exact', [r.have, gpu.allocated()], [5, r.vramBytes]);
+        r.undoAppend();
+        eq('d.ds undoAppend restores hi=4 and frees L3 cache', [r.hi, r.have, gpu.allocated()], [4, 4, r.vramBytes]);
+        r.growRight();
+        r.append(dsPieceFor(4));
+        r.growRight();
+        r.append(dsPieceFor(5));
+        eq('d.ds grown [0, 6) keeps vramBytes exact', [r.lo, r.have, gpu.allocated()], [0, DS_N, r.vramBytes]);
+
+        gpu.resetTrace();
+        await r.run({ k: 'job', s: 'grown', pos: 0, past: 0, n: 2, ids: [1, 2],
+            opts: { temperature: 0 } }, null, DS_N, dsEngFor(2));
+        eq('d.ds Runner grown from middle out dispatches full DS_SINGLE trace',
+            gpu.takeTrace(), DS_SINGLE);
+        r.destroy();
+    }
+
+    // 5. Verify jobs and W-deep rollback (stage.js #dsSeek). The stub does no
+    // arithmetic (the numerics are web/dev/verify-dsv41.js's), so this checks
+    // the control: which starts are accepted and which refused (and how),
+    // that a start inside a ratio-2 group restores L3's carry from its
+    // checkpoints (the copy binds the checkpoint ring, then the carry), and
+    // that every peer of a chain rewinds on `past` alone, its boundary log
+    // following.
+    {
+        const W = 4;
+        const gpu = makeGpu();
+        const r = new Runner(gpu.device, DDS, dsWeightsFor(0, DS_N),
+            { lo: 0, hi: DS_N, nMax: 32, tMax: 4, sessions: 1, idleMs: 0, specDepth: W });
+        eq('d.ds rollback checkpoints are in vramBytes', gpu.allocated(), r.vramBytes);
+        const frame = r.free[0];
+        ok('d.ds a ratio-2 owner gets a checkpoint ring of W + 2 rows, a ratio-1 owner none',
+            frame.ck[3]?.rows === W + 2 && !frame.ck[1], JSON.stringify(Object.keys(frame.ck)));
+        eq('d.ds the window ring has max(tMax, W) slots past the window', frame.ring, DDS.ds.window + W);
+        frame.ck[3].kv.__tag = 'ck.kv'; frame.ck[3].g.__tag = 'ck.g';
+        frame.pend[3].kv.__tag = 'pend.kv'; frame.pend[3].g.__tag = 'pend.g';
+        const restores = (trace) => trace.filter((t, i) => t === 'ck.kv' && trace[i + 1] === 'pend.kv').length
+            + trace.filter((t, i) => t === 'ck.g' && trace[i + 1] === 'pend.g').length;
+        const job = (past, ids, extra = {}) => r.run({ k: 'job', s: 'v', pos: 0, past, n: ids.length, ids,
+            opts: { temperature: 0 }, ...extra }, null, DS_N, dsEngFor(ids.length)).then((v) => v, (e) => e);
+
+        await job(0, [1, 2, 3]);                       // positions 0..2: L3 carries row 2
+        // The stub's logits are zeros, so every row samples token 0: drafts
+        // [0, 9, 9] keep two rows (0 accepted, then 0 against 9).
+        gpu.resetTrace();
+        const v = await job(3, [5, 0, 9, 9], { drafts: [0, 9, 9] });
+        eq('d.ds a verify of 4 rows samples until the first mismatch', v.tokens, [0, 0]);
+        ok('d.ds and leaves a checkpoint of its rows (no restore)', restores(gpu.takeTrace()) === 0);
+        const fr = r.live.get('v');
+        eq('d.ds the frontier is the verify\'s end', [fr.hi, fr.fed.get(3)], [7, 7]);
+        // Kept 2: the next job starts at 5, inside the group (4, 5).
+        const seeks0 = r.counts.seeks ?? 0;
+        const n1 = await job(5, [0]);
+        ok('d.ds the job at past + kept (5, inside a ratio-2 group) runs', n1?.at === DS_N, n1?.message);
+        eq('d.ds it rewound once and restored L3\'s carry (kv and gate, one row)',
+            [(r.counts.seeks ?? 0) - seeks0, restores(gpu.takeTrace())], [1, 2]);
+        eq('d.ds the carry after it is (5 + 1) % 2', fr.pendN[3], 0);
+        // A rewind to an even start (a group boundary) restores no rows.
+        await job(6, [0, 0]);
+        gpu.resetTrace();
+        const n2 = await job(6, [1]);
+        ok('d.ds a rewind onto a group boundary runs', n2?.at === DS_N, n2?.message);
+        eq('d.ds and copies no carry rows', [restores(gpu.takeTrace()), fr.pendN[3]], [0, 1]);
+
+        // W one-row frames streamed, then a rewind W deep: allowed.
+        for (let p = 7; p < 7 + W; p++) await job(p, [9]);
+        const wDeep = await job(7, [1]);
+        ok(`d.ds a rewind exactly W = ${W} deep runs`, wDeep?.at === DS_N, wDeep?.message);
+        for (let p = 8; p < 8 + W; p++) await job(p, [9]);
+        const tooDeep = await job(7, [1]);
+        ok('d.ds a rewind W + 1 deep is refused, loudly (deep), as no longer cached',
+            tooDeep?.deep === true && /past the rollback depth 4/.test(tooDeep.message), tooDeep?.message);
+        eq('d.ds and the refusal changed nothing', [fr.hi, fr.fed.get(0)], [12, 12]);
+        // cpos: the settled watermark. A frame carrying cpos 10 forbids any
+        // later start at or below it.
+        const c1 = await job(12, [1], { cpos: 10 });
+        ok('d.ds a job carrying cpos runs', c1?.at === DS_N, c1?.message);
+        const belowFloor = await job(10, [1]);
+        ok('d.ds a rewind to the settled watermark is refused',
+            belowFloor?.deep === true && /settled watermark 10/.test(belowFloor.message), belowFloor?.message);
+        const atFloor = await job(11, [1]);
+        ok('d.ds a rewind to cpos + 1 runs', atFloor?.at === DS_N, atFloor?.message);
+        // epoch: a job of an older epoch than the session's is fenced.
+        await job(12, [1], { epoch: 3 });
+        const fenced = await job(13, [1], { epoch: 2 });
+        ok('d.ds a job of an older epoch is refused fenced', fenced?.fenced === true, fenced?.message);
+        eq('d.ds and changed nothing', fr.hi, 13);
+        // The head's own loop (auto) never rewinds: behind is a duplicate.
+        const dup = await job(12, [1], { auto: true });
+        ok('d.ds an auto job behind the frontier is a stale duplicate', dup?.stale === true, dup?.message);
+        // A restart from 0 clears the watermark.
+        const re = await job(0, [1, 2]);
+        ok('d.ds a restart from 0 runs and clears the watermark', re?.at === DS_N && fr.floor === 0, re?.message);
+        r.destroy();
+    }
+
+    // 6. A chain: a verify job crosses every peer with its side payload, the
+    // next job starts inside it, and each peer rewinds on `past` alone. The
+    // boundary log is truncated to the kept rows plus the new job's.
+    {
+        const cuts = [0, 3, 4, DS_N];   // [0,3)=wte,L0,L1  [3,4)=L2 (consumer)  [4,6)=L3+head
+        const gpus = cuts.slice(0, -1).map(() => makeGpu());
+        const chain = cuts.slice(0, -1).map((lo, i) =>
+            new Runner(gpus[i].device, DDS, dsWeightsFor(lo, cuts[i + 1]),
+                { lo, hi: cuts[i + 1], nMax: 32, tMax: 4, sessions: 1, idleMs: 0 }));
+        const walk = async (past, ids, extra = {}) => {
+            const T = ids.length;
+            let pos = 0, hidden = null, side = null, out = null;
+            while (pos < DS_N) {
+                const idx = chain.findIndex((x) => x.holds(pos));
+                const x = chain[idx];
+                const eng = [x.holds(2) ? dsEngFor(T)[0] : null, x.holds(4) ? dsEngFor(T)[1] : null];
+                out = await x.run({ k: 'job', s: 'cv', pos, past, n: T, ids, opts: { temperature: 0 },
+                    ...extra, ...(side && { side: side.meta }) }, hidden, cuts[idx + 1], eng, side?.bytes ?? null);
+                side = out.side ?? null;
+                hidden = out.hidden ? fromF16(out.hidden) : null;
+                pos = out.at;
+            }
+            return out;
+        };
+        await walk(0, [1, 2, 3]);
+        const v = await walk(3, [5, 0, 9, 9], { drafts: [0, 9, 9] });
+        eq('d.ds a chain verify returns the head\'s tokens', v.tokens, [0, 0]);
+        const logLen = () => chain[0].logs.get('cv').get(3).len;
+        eq('d.ds the first peer\'s boundary log holds the verify\'s 4 rows', logLen(), 7);
+        const seeks = () => chain.map((x) => x.counts.seeks ?? 0);
+        const before = seeks();
+        const n = await walk(5, [0]);
+        ok('d.ds the job at past + kept crosses the chain', Number.isInteger(n.token));
+        eq('d.ds every peer rewound once on past alone', seeks().map((k, i) => k - before[i]), [1, 1, 1]);
+        eq('d.ds the boundary log now ends at the kept rows plus the new one', logLen(), 6);
+        eq('d.ds its side log was cut there too (L1\'s rows to 6)',
+            chain[0].logs.get('cv').get(3).sliceSide(0, 6).meta.owners, [{ o: 1, j0: 0, n: 6 }]);
+        for (const x of chain) x.destroy();
     }
 }
 

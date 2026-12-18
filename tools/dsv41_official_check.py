@@ -15,12 +15,15 @@ matmul, sparse_attn gathers by index with the sink in the denominator, and
 hc_split_sinkhorn is dsv41_ref's. The Engram row lookup is patched to stay
 f32 (the release casts the rows to bf16). Everything else is model.py as
 shipped. Its vision imports and sympy are stubbed (text only; no sympy here).
+With a DSpark config it also runs forward_spec along the oracle's walk
+(dspark_check: how it is called is documented there).
 """
 
 import importlib.util
 import json
 import math
 import os
+import re
 import sys
 import types
 
@@ -116,6 +119,11 @@ def model_args(ModelArgs, t, max_seq_len):
         engram_pad_id=t["engram_pad_token_id"],
         engram_compressed_vocab_size=t["engram_compressed_vocab_size"],
         vision_n_layers=0, dspark_block_size=t["dspark_block_size"],
+        dspark_noise_token_id=t["dspark_noise_token_id"],
+        dspark_target_layer_ids=tuple(t["dspark_target_layer_ids"]),
+        dspark_markov_rank=t["dspark_markov_rank"], dspark_n_routed_experts=t["dspark_n_routed_experts"],
+        dspark_n_activated_experts=t["dspark_num_experts_per_tok"],
+        temperature=0.0,      # greedy: forward_spec picks its drafts by argmax
     )
 
 
@@ -155,7 +163,9 @@ def main():
         elif ".experts." in name and sd[name].dtype == torch.int8:
             sd[name] = sd[name].view(torch.float4_e2m1fn_x2)
     missing, unexpected = model.load_state_dict(sd, strict=False, assign=True)
-    missing = [k for k in missing if not k.endswith(("cache", "state", "freqs_cis"))]
+    # the stages' embed/head are the model's own modules, loaded under their top-level names
+    missing = [k for k in missing if not k.endswith(("cache", "state", "freqs_cis"))
+               and not re.fullmatch(r"mtp\.\d+\.(embed|head)\.weight", k)]
     assert not missing and not unexpected, (missing, unexpected)
     for mod in model.modules():      # assign=True replaced the params `linear()` reads scales from
         if isinstance(mod, m.Linear) and mod.scale is not None:
@@ -177,7 +187,8 @@ def main():
         print(f"  {'ok  ' if good else 'FAIL'}  {name}: max rel err {err:.2e}")
 
     T = len(prompt)
-    _, logits, _ = model(torch.tensor([prompt]), 0)
+    _, logits, main_hidden = model(torch.tensor([prompt]), 0)
+    hiddens = [main_hidden]
     for L in range(t["num_hidden_layers"]):
         x, pre = outs[L]
         check(f"prefill block {L:02d}", x.flatten(1), torch.from_numpy(np.load(f"{oracle}/block_{L:02d}_out.npy")), 1e-4)
@@ -190,8 +201,9 @@ def main():
     agree = 0
     step_logits = [logits[0]]
     for i, tid in enumerate(gen[:-1]):
-        _, logits, _ = model(torch.tensor([[tid]]), T + i)
+        _, logits, main_hidden = model(torch.tensor([[tid]]), T + i)
         step_logits.append(logits[0])
+        hiddens.append(main_hidden)
     for i, lg in enumerate(step_logits):
         agree += int(lg.argmax()) == gen[i]
     print(f"  {'ok  ' if agree == len(gen) else 'FAIL'}  incremental decode argmax == oracle greedy: {agree}/{len(gen)}")
@@ -202,8 +214,90 @@ def main():
     ref = DeepseekV41Ref(cfg, Weights(ckpt), _token_map(tok))
     full_logits, _ = ref.forward(full[:-1])
     check("decode logits, every step vs re-prefill", torch.stack(step_logits), full_logits[T - 1:], 1e-4)
+    if t["dspark_block_size"]:
+        fails += dspark_check(model, torch.cat(hiddens, 1), full, T, oracle)
     print(f"{'FAILED' if fails else 'all agree'}")
     sys.exit(1 if fails else 0)
+
+
+def dspark_check(model, main_hidden, full, T, oracle):
+    """The release's forward_spec against the oracle's DSpark walk
+    (dspark.json / dspark_*.npy, from dsv41_ref.draft).
+
+    The release ships no speculative loop (generate.py never calls
+    forward_spec); its `__main__` shows the intended calls, mirrored here:
+      * forward_spec(ids, main_hidden[:, :P], 0) after prefill only seeds each
+        stage's window KV from main_x of rows 0..P-1 and returns None;
+      * after the main model's step at position i (one row, main_hidden of
+        row i, sampled output_ids = the token at i+1),
+        forward_spec(output_ids, main_hidden_i, i) writes row i into the rings
+        and drafts the block [output_ids, noise...] at positions i+1...
+    The oracle's step k drafts after rows 0..T+k-1 with full[T+k] as the
+    block's first token, i.e. the call at i = T+k-1. Step 0 (the prompt's own
+    draft, which generate-style use would skip) is reached by seeding T-1
+    rows and calling at i = T-1; the walk (steps 1..) by the plain flow:
+    seed all T prompt rows, then one call per decode step. main_hidden here is
+    the release's own (Transformer.forward's main_hiddens), not the oracle's."""
+    import torch
+    fails = 0
+    js = json.load(open(os.path.join(oracle, "dspark.json")))
+    want_logits = torch.from_numpy(np.load(os.path.join(oracle, "dspark_logits.npy")))
+    want_conf = torch.from_numpy(np.load(os.path.join(oracle, "dspark_confidence.npy")))
+    want_stages = torch.from_numpy(np.load(os.path.join(oracle, "dspark_stages.npy")))
+    want_mh = torch.from_numpy(np.load(os.path.join(oracle, "dspark_main_hidden.npy")))
+    steps = js["steps"]
+    assert full == js["full_ids"]
+
+    stage_outs = []
+    for s, layer in enumerate(model.mtp):
+        layer.register_forward_hook(lambda _m, _i, o, s=s: stage_outs.append((s, o[0][0].clone())))
+
+    def reset():
+        for layer in model.mtp:
+            layer.attn.window_kv_cache.zero_()
+
+    def spec(mh, token, rows, start_pos):
+        stage_outs.clear()
+        r = model.forward_spec(torch.tensor([token]), mh[:, rows], start_pos)
+        return r, torch.stack([x for _, x in stage_outs]) if r is not None else None
+
+    def walk(mh):
+        got = {}
+        reset()
+        assert spec(mh, full[T - 1], slice(0, T - 1), 0)[0] is None     # seed rows 0..T-2
+        got[0] = spec(mh, full[T], slice(T - 1, T), T - 1)
+        reset()
+        spec(mh, full[T], slice(0, T), 0)                                # seed the prompt's rows
+        for k in range(1, len(steps)):
+            i = T + k - 1
+            got[k] = spec(mh, full[i + 1], slice(i, i + 1), i)
+        return got
+
+    def rel(a, b):
+        return float((a - b).abs().max() / b.abs().max())
+
+    mh_err = float((main_hidden[0, :want_mh.shape[0]] - want_mh).abs().max())
+    print(f"  DSpark: release forward_spec vs dsv41_ref.draft, {len(steps)} steps, block {js['block_size']}")
+    check = lambda name, good, msg: print(f"  {'ok  ' if good else 'FAIL'}  {name}: {msg}") or (not good)
+    fails += check("dspark main_hidden (release decode vs oracle)", rel(main_hidden[0, :want_mh.shape[0]], want_mh) < 1e-4,
+                   f"max abs diff {mh_err:.2e}, rel {rel(main_hidden[0, :want_mh.shape[0]], want_mh):.2e}")
+    # (a) the drafter alone: the oracle's main_hidden rows fed to forward_spec;
+    # (b) end to end: the rows the release's own incremental decode produced.
+    for label, mh, tol in (("oracle rows", want_mh.unsqueeze(0), 1e-5), ("release rows", main_hidden, 1e-4)):
+        got = walk(mh)
+        ids_ok, worst, worst_rel = 0, {}, {}
+        for k, st in enumerate(steps):
+            (out_ids, logits, conf), stages = got[k]
+            ids_ok += out_ids[0].tolist() == [st["token"]] + st["draft_ids"]
+            for name, g, w in (("logits", logits[0], want_logits[k]), ("confidence", conf[0], want_conf[k]),
+                               ("stages", stages.flatten(2), want_stages[k])):
+                worst[name] = max(worst.get(name, 0.0), float((g - w).abs().max()))
+        for name, w in (("logits", want_logits), ("confidence", want_conf), ("stages", want_stages)):
+            r = worst[name] / float(w.abs().max())
+            fails += check(f"dspark {name} [{label}]", r < tol,
+                           f"max abs diff {worst[name]:.2e}, rel to max |want| {float(w.abs().max()):.1f}: {r:.2e}")
+        fails += check(f"dspark draft ids == oracle [{label}]", ids_ok == len(steps), f"{ids_ok}/{len(steps)}")
+    return fails
 
 
 def _token_map(tok):

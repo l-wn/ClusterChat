@@ -30,6 +30,16 @@ const TARGETS = {
     'tiny-qwen4-sig': { weights: '/weights/tiny-qwen4-sig-hf', oracle: '/oracle/tiny-qwen4-sig' },
     // Qwen4 MoE (transformers >= 5.26 qwen4_moe_text, sigmoid gate, PLE, n_pos = 1,048,576).
     'tiny-qwen4-moe': { weights: '/weights/tiny-qwen4-moe-hf', oracle: '/oracle/tiny-qwen4-moe' },
+    // DeepSeek V4.1 (tools/dump_tiny_dsv41_oracle.py): its own page
+    // (web/dev/verify-dsv41.js), the f32 conversion (FP8/FP4 widen exactly),
+    // and the release-format shards for its Engram rows. Exact tolerances.
+    'tiny-dsv41': { page: '/web/dev/dsv41.html', weights: '/weights/tiny-dsv41', hf: '/weights/.hf-tiny-dsv41',
+                    oracle: '/oracle/tiny-dsv41' },
+    // No q8 target: the tiny model's routing margins (3e-3, chosen so f32
+    // checks are sharp) are below q8's noise, so a q8 build routes some
+    // tokens elsewhere by design. web/dev/dsv41.html?bisect=<q8 dir> swaps
+    // layer 0's tensors for q8 one at a time: each moves it ~0.5%, none is
+    // broken (2026-12).
 };
 const only = process.argv[2];
 const names = only ? [only] : Object.keys(TARGETS);
@@ -47,12 +57,15 @@ for (const name of names) {
     const rows = [];
     const tol = t.tolscale ?? 50;
     const win = t.window ? `&window=${t.window}` : '';
-    const tab = await chrome.tab(
-        `http://127.0.0.1:${srv.port}/web/dev.html?weights=${t.weights}`
-            + `&stream=1&oracle=${t.oracle}&tolscale=${tol}${win}`,
+    const url = t.page
+        ? `http://127.0.0.1:${srv.port}${t.page}?weights=${t.weights}&hf=${t.hf}&oracle=${t.oracle}${t.tol ? `&tol=${t.tol}` : ''}`
+        : `http://127.0.0.1:${srv.port}/web/dev.html?weights=${t.weights}`
+            + `&stream=1&oracle=${t.oracle}&tolscale=${tol}${win}`;
+    const tab = await chrome.tab(url,
         { onConsole: (kind, text) => {
-            if (/^\s*(PASS|FAIL)/.test(text)) rows.push(text);
-            if (/all green|FAILURES above|cannot run on these kernels/.test(text)) done(text);
+            if (/^\s*(PASS|FAIL|ERROR)/.test(text)) rows.push(text);
+            else if (/^(drafter|draft cost|rollback cost|verify pass)/.test(text)) rows.push(`      ${text}`);
+            if (/all green|FAILURES above|cannot run on these kernels|^ERROR/.test(text)) done(text);
             if (kind === 'error' && !/favicon/.test(text)) { rows.push(`ERROR ${text}`); done(text); }
         } });
     const end = await Promise.race([fin,

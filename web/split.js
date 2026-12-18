@@ -17,8 +17,24 @@
 // rows a version-3 peer would mis-split, and jobs it would strip the ids
 // from before the PLE block could hash them. 5: attn_av_gqa uses a 16-way
 // cooperative reduction whose summation order differs from version 4, and
-// PLE checkpoints replay rc.pleRing on speculative rejection.
-export const PROTOCOL = 5;
+// PLE checkpoints replay rc.pleRing on speculative rejection. 6: DeepSeek
+// V4.1 (d.ds) job messages frame a binary side payload after the boundary
+// rows: upstream compressed-KV / indexer-K rows, candidate-block masks and
+// index top-k rows (model/dsv41-side.js). 7: pipelined speculation (S4b)
+// puts `epoch` (a frame of an older one is passed on uncomputed), `cpos` (the
+// settled watermark) and `fenced` on DeepSeek V4.1 job headers, keeps a
+// frame's ids to the head, which judges it by them, and hints its drafting
+// (`dnxt`, `dprev`); a version-6 peer would compute a fenced frame and strip
+// the ids the head needs (route.js pipeStep, stage.js #dsPrepare). 8: a job
+// header with `q8: W` frames its rows as q8 (int8 per 32 values plus an f16
+// scale per block, net.js quantQ8) instead of f16, opted into per request
+// (`wire: 'q8'`, DeepSeek V4.1 only); a DeepSeek side payload frames its
+// top-k rows as u16 when they fit (`side.topk16`, model/dsv41-side.js). 9:
+// either peer may offer a WebRTC link (roles alternate on open failure, either
+// side re-offers after a drop, and simultaneous offers resolve by polite/
+// impolite glare handling in net.js); a version-8 peer drops offers from a
+// higher id.
+export const PROTOCOL = 9;
 
 // --- The position line ---
 
@@ -201,9 +217,75 @@ export const kvQB = (d) => Math.min(32, d.head_dim);
 // int8 row followed by its scales.
 export const kvRowBytes = (d) => d.n_kv_heads * (d.head_dim + 4 * d.head_dim / kvQB(d));
 
-// Values in one boundary row crossing peers: the residual stream, or on an
-// hc checkpoint its hc.count parallel streams laid end to end.
-export const rowWidth = (d) => d.hidden * (d.hc?.count ?? 1);
+// Values in one boundary row crossing peers: the residual stream, on an hc
+// checkpoint its hc.count parallel streams laid end to end, or on DeepSeek
+// V4.1 its 4 streams plus the 24-float FFN mix row.
+export const rowWidth = (d) => (d.ds ? 4 * d.hidden + 24 : d.hidden * (d.hc?.count ?? 1));
+
+// Boundary rows on the wire (net.js pack). f16 by default. `q8` (opt-in per
+// request, DeepSeek V4.1 only): per row, values in blocks of Q8_BLOCK, each an
+// f16 scale plus one int8 per value; the message pads each part to 4 bytes.
+export const Q8_BLOCK = 32;
+export const ROW_WIRES = ['f16', 'q8'];
+export const wireRowBytes = (W, wire = 'f16') => (wire === 'q8' ? W + 2 * Math.ceil(W / Q8_BLOCK) : 2 * W);
+
+// The most side-payload bytes one DeepSeek V4.1 row carries across any block
+// boundary at a context of `ctx` tokens (model/dsv41-side.js): every upstream
+// owner's new compressed-KV and indexer-key rows (f16, 1/ratio per token), the
+// candidate mask's words, and the top-k (u16 while the compressed store has
+// under 2^16 rows, else i32). The prefill window is sized from it (route.js).
+export function dsSideRowBytes(d, ctx = DEFAULT_CTX) {
+    const ds = d.ds;
+    if (!ds) return 0;
+    const n = d.n_layer, k = ds.index.topk;
+    let worst = 0;
+    for (let b = 1; b < n; b++) {
+        let bytes = 0, maxComp = 0;
+        for (const o of ds.owners) {
+            if (o >= b || !ds.ownerOf.some((ow, L) => L >= b && ow === o)) continue;
+            bytes += ((d.head_dim + ds.index.dim) * 2) / ds.ratios[o];
+            maxComp = Math.max(maxComp, Math.ceil(ctx / ds.ratios[o]));
+        }
+        const src = ds.cand.source;
+        if (src >= 0 && src < b && ds.sources.some((L) => L >= b && L > src && ds.ownerOf[L] === ds.ownerOf[src])) {
+            bytes += Math.ceil(Math.floor(ctx / ds.ratios[src]) / (ds.cand.bs * 32)) * 4;
+        }
+        let topk = false;
+        for (let L = b; L < n; L++) if (ds.ratios[L]) { topk = ds.sourceOf[L] < b && ds.sourceOf[L] >= 0; break; }
+        if (topk) {
+            for (const r of ds.ratios) if (r) maxComp = Math.max(maxComp, Math.ceil(ctx / r));
+            bytes += k * (maxComp < 0xFFFF ? 2 : 4);
+        }
+        worst = Math.max(worst, bytes);
+    }
+    return Math.ceil(worst);
+}
+
+// Pure DeepSeek V4.1 cost dims (no WebGPU imports; matches dsv41.js dsDims).
+function dsCostDims(m) {
+    if (m.ds) return m.ds;
+    const x = m.dsv41;
+    if (!x) return undefined;
+    const n = m.n_layer;
+    const owners = x.kv_source_layers ?? [], sources = x.index_source_layers ?? [];
+    const last = (list, L) => list.filter((v) => v <= L).at(-1) ?? -1;
+    return {
+        qLora: x.q_lora_rank, oLora: x.o_lora_rank, oGroups: x.o_groups, window: x.window,
+        ratios: x.compress_ratios, compTheta: x.compress_rope_theta, yarn: x.yarn,
+        owners, sources,
+        ownerOf: Array.from({ length: n }, (_, L) => (x.compress_ratios?.[L] ? last(owners, L) : -1)),
+        sourceOf: Array.from({ length: n }, (_, L) => (x.compress_ratios?.[L] ? last(sources, L) : -1)),
+        index: { nh: x.index.n_heads, dim: x.index.head_dim, topk: x.index.topk },
+        cand: { source: x.candidate.source, topk: x.candidate.topk_blocks, bs: x.candidate.block_size },
+        hc: { iters: x.hc.sinkhorn_iters, eps: x.hc.eps },
+        routeScale: x.router.route_scale, swigluLimit: x.swiglu_limit,
+        engram: m.engram ? {
+            layers: m.engram.layers,
+            cols: (m.engram.max_ngram - 1) * m.engram.n_heads,
+            width: m.engram.head_dim,
+        } : null,
+    };
+}
 
 // Dimensions under both spellings: the manifest's (`n_head`, `n_kv_head`) and
 // loader.js's (`n_heads`, `n_kv_heads`). `bytes` is the size of one stored
@@ -259,6 +341,9 @@ export const costDims = (m) => ({
     // For endBytes(): the embedding and LM head tables.
     vocab:        m.vocab,
     tied_lm_head: m.tied_lm_head,
+    rot_dim:      m.rot_dim,
+    // DeepSeek V4.1 (dsv41.js): low-rank Q/O-LoRA, compressed MQA, MXFP4 experts.
+    ds:           dsCostDims(m),
     // Actual file sizes, when the manifest lists its tensors.
     stored: m.stored ?? storedBytes(m),
 });
@@ -291,6 +376,10 @@ export function storedBytes(m) {
     // separately so an offloading peer can subtract them (0 elsewhere).
     const experts = Array.from({ length: m.n_layer },
         (_, i) => m.experts?.[`block_${String(i).padStart(2, '0')}`]?.size ?? 0);
+    // DeepSeek V4.1's DSpark stages keep their routed experts in files of
+    // their own (manifest.experts['mtp.<s>']), part of the draft head's cost.
+    const mtpExperts = Object.entries(m.experts ?? {})
+        .filter(([k]) => /^mtp\.\d+$/.test(k)).reduce((n, [, e]) => n + (e.size ?? 0), 0);
     return {
         blocks,
         experts,
@@ -300,8 +389,10 @@ export function storedBytes(m) {
                      .reduce((n, t) => n + tensor('client.bin', t), 0),
         // 0, not undefined: a tied checkpoint has no lm_head.bin.
         lm_head: fileBytes(m, 'lm_head.bin') ?? 0,
-        // The MTP draft head's bundle, 0 without one.
-        mtp: m.mtp ? fileBytes(m, m.mtp.file) ?? 0 : 0,
+        // The MTP draft head's bundle, 0 without one (DSpark: with its
+        // stages' expert files, which `mtpExperts` counts alone).
+        mtp: m.mtp ? (fileBytes(m, m.mtp.file) ?? 0) + mtpExperts : 0,
+        mtpExperts,
     };
 }
 
@@ -324,7 +415,46 @@ export function storedBytes(m) {
 // A fallback: blockWeightBytes() prefers the file sizes from storedBytes()
 // when the manifest lists them. The embedding table is a position of its own
 // (endBytes()) and is not counted here.
+// DeepSeek V4.1's per-expert MXFP4 record size (4 KiB-aligned gate|up|down),
+// and fallback dense + routed block weight bytes when stored sizes are absent.
+export function dsExpertRecordBytes(d) {
+    const m = d.moe;
+    if (!m) return 0;
+    return Math.ceil(3 * m.inter * d.hidden * (0.5 + 1 / 32) / 4096) * 4096;
+}
+
+function dsFormulaResidentBytes(d, L) {
+    const ds = d.ds, D = d.hidden, H = d.n_heads, HD = d.head_dim, m = d.moe;
+    const isQ8 = (d.bytes ?? 4) < 2;
+    const lin = (out, inn) => (isQ8 ? out * inn + out * Math.ceil(inn / 64) * 4 : out * inn * (d.bytes ?? 4));
+    const f32 = (n) => n * 4;
+    let b = lin(ds.qLora, D) + lin(H * HD, ds.qLora) + lin(HD, D)
+        + lin(ds.oGroups * ds.oLora, (H * HD) / ds.oGroups) + lin(D, ds.oGroups * ds.oLora);
+    b += lin(m.sharedInter, D) * 2 + lin(D, m.sharedInter);
+    b += f32(2 * D + ds.qLora + HD + H);                     // norms + sinks
+    b += f32(m.nExp * D + m.nExp);                           // router + router_bias (always f32)
+    b += f32(2 * (24 * 4 * D + 24 + 3));                     // hc_attn_* + hc_ffn_* (always f32)
+    if (ds.owners.includes(L)) {
+        b += f32(HD * D) * (ds.ratios[L] > 1 ? 2 : 1) + f32(HD);
+        b += f32(ds.index.dim * HD + ds.index.dim);
+    }
+    if (ds.sources.includes(L)) {
+        b += lin(ds.index.nh * ds.index.dim, ds.qLora) + f32(ds.index.nh * D);
+    }
+    if (ds.engram?.layers.includes(L)) {
+        b += lin(5 * D, ds.engram.cols * ds.engram.width) + f32(2 * 4 * D);
+    }
+    return b;
+}
+
 function formulaWeightBytes(d, kind, index = null) {
+    if (d.ds) {
+        const ex = expertFileBytes(d, index);
+        if (index != null) return dsFormulaResidentBytes(d, index) + ex;
+        let sum = 0;
+        for (let i = 0; i < d.n_layer; i++) sum += dsFormulaResidentBytes(d, i);
+        return sum / d.n_layer + ex;
+    }
     const H = d.hidden, kv = d.n_kv_heads * d.head_dim, qDim = d.n_heads * d.head_dim;
     const ffn = ffnWeights(d, index);
     const hybrid = new Set(d.layer_types ?? []).size > 1;
@@ -427,6 +557,13 @@ export function qsaStateBytes(d, nMax = DEFAULT_CTX) {
 // verify row goes through the batched GEMV and gets plain decoding's bits.
 export const SPEC_COLS = 8;
 
+// DeepSeek V4.1's rollback depth W (stage.js #dsSeek): how far below a
+// session's frontier a job may start. The window rings get max(tMax, W) slots
+// past the window and each ratio > 1 compressor a checkpoint ring of W + ratio
+// raw rows, so every rewind of at most W rows finds its state intact.
+// Pipelined speculation keeps at most W frames in flight (route.js, S4b).
+export const DS_SPEC_DEPTH = 16;
+
 // One linear_attention block's replay data for one speculating session
 // (model.js makeReplayLayer): the recurrent state and conv rings as they were
 // before a verify job, and that job's per-token inputs, enough to re-run its
@@ -436,6 +573,49 @@ export function replayLayerBytes(d, cols = SPEC_COLS, ple = false) {
     const { nV, keyDim, valueDim } = d.linear;
     const base = recurrentStateBytes(d) + cols * (keyDim * 2 + valueDim + nV * 2) * 4;
     return ple && d.ple ? base + pleRingBytes(d) + cols * rowWidth(d) * 4 : base;
+}
+
+// DeepSeek V4.1's unpaged per-session cache bytes (dsv41.js makeDsCache):
+// window rings ((window + max(tMax, spec)) * head_dim) for every held layer,
+// plus one compressed-KV + indexer-K store (+ ratio > 1 carry and its rollback
+// checkpoints) per owner held or read by a consumer in [lo, hi). Stores are f16 on shader-f16 devices (CLI/Dawn),
+// f32 otherwise.
+export function dsRangeStateBytes(d, lo = 0, hi = d.n_layer,
+                                  { nMax = DEFAULT_CTX, tMax = PAGE_TOKENS, f16 = true, spec = DS_SPEC_DEPTH } = {}) {
+    const ds = d.ds;
+    if (!ds || hi <= lo) return 0;
+    const elem = f16 ? 2 : 4, HD = d.head_dim, ring = ds.window + Math.max(tMax, spec);
+    let bytes = (hi - lo) * Math.max(16, ring * HD * elem);
+    const owners = new Set();
+    for (let L = lo; L < hi; L++) {
+        if (ds.owners.includes(L)) owners.add(L);
+        if (ds.ownerOf[L] >= 0) owners.add(ds.ownerOf[L]);
+    }
+    for (const o of owners) {
+        const cap = Math.ceil(nMax / ds.ratios[o]);
+        bytes += Math.max(16, cap * HD * elem) + Math.max(16, cap * ds.index.dim * elem);
+        if (ds.ratios[o] > 1) bytes += 2 * Math.max(16, ds.ratios[o] * HD * 4) + dsCkptBytes(d, o, spec);
+    }
+    return bytes;
+}
+
+// A ratio > 1 owner's rollback checkpoints (dsv41.js makeDsCache): the raw
+// kv and gate rows of the last spec + ratio positions, f32.
+export const dsCkptBytes = (d, o, spec = DS_SPEC_DEPTH) =>
+    (spec > 0 && d.ds.ratios[o] > 1 ? 2 * Math.max(16, (spec + d.ds.ratios[o]) * d.head_dim * 4) : 0);
+
+export function dsBlockStateBytes(d, index,
+                                  { nMax = DEFAULT_CTX, tMax = PAGE_TOKENS, f16 = true, spec = DS_SPEC_DEPTH } = {}) {
+    const ds = d.ds;
+    if (!ds) return 0;
+    const elem = f16 ? 2 : 4, HD = d.head_dim, ring = ds.window + Math.max(tMax, spec);
+    let bytes = Math.max(16, ring * HD * elem);
+    if (ds.owners.includes(index)) {
+        const cap = Math.ceil(nMax / ds.ratios[index]);
+        bytes += Math.max(16, cap * HD * elem) + Math.max(16, cap * ds.index.dim * elem);
+        if (ds.ratios[index] > 1) bytes += 2 * Math.max(16, ds.ratios[index] * HD * 4) + dsCkptBytes(d, index, spec);
+    }
+    return bytes;
 }
 
 // Everything one held block costs on the GPU: its weights, plus its share of
@@ -448,7 +628,14 @@ export function replayLayerBytes(d, cols = SPEC_COLS, ple = false) {
 // default, as the Runner does, and `snaps` shared prefix snapshots (one
 // recurrent state per block per snapshot, SNAP_SLOTS by default).
 export function blockBytes(d, { nMax = DEFAULT_CTX, slots = SLOTS, sessions = SESSIONS, spec = slots,
-                                snaps = SNAP_SLOTS, kind, index } = {}) {
+                                snaps = SNAP_SLOTS, kind, index, f16 = true } = {}) {
+    if (d.ds) {
+        const weights = blockWeightBytes(d, { index, kind });
+        const state = index != null
+            ? dsBlockStateBytes(d, index, { nMax, f16 }) * sessions
+            : (dsRangeStateBytes(d, 0, d.n_layer, { nMax, f16 }) * sessions) / d.n_layer;
+        return weights + state;
+    }
     if (index != null) kind = d.layer_types?.[index] ?? 'full_attention';
     // Per-kind state: a KV share of the pool, a recurrent state (+ replay
     // slots) per frame, or — indexed_attention — KV plus the indexer state
@@ -486,7 +673,7 @@ export function expertFileBytes(d, index = null) {
     }
     const m = d.moe;
     if (!m) return 0;
-    const per = m.nExp * 3 * m.inter * d.hidden * (d.bytes ?? 4);
+    const per = d.ds ? m.nExp * dsExpertRecordBytes(d) : m.nExp * 3 * m.inter * d.hidden * (d.bytes ?? 4);
     if (index != null) return (m.layers?.has(index) ?? true) ? per : 0;
     return per * (m.layers?.size ?? d.n_layer) / d.n_layer;
 }
@@ -541,9 +728,39 @@ export function expertsTotalBytes(d) {
 
 // What holding the MTP draft head costs, apart from its scratch: its file,
 // and its layer's K and V laid out as one more KV pool layer.
-export function mtpBytes(d, { nMax = DEFAULT_CTX, slots = SLOTS } = {}) {
+//
+// DeepSeek V4.1's DSpark drafter (held by the head peer): mtp.bin and its
+// stages' expert files, plus each stage's window ring per session (its
+// stages are window-only). `offload`: the stages' routed experts live in the
+// expert store, priced as K slots per stage, as an offloaded block's are.
+//
+// `wte`: also the drafter's own copy of the embedding table (it embeds its
+// block), which the head peer loads when it does not hold position 0. Chosen
+// over a per-draft row gather: ~660 MiB at q8 on the release, about 9% of
+// the drafter, and no round trip per draft.
+export function mtpBytes(d, { nMax = DEFAULT_CTX, slots = SLOTS, sessions = SESSIONS, offload = false,
+                              f16 = true, wte = false } = {}) {
     if (!d.mtp) return 0;
+    if (d.mtp.dspark && d.ds) {
+        const x = d.mtp.dspark, stages = x.stages, nExp = x.nExp ?? x.n_routed_experts, K = x.K ?? x.top_k;
+        const ex = d.stored?.mtpExperts ?? 0;
+        const weights = (d.stored?.mtp ?? 0) - (offload ? ex - stages * K * (ex / (stages * nExp)) : 0);
+        const ring = d.ds.window + PAGE_TOKENS;
+        const table = wte ? (d.stored?.wte ?? (d.vocab ?? 0) * d.hidden * (d.bytes ?? 4)) : 0;
+        return weights + table + stages * Math.max(16, ring * d.head_dim * (f16 ? 2 : 4)) * sessions;
+    }
     return (d.stored?.mtp ?? 0) + kvRowBytes(d) * nMax * 2 * slots;
+}
+
+// DeepSeek V4.1's DSpark placement rule: the positions one peer must hold
+// for the drafter, [first target block's position, the end). That peer runs
+// the target layers (main_hidden) and the head (the sampled token) in one
+// pass. Null without a drafter.
+export function dsparkSpan(d) {
+    const p = d.mtp?.dspark;
+    if (!d.ds || !p) return null;
+    const t = p.targets ?? p.target_layers;
+    return [Math.min(...t) + 1, positions(d.n_layer)];
 }
 
 // What a whole model costs at a context window, summed over every position
@@ -584,7 +801,7 @@ export function positionBytes(manifest, { nMax, sessions, snaps, offload = false
         ? offloadBlockBytes(d, { ...opts, index: i }) + cachePer : blockBytes(d, { ...opts, index: i }));
     return [endBytes(d, 'embed'),
         ...Array.from({ length: d.n_layer }, (_, i) => block(i)),
-        endBytes(d, 'head') + mtpBytes(d, opts)];
+        endBytes(d, 'head') + mtpBytes(d, { ...opts, offload: !!cachePer, wte: true })];
 }
 
 // Bytes of the positions nobody ready holds (coverage()'s holes), or 0 when

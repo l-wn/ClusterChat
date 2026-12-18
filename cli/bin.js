@@ -19,7 +19,8 @@ import { spawn } from 'node:child_process';
 import { existsSync, readFileSync as readText, writeFileSync as writeText } from 'node:fs';
 import { probeGpu } from './gpu.js';
 import { readGpus, pickGpu, suggestBytes, gb, size } from './vram.js';
-import { makeLender } from './lend.js';
+import { makeLender, parseAt, hostRam, ramPledgeError, expertOptions } from './lend.js';
+import { DAWN_UPLOAD_COST } from './gpu.js';
 import { statusLine, panel, connectSection, requestsHeader, footer, LIGHT_MS } from './screen.js';
 import { savedChoice, saveChoice, ensureBridgeToken, saveBridgeToken, readBridgeToken, clearBridgeToken } from './config.js';
 import { positionBytes, coverage, holding } from '../web/split.js';
@@ -52,6 +53,12 @@ connect options
   --no-lend        don't lend, and don't ask
   --no-bridge      don't serve your coding agents (a machine that only lends)
   --direct         GPU-to-GPU links skip the relay (other GPUs then see your address)
+  --no-relay       --direct, and never fall back to the TURN relay on a link to
+                   another direct GPU: it connects directly or not at all
+  --pipelined      DeepSeek-V4.1: stream each speculative draft block as one-row
+                   frames, several in flight around the ring (experimental)
+  --wire q8        DeepSeek-V4.1: rows between peers as q8, about half of f16's
+                   bytes per hop, not bit-exact (default f16)
   --port <n>       the bridge's local port (${PORT})
   --host <addr>    the bridge's local address (${HOST})
   --token <str>    bearer token for the bridge (default $CLUSTERCHAT_TOKEN, else per-user token)
@@ -59,6 +66,25 @@ connect options
   --ple <path>     read a PLE model's ple.bin from this local file instead of
                    HTTP ranges from the weights URL (an optimization: the
                    default works everywhere)
+  --engram <dir|http|ram>
+                   read DeepSeek-V4.1 Engram tables from a local shard directory,
+                   live HTTP ranges, or a copy of each held layer's table in this
+                   process's memory (~95 GB each) (default: cache held layers on disk)
+  --experts ram|disk|auto
+                   MoE: where this machine keeps the experts its GPU does not
+                   hold, over what the invite link says. ram: all of its slice's
+                   experts in RAM, copied to the GPU on a miss (needs the RAM;
+                   without --ram it lends what is free, less a margin). disk:
+                   read from the model cache on a miss, through the OS file
+                   cache. auto: ram when the slice fits --ram, else disk
+  --ram <GiB>      MoE: RAM to lend to experts. With auto (what links ask for)
+                   the experts go to RAM when this machine's slice fits it
+                   (counted at ${DAWN_UPLOAD_COST}x); with disk it buys a cache. Refused when
+                   larger than this machine, or its container limit, has free.
+                   Default: ~1 GiB, which leaves auto on disk
+  --at <lo>-<hi>   hold exactly positions lo to hi-1 (0 is the embedding, block i
+                   is i+1, the head is the last), like the page's ?at=. Fixes the
+                   holding: no growth, and nothing else is placed here by the server
 
 while connected: l lend · s stop lending · ←/→ amount · c copy the Claude Code command · q leave
 `;
@@ -92,7 +118,7 @@ function parseArgs(argv) {
         const a = argv[i];
         if (a === '-h' || a === '--help') args.help = true;
         else if (a === '-v' || a === '--version') args.version = true;
-        else if (/^--(port|host|server|ple|token)$/.test(a)) {
+        else if (/^--(port|host|server|ple|engram|token|at)$/.test(a)) {
             if (argv[i + 1] == null) throw new Error(`${a} needs a value`);
             args[a.slice(2)] = argv[++i];
         } else if (a === '--lend') {
@@ -103,6 +129,22 @@ function parseArgs(argv) {
         } else if (a === '--no-lend') args.noLend = true;
         else if (a === '--no-bridge') args.bridge = false;
         else if (a === '--direct') args.direct = true;
+        else if (a === '--no-relay') { args.direct = true; args.noRelay = true; }
+        else if (a === '--pipelined') args.pipelined = true;
+        else if (a === '--wire') {
+            const v = argv[++i];
+            if (v !== 'q8' && v !== 'f16') throw new Error('--wire takes q8 or f16');
+            args.wire = v;
+        }
+        else if (a === '--experts') {
+            const v = argv[++i];
+            if (!['ram', 'disk', 'auto'].includes(v)) throw new Error('--experts takes ram, disk or auto');
+            args.experts = v;
+        } else if (a === '--ram') {
+            const v = argv[++i];
+            if (!(Number(v) > 0) || !/^\d+(\.\d+)?$/.test(v ?? '')) throw new Error(`--ram ${v ?? ''}: say how many GiB, e.g. --ram 48`);
+            args.ram = Number(v);
+        }
         else if (a === '--write') args.write = true;
         else if (a.startsWith('--')) throw new Error(`unknown option ${a}`);
         else args._.push(a);
@@ -111,6 +153,11 @@ function parseArgs(argv) {
         throw new Error(`--port "${args.port}" is not a port`);
     }
     if (args.token != null && !args.token.trim()) throw new Error('--token must not be empty');
+    if (args.at != null) args.at = parseAt(args.at);
+    if (args.at && args.noLend) throw new Error('--at places what this machine lends. It does nothing with --no-lend.');
+    if (args.noLend && (args.experts || args.ram != null)) {
+        throw new Error(`${args.experts ? '--experts' : '--ram'} is about the experts this machine lends. It does nothing with --no-lend.`);
+    }
     if (args.noLend && args.lend) throw new Error('--lend and --no-lend say opposite things. Pick one.');
     if (args.noLend && args.bridge === false) throw new Error('with --no-lend and --no-bridge there is nothing left to do');
     if (args.lend && args.lend !== 'max' && args.lend !== 'suggested' && !(Number(args.lend) >= 1)) {
@@ -179,6 +226,13 @@ async function connect(args) {
     // first adapter is requested, which would break the pinned lines.
     const g = args.noLend ? null : await findGpu();
     const canLend = !!g && !g.error;
+    // --ram is a pledge of real memory: refuse one this machine (or its
+    // container's limit) cannot give, before anything is downloaded.
+    const ram = args.ram != null || args.experts === 'ram' ? hostRam() : null;
+    if (args.ram != null) {
+        const err = ramPledgeError(args.ram * GB, ram);
+        if (err) throw new Error(err);
+    }
     limit = limitFrom(args.lend ?? saved?.gb ?? 'suggested', g);
 
     ui.banner(VERSION, 'your own AI, on your own computers');
@@ -217,7 +271,8 @@ async function connect(args) {
         let s = step(`joining ${where}`), joined = null;
         const gpuText = () => `${joined.gpus} GPU${joined.gpus === 1 ? '' : 's'} serving`;
         const j = await join(target, { client: `clusterchat/${VERSION}`, gpu: canLend ? g.gpu : null,
-            relayOnly: !args.direct, onEvent, ple: args.ple ?? null, bridge, on: (what, d) => {
+            relayOnly: !args.direct, noRelay: !!args.noRelay, onEvent, ple: args.ple ?? null, engram: args.engram ?? null,
+            bridge, on: (what, d) => {
                 if (what === 'joined') {
                     joined = d;
                     s.done('joined', `${where} ${c.dim('·')} ${d.room}`);
@@ -231,13 +286,26 @@ async function connect(args) {
                 else if (what === 'unlinked') s.warn('linked', 'no link to the GPUs yet. Requests are refused until there is one.');
             } }).catch((err) => { s.fail('joined', err.message); throw Object.assign(err, { shown: true }); });
         const preset = j.template ? samplingDefaults(j.template.format, false) : null;
-        const clusterSampling = preset ? { ...SAMPLING, ...preset } : SAMPLING;
+        const clusterSampling = { ...(preset ? { ...SAMPLING, ...preset } : SAMPLING),
+                                  ...(args.pipelined && { pipelined: true }),
+                                  ...(args.wire === 'q8' && { wire: 'q8' }) };
         session = { ...j, cluster: bridge ? makeCluster({ engine: j.engine, template: j.template, info: j.info,
                                                           sampling: clusterSampling, onPrepare: promptDump() }) : null };
+        // --experts / --ram over the link's experts; said once, on the first join.
+        const ex = expertOptions(j.experts, { mode: args.experts ?? null,
+            ramBytes: args.ram != null ? args.ram * GB : null, availBytes: ram?.avail ?? null,
+            uploadCost: DAWN_UPLOAD_COST });
+        session.experts = ex.experts;
+        const m = j.engine.manifest;
+        const moe = !!(m?.experts || m?.moe_num_experts || m?.n_routed_experts || j.engine.dims?.moe);
+        if (first && ex.text && canLend) {
+            if (!moe) ui.line('!', 'experts', `${args.experts ? '--experts' : '--ram'} does nothing: ${m?.model ?? 'this model'} has no experts`);
+            else ui.line(ex.experts === j.experts ? '!' : '✓', 'experts', ex.text);
+        }
         lender = makeLender(j.engine, { log: gpuLog, downloads, onLit: () => ui.wake(LIGHT_MS + 200),
-                                        experts: j.experts });
+                                        experts: ex.experts, at: args.at ?? null });
         const net = j.engine.net;
-        const offload = !!j.experts && j.experts.mode !== 'resident';
+        const offload = !!ex.experts && ex.experts.mode !== 'resident';
         posBytes = positionBytes(j.engine.manifest, { nMax: j.engine.ctxMax, sessions: net.sessions,
                                                       snaps: net.snaps, offload });
     }

@@ -54,6 +54,9 @@
 //     stamp discipline below).
 
 import { makeStorage, makeQ8Storage, makeUpload, q8Of } from './kernels.js';
+import { makeMxfp4Storage, mxfp4Of } from './kernels-dsv41.js';
+
+const scalesOf = (buf) => (q8Of(buf) ?? mxfp4Of(buf))?.scales ?? null;
 
 // The three parts of one expert, in the order convert_hf.py writes their
 // slices into a record.
@@ -67,7 +70,16 @@ const PARTS = ['gate', 'up', 'down'];
 // browsers and OSes are unmeasured, so this rounds up. Every RAM pledge is
 // charged at this rate; nothing in a page can see memory pressure coming
 // (no browser exposes it), so the pledge is the only guard there is.
-export const UPLOAD_COST = 2.5;
+//
+// That is the browser's figure. The command line runs Dawn in its own process
+// (cli/gpu.js), with no renderer and no GPU process to copy into, so it sets
+// its own measured cost with setUploadCost() before anything is sized. A live
+// binding: every reader sees the value in force.
+export let UPLOAD_COST = 2.5;
+export function setUploadCost(cost) {
+    if (!(cost >= 1)) throw new Error(`upload cost ${cost}: at least 1 real byte per byte`);
+    UPLOAD_COST = cost;
+}
 
 // A disk read lives twice before it lands: the worker's transferred buffer in
 // the page, and Chrome's writeBuffer staging in the GPU process.
@@ -83,10 +95,13 @@ export function recordGeom(desc) {
     let gpu = 0;
     for (const sl of desc.slices) {
         const q8 = sl.dtype === 'q8';
-        if (q8 && (sl.scales_offset == null || !sl.group))
-            throw new Error(`${desc.file}:${sl.name} is q8 but carries no scales/group`);
+        const mxfp4 = sl.dtype === 'mxfp4';
+        if ((q8 || mxfp4) && (sl.scales_offset == null || !sl.group))
+            throw new Error(`${desc.file}:${sl.name} is ${sl.dtype} but carries no scales/group`);
+        if (mxfp4 && (sl.group !== 32 || !(sl.scales_size > 0)))
+            throw new Error(`${desc.file}:${sl.name} is mxfp4 with invalid scales/group`);
         slices[sl.name] = {
-            offset: sl.offset, size: sl.size, q8, group: sl.group ?? 0,
+            offset: sl.offset, size: sl.size, q8, mxfp4, group: sl.group ?? 0,
             scalesOff: sl.scales_offset ?? 0, scalesSize: sl.scales_size ?? 0,
         };
         gpu += sl.size + (sl.scales_size ?? 0);
@@ -131,11 +146,12 @@ class LayerPool {
     }
 }
 
-// An empty table of `n` experts for one slice: q8 data + scales (which the
-// kernels find through q8Of) or a plain f32 buffer.
+// An empty table of `n` experts for one slice: q8 or mxfp4 data + scales
+// (which the kernels find through q8Of / mxfp4Of), or a plain f32 buffer.
 function sliceTable(device, sl, n) {
-    return sl.q8 ? makeQ8Storage(device, n * sl.size, n * sl.scalesSize, sl.group)
-                 : makeStorage(device, n * sl.size);
+    if (sl.q8) return makeQ8Storage(device, n * sl.size, n * sl.scalesSize, sl.group);
+    if (sl.mxfp4) return makeMxfp4Storage(device, n * sl.size, n * sl.scalesSize);
+    return makeStorage(device, n * sl.size);
 }
 
 // The RAM an offloading peer lends to experts when the page sets nothing: a
@@ -248,7 +264,7 @@ class ExpertStore {
         const g = this.g, total = g.recBytes * this.nExp;
         if ((this.parkedBytes + total) * UPLOAD_COST > this.ramBytes) {
             throw new Error(`parking layer ${layer}'s experts (${(total / 2 ** 30).toFixed(2)} GiB, `
-                + `~${(total * UPLOAD_COST / 2 ** 30).toFixed(2)} GiB of real RAM in the browser) `
+                + `~${(total * UPLOAD_COST / 2 ** 30).toFixed(2)} GiB of real RAM at ${UPLOAD_COST}x) `
                 + `would take over the ${(this.ramBytes / 2 ** 30).toFixed(2)} GiB of RAM this `
                 + `peer lends to experts`);
         }
@@ -352,23 +368,38 @@ class ExpertStore {
             return this;
         }
         const g = this.g, nLayers = this.layers.size;
-        const regionBytes = region && region !== 'shared' ? g.perExpert * this.nExp : 0;
+        const isFp4 = Boolean(g.slices.gate.mxfp4);
+        const maxBuf = this.device.limits?.maxBufferSize ?? Infinity;
+        const maxStor = this.device.limits?.maxStorageBufferBindingSize ?? Infinity;
+        // MXFP4 nibble tables bind as up to two storage ranges in moeMv (up to
+        // 2 * maxStorageBufferBindingSize, capped by maxBufferSize).
+        const maxDataBind = Math.min(maxBuf, isFp4 ? 2 * maxStor : maxStor);
+        const maxScaleBind = Math.min(maxBuf, maxStor);
+        const maxDataSlice = Math.max(...PARTS.map((p) => g.slices[p].size));
+        const maxScaleSlice = Math.max(...PARTS.map((p) => g.slices[p].scalesSize));
+        const maxSlotsPerBuf = Math.min(
+            Number.isFinite(maxDataBind) && maxDataSlice > 0 ? Math.floor(maxDataBind / maxDataSlice) : Infinity,
+            Number.isFinite(maxScaleBind) && maxScaleSlice > 0 ? Math.floor(maxScaleBind / maxScaleSlice) : Infinity,
+        );
+        const plainRegion = Boolean(region && region !== 'shared' && this.nExp <= maxSlotsPerBuf);
+        const regionBytes = plainRegion ? g.perExpert * this.nExp : 0;
         const selBytes = this.rows * (this.d.moe?.K ?? K) * 4;
         // Split what is left across the offloaded layers evenly: measurement found
         // per-layer partitions within 0.6pt of a global LRU on real traces,
         // and equal partitions keep the slot math simple.
         const free = this.vramBytes - regionBytes - selBytes;
-        const plainP = Math.min(this.nExp, Math.floor(free / nLayers / g.perExpert));
+        const plainP = Math.min(this.nExp, maxSlotsPerBuf,
+            Math.floor(free / nLayers / g.perExpert));
         // The shared layout pays no separate region, but a slot id must reach
         // every layer's range AND the region needs nExp slots somewhere in
         // the set: P * nLayers >= nExp (geometry equality is construction).
-        const sharedP = Math.min(this.nExp,
+        const sharedP = Math.min(this.nExp, Math.floor(maxSlotsPerBuf / nLayers),
             Math.floor((this.vramBytes - selBytes) / nLayers / g.perExpert));
         const sharedFits = sharedP >= K && sharedP * nLayers >= this.nExp;
         if (region === 'shared' && !sharedFits) {
             throw new Error(`a shared expert region needs max(K, nExp/nLayers) slots per `
-                + `layer; the budget leaves ${sharedP} (${nLayers} layers, `
-                + `${this.nExp} experts, K=${K})`);
+                + `layer within WebGPU binding limits; the budget/limits leave ${sharedP} `
+                + `(${nLayers} layers, ${this.nExp} experts, K=${K})`);
         }
         const useShared = region === 'shared' || (region && plainP < K && sharedFits);
         if (!useShared && plainP < K) {
@@ -388,7 +419,7 @@ class ExpertStore {
                 for (const layer of this.layers) {
                     this.pool.set(layer, new LayerPool(this.device, g, this.P));
                 }
-                if (region) {
+                if (plainRegion) {
                     this.region = { layer: -1, ids: null };
                     for (const part of PARTS) {
                         this.region[part] = sliceTable(this.device, g.slices[part], this.nExp);
@@ -752,7 +783,7 @@ class ExpertStore {
     // One slice of a record into a destination table: a GPU copy from a
     // record-shaped source, or a writeBuffer of staged bytes.
     _landSlice(enc, src, sl, dst, dOff, sOff) {
-        const ds = sl.q8 ? q8Of(dst).scales : null;
+        const ds = scalesOf(dst);
         if (src.buf) {
             enc.copyBufferToBuffer(src.buf, src.base + sl.offset, dst, dOff, sl.size);
             if (ds) enc.copyBufferToBuffer(src.buf, src.base + sl.scalesOff, ds, sOff, sl.scalesSize);
@@ -813,9 +844,10 @@ class ExpertStore {
         this._regionWrites([e]);
         for (const part of PARTS) {
             const sl = this.g.slices[part], dst = this.region[part];
+            const ds = scalesOf(dst);
             this.device.queue.writeBuffer(dst, e * sl.size,
                 bytes.subarray(sl.offset, sl.offset + sl.size));
-            if (sl.q8) this.device.queue.writeBuffer(q8Of(dst).scales, e * sl.scalesSize,
+            if (ds) this.device.queue.writeBuffer(ds, e * sl.scalesSize,
                 bytes.subarray(sl.scalesOff, sl.scalesOff + sl.scalesSize));
         }
     }
@@ -831,11 +863,11 @@ class ExpertStore {
     destroy() {
         for (const p of this.pool.values()) {
             if (p.owns === false) continue;   // shared layout: the region block below owns them
-            for (const part of PARTS) { q8Of(p[part])?.scales.destroy(); p[part].destroy?.(); }
+            for (const part of PARTS) { scalesOf(p[part])?.destroy(); p[part].destroy?.(); }
         }
         for (const segs of this.parked.values()) for (const s of segs) s.buf.destroy();
         if (this.region) for (const part of PARTS) {
-            q8Of(this.region[part])?.scales.destroy();
+            scalesOf(this.region[part])?.destroy();
             this.region[part].destroy();
         }
         this.selSlots?.destroy();

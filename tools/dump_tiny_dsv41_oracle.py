@@ -11,7 +11,11 @@ r=2 group and an r=1 group serving 5..9); index sources 2, 5, 7, 9 (3, 4, 6, 8
 reuse a source's top-k); layer 5 is the candidate source that masks 7 and 9;
 Engram at 1 (a window-only layer) and 4 (a consumer of owner 2); a window of 8
 and index_topk 4, so the 24-token prompt runs past both; mHC with 4 streams;
-16 experts top-3 with the selection bias and a shared expert.
+16 experts top-3 with the selection bias and a shared expert. The DSpark
+drafter (mtp.0-2, release naming and dtypes, own shards after head/norm as
+the release has them): block 3, targets 7-9, 8 experts top-2, Markov rank 32,
+noise id 258; drawn from its own generator (--mtp-seed) after the backbone,
+so the backbone and its oracle files are unchanged by it.
 
 Weights are written as the release stores them: FP8 e4m3 dense with an e8m0
 scale per 32x32 block, packed e2m1 experts with an e8m0 scale per 32, fp8
@@ -27,7 +31,9 @@ Outputs:
                               layer), compressed_NN (owner latents after RoPE),
                               final_norm, logits, next_token, decode_greedy,
                               tokenizer_cases, engram_ids.json (hash vectors),
-                              select.json (top-k sets, candidates, experts)
+                              select.json (top-k sets, candidates, experts),
+                              dspark.json + dspark_*.npy (dump_dspark: the
+                              drafts along the greedy walk, dsv41_ref.draft)
 
 Routing, top-k and candidate selection are discontinuities, so seeds are tried
 until every boundary clears a margin (see MIN_* below).
@@ -58,6 +64,11 @@ REAL_CONFIG = "docs/dsv41-config.json"
 MIN_ROUTE = 3e-3
 MIN_INDEX = 5e-3
 MIN_CAND = 5e-3
+# the draft's argmax over the vocab (after the Markov bias)
+MIN_DRAFT = 1e-2
+MTP_STAGES = 3
+MARKOV_PULL = 8.0   # a walk bigram's logit bias, against the stages' head logits
+MTP_SEED = 2   # the first DSpark seed (searching from 1) that clears every margin
 
 
 def tiny_config(vocab, cvocab, bos, eos):
@@ -73,7 +84,8 @@ def tiny_config(vocab, cvocab, bos, eos):
         rope_scaling={"rope_type": "yarn", "factor": 4, "beta_fast": 32, "beta_slow": 1,
                       "original_max_position_embeddings": 32},
         n_routed_experts=16, n_shared_experts=1, num_experts_per_tok=3, routed_scaling_factor=1.5,
-        sliding_window=8, compress_ratios=[0, 0, 2, 2, 2, 1, 1, 1, 1, 1],
+        # one ratio per layer, DSpark stages included (all 0: window only), as the release lists them
+        sliding_window=8, compress_ratios=[0, 0, 2, 2, 2, 1, 1, 1, 1, 1] + [0] * MTP_STAGES,
         kv_source_layer_ids=[2, 5], index_source_layer_ids=[2, 5, 7, 9],
         # 8 index heads, not 2: an entry whose every relu'd head dot is 0
         # scores exactly 0, and ties at 0 break in an order no engine can
@@ -83,8 +95,12 @@ def tiny_config(vocab, cvocab, bos, eos):
         engram_layer_ids=[1, 4], engram_max_ngram_size=3, engram_vocab_size=1000,
         engram_n_heads=2, engram_head_dim=64, engram_pad_token_id=2,
         engram_compressed_vocab_size=cvocab,
-        num_nextn_predict_layers=0, dspark_block_size=0, dspark_target_layer_ids=[],
-        dspark_n_routed_experts=0, dspark_num_experts_per_tok=0,
+        # DSpark: the release's 3 stages, a block of 3, its last 3 blocks as
+        # targets, its own (smaller) expert count. The noise id is the
+        # tokenizer's unused <|endoftext|>, as the release's is a reserved token.
+        num_nextn_predict_layers=MTP_STAGES, dspark_block_size=3, dspark_noise_token_id=vocab - 1,
+        dspark_target_layer_ids=[NL - 3, NL - 2, NL - 1], dspark_markov_rank=32,
+        dspark_n_routed_experts=8, dspark_num_experts_per_tok=2,
     )
     primes = engram_primes(t)
     t["engram_num_embeddings"] = [sum(p for sizes in per_n for p in sizes) for per_n in primes]
@@ -177,7 +193,72 @@ def make_weights(cfg, seed):
     return w
 
 
-FP8_DENSE = ("attn.wq_a.weight", "attn.wq_b.weight", "attn.wkv.weight", "attn.wo_a.weight",
+def make_mtp_weights(cfg, seed, walk):
+    """The DSpark stages (mtp.*), from their own generator so the backbone's
+    tensors (and every pre-DSpark oracle output) stay bit-identical. Shaped
+    like the backbone's blocks, window-only. A random drafter never guesses
+    the random main model, so the Markov head stands in for training: it
+    holds the bigrams of three in four steps of the greedy `walk` (one rank
+    direction each), and drafts follow the walk until they reach a missing
+    bigram. A verify pass then sees full accepts, partial ones and rejects."""
+    t = cfg["text_config"]
+    g = torch.Generator().manual_seed(5000 + seed)
+    D, NL, HC = t["hidden_size"], t["num_hidden_layers"], t["hc_mult"]
+    H, HD, QR = t["num_attention_heads"], t["head_dim"], t["q_lora_rank"]
+    G, OR, I = t["o_groups"], t["o_lora_rank"], t["moe_intermediate_size"]
+    E, R, NS = t["dspark_n_routed_experts"], t["dspark_markov_rank"], t["num_nextn_predict_layers"]
+    V = t["vocab_size"]
+    damp = 1.0 / (2 * NL) ** 0.5
+
+    def rnd(*shape, scale=1.0):
+        x = torch.randn(shape, generator=g)
+        return x * (scale / shape[-1] ** 0.5) if len(shape) > 1 else x * scale
+
+    out = {}
+    for s in range(NS):
+        p = f"mtp.{s}."
+        out[p + "attn_norm.weight"] = torch.ones(D)
+        out[p + "ffn_norm.weight"] = torch.ones(D)
+        for site in ("attn", "ffn"):
+            out[p + f"hc_{site}_fn"] = rnd((2 + HC) * HC, HC * D)
+            out[p + f"hc_{site}_base"] = rnd((2 + HC) * HC, scale=0.3)
+            out[p + f"hc_{site}_scale"] = torch.ones(3)
+        a = p + "attn."
+        out[a + "attn_sink"] = rnd(H, scale=0.5)
+        out[a + "wq_a.weight"] = rnd(QR, D)
+        out[a + "q_norm.weight"] = torch.ones(QR)
+        out[a + "wq_b.weight"] = rnd(H * HD, QR, scale=4.0)
+        out[a + "wkv.weight"] = rnd(HD, D)
+        out[a + "kv_norm.weight"] = torch.ones(HD)
+        out[a + "wo_a.weight"] = rnd(G * OR, H * HD // G)
+        out[a + "wo_b.weight"] = rnd(D, G * OR, scale=0.3 * damp)
+        f = p + "ffn."
+        out[f + "gate.weight"] = rnd(E, D, scale=16.0)
+        out[f + "gate.bias"] = rnd(E, scale=0.1)
+        out[f + "gate.bias_vl"] = rnd(E, scale=0.1)
+        for e in [f"experts.{i}." for i in range(E)] + ["shared_experts."]:
+            out[f + e + "w1.weight"] = rnd(I, D, scale=5.0)
+            out[f + e + "w3.weight"] = rnd(I, D, scale=5.0)
+            out[f + e + "w2.weight"] = rnd(D, I, scale=1.2 * damp)
+        if s == 0:
+            out[p + "main_proj.weight"] = rnd(D, len(t["dspark_target_layer_ids"]) * D)
+            out[p + "main_norm.weight"] = 1 + 0.1 * torch.randn(D, generator=g)
+        if s == NS - 1:
+            out[p + "norm.weight"] = 1 + 0.1 * torch.randn(D, generator=g)
+            me = 0.3 * rnd(V, R)
+            mh = 0.3 * rnd(V, R)
+            pairs = {a: b for k, (a, b) in enumerate(zip(walk, walk[1:])) if k % 4 != 3}
+            assert len(pairs) <= R
+            for k, (a, b) in enumerate(pairs.items()):
+                me[a, k] += 1.0
+                mh[b, k] += MARKOV_PULL
+            out[p + "markov_head.embed.weight"] = me
+            out[p + "markov_head.head.weight"] = mh
+            out[p + "confidence_head.proj.weight"] = rnd(1, D + R, scale=0.3)
+    return out
+
+
+FP8_DENSE = ("main_proj.weight", "attn.wq_a.weight", "attn.wq_b.weight", "attn.wkv.weight", "attn.wo_a.weight",
              "attn.wo_b.weight", "indexer.wq_b.weight", "shared_experts.w1.weight",
              "shared_experts.w2.weight", "shared_experts.w3.weight", "engram.wkv.weight")
 F32 = ("_fn", "_base", "_scale", "attn_sink", "gate.bias", "gate.bias_vl")
@@ -185,16 +266,21 @@ F32 = ("_fn", "_base", "_scale", "attn_sink", "gate.bias", "gate.bias_vl")
 
 def shard_of(name, cfg):
     """The release's shard grouping: embed, one shard per layer (dense and every
-    expert together), head + norm, then one shard per Engram table. Within a
-    shard safetensors orders by dtype (F32, BF16, E8M0, E4M3, I8), then by name,
-    which puts every expert scale before every expert weight, in string order."""
+    expert together), head + norm, one per DSpark stage, then one shard per
+    Engram table. Within a shard safetensors orders by dtype (F32, BF16, E8M0,
+    E4M3, I8), then by name, which puts every expert scale before every expert
+    weight, in string order."""
     n = cfg["text_config"]["num_hidden_layers"]
+    ns = cfg["text_config"]["num_nextn_predict_layers"]
     eng = cfg["text_config"]["engram_layer_ids"]
     m = re.match(r"layers\.(\d+)\.", name)
     if name.startswith("embed."):
         return 0
+    mt = re.match(r"mtp\.(\d+)\.", name)
+    if mt:
+        return n + 2 + int(mt.group(1))
     if m and ".engram.embed." in name:
-        return n + 2 + eng.index(int(m.group(1)))
+        return n + 2 + ns + eng.index(int(m.group(1)))
     if m:
         return 1 + int(m.group(1))
     return n + 1
@@ -249,12 +335,89 @@ def to_release(w, cfg):
     return {k: v.contiguous() for k, v in out.items()}
 
 
+def dspark_walk(ref, main_hidden, full, T):
+    """The drafts along the greedy walk. Step k drafts after the main model
+    committed full[:T+k] and chose full[T+k]: the window rings hold the
+    main_hidden rows 0..T+k-1 (fed by the committed tokens only), the block
+    starts with full[T+k] at position T+k. Step 0 is the prompt's draft (right
+    after prefill); steps 1.. are the decode walk. `accepted` is how many
+    leading drafts a greedy verify would keep."""
+    out = []
+    for k in range(len(full) - T):
+        P = T + k
+        rec = {}
+        draft, logits, conf = ref.draft(main_hidden[:P], full[P], rec)
+        truth = full[P + 1:P + 1 + len(draft)]
+        acc = 0
+        while acc < len(truth) and draft[acc] == truth[acc]:
+            acc += 1
+        out.append({"pos": P, "token": full[P], "draft": draft, "logits": logits,
+                    "confidence": conf, "rec": rec, "accepted": acc})
+    return out
+
+
+def dump_dspark(oracle, cfg, walk, main_hidden, full, T, mseed):
+    """dspark.json + dspark_*.npy (S = steps, B = block size, NS = stages)."""
+    t = cfg["text_config"]
+    np.save(f"{oracle}/dspark_main_hidden.npy", main_hidden.numpy())         # [len(full)-1, 3*D]
+    np.save(f"{oracle}/dspark_main_x.npy", walk[-1]["rec"]["main_x"].numpy())  # [len(full)-1, D]
+    np.save(f"{oracle}/dspark_logits.npy", torch.stack([d["logits"] for d in walk]).numpy())      # [S, B, V]
+    np.save(f"{oracle}/dspark_confidence.npy", torch.stack([d["confidence"] for d in walk]).numpy())  # [S, B]
+    np.save(f"{oracle}/dspark_stages.npy",                                    # [S, NS, B, 4*D]
+            torch.stack([torch.stack(d["rec"]["stages"]).flatten(2) for d in walk]).numpy())
+    np.save(f"{oracle}/dspark_pre.npy",                                       # [S, NS, B, 4]
+            torch.stack([torch.stack(d["rec"]["pre"]) for d in walk]).numpy())
+    json.dump({
+        "block_size": t["dspark_block_size"], "noise_token_id": t["dspark_noise_token_id"],
+        "target_layer_ids": t["dspark_target_layer_ids"], "stages": t["num_nextn_predict_layers"],
+        "markov_rank": t["dspark_markov_rank"], "n_routed_experts": t["dspark_n_routed_experts"],
+        "num_experts_per_tok": t["dspark_num_experts_per_tok"], "mtp_seed": mseed,
+        "full_ids": full, "T": T,
+        "steps": [{"pos": d["pos"], "rows": d["pos"], "token": d["token"], "draft_ids": d["draft"],
+                   "confidence": d["confidence"].tolist(), "accepted": d["accepted"],
+                   "experts": d["rec"]["experts"]} for d in walk],
+        "min_gaps": {"route": min(g for d in walk for g in d["rec"]["route_gaps"]),
+                     "draft": min(g for d in walk for g in d["rec"]["draft_gaps"])},
+    }, open(f"{oracle}/dspark.json", "w"), indent=1)
+    print(f"dspark: accepted per step {[d['accepted'] for d in walk]}")
+
+
+def dump_dspark_wide(bs, steps=(0, 1, 7, 19)):
+    """--dspark-block N: drafts with a runtime block size other than the
+    trained one (dspark_block_size is symbolic in every shape; the extra
+    slots are noise ids), from the checkpoint and walk already written.
+    dspark_b<N>.json + dspark_b<N>_logits.npy [len(steps), N, V]; the rest of
+    the oracle is untouched."""
+    src, oracle = f"weights/.hf-{SLUG}", f"oracle/{SLUG}"
+    cfg = json.load(open(f"{src}/config.json"))
+    walk = json.load(open(f"{oracle}/dspark.json"))
+    main_hidden = torch.from_numpy(np.load(f"{oracle}/dspark_main_hidden.npy"))
+    ref = DeepseekV41Ref(cfg, Weights(src))
+    ref.dspark_bs = bs
+    out, logits = [], []
+    for k in steps:
+        P = walk["steps"][k]["pos"]
+        draft, lg, conf = ref.draft(main_hidden[:P], walk["full_ids"][P])
+        out.append({"step": k, "pos": P, "token": walk["full_ids"][P], "draft_ids": draft,
+                    "confidence": conf.tolist()})
+        logits.append(lg)
+    np.save(f"{oracle}/dspark_b{bs}_logits.npy", torch.stack(logits).numpy())
+    json.dump({"block_size": bs, "steps": out}, open(f"{oracle}/dspark_b{bs}.json", "w"), indent=1)
+    print(f"dspark block {bs}: {[d['draft_ids'] for d in out]}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", type=int, default=SEED)
     ap.add_argument("--tries", type=int, default=200)
+    ap.add_argument("--mtp-seed", type=int, default=MTP_SEED)
+    ap.add_argument("--dspark-block", type=int, default=0,
+                    help="only write dspark_b<N>.* (drafts at block size N) from the existing checkpoint")
     args = ap.parse_args()
     torch.set_grad_enabled(False)
+    if args.dspark_block:
+        dump_dspark_wide(args.dspark_block)
+        return
 
     tok, vocab = make_tokenizer()
     token_map, cvocab = build_compressed_token_map(tok)
@@ -276,11 +439,34 @@ def main():
     else:
         sys.exit("no seed gave wide margins and a varied walk")
 
+    # The DSpark stages, seeded apart: every draft of the walk must clear the
+    # routing and argmax margins, and the drafts must both match and miss
+    # the greedy walk (a verify pass then accepts some and rejects some).
+    full = ids + gen
+    _, rec_full = ref.forward(full[:-1])
+    for mseed in range(args.mtp_seed, args.mtp_seed + args.tries):
+        stored_m = {**stored, **to_release(make_mtp_weights(cfg, mseed, full[len(ids) - 1:]), cfg)}
+        ref = DeepseekV41Ref(cfg, Weights(None, tensors=stored_m), token_map)
+        walk = dspark_walk(ref, rec_full["main_hidden"], full, len(ids))
+        mrg = min(g for d in walk for g in d["rec"]["route_gaps"])
+        dg = min(g for d in walk for g in d["rec"]["draft_gaps"])
+        hits = sum(d["accepted"] for d in walk)
+        print(f"  mtp seed {mseed}: route {mrg:.1e} draft {dg:.1e}, accepted "
+              f"{[d['accepted'] for d in walk]}")
+        bs = cfg["text_config"]["dspark_block_size"]
+        judged = walk[:len(walk) - bs]          # the last steps run past the walk's end
+        if (mrg >= MIN_ROUTE and dg >= MIN_DRAFT and hits >= len(judged) // 2
+                and any(d["accepted"] == 0 for d in judged) and any(d["accepted"] == bs for d in judged)):
+            break
+    else:
+        sys.exit("no DSpark seed gave wide margins and a mixed acceptance")
+    stored = stored_m
+
     src = f"weights/.hf-{SLUG}"
     oracle = f"oracle/{SLUG}"
     os.makedirs(src, exist_ok=True)
     os.makedirs(oracle, exist_ok=True)
-    print(f"seed {seed}: writing {src}/ and {oracle}/")
+    print(f"seed {seed}, mtp seed {mseed}: writing {src}/ and {oracle}/")
     for old in glob.glob(f"{src}/model*.safetensors*"):
         os.remove(old)
     write_shards(stored, src, cfg)
@@ -323,6 +509,7 @@ def main():
     json.dump({"prompt": PROMPT, "prompt_ids": ids, "generated_ids": gen, "full_ids": ids + gen,
                "full_text": tok.decode(ids + gen)}, open(f"{oracle}/decode_greedy.json", "w"), indent=2)
     print(f"greedy: {gen}")
+    dump_dspark(oracle, cfg, walk, rec_full["main_hidden"], full, T, mseed)
     cases = [PROMPT, "Hello world", " leading space", "tabs\tand\nnewlines", "unicode: café — naïve ✨"]
     json.dump([{"text": c, "ids": tok(c, add_special_tokens=False).input_ids} for c in cases],
               open(f"{oracle}/tokenizer_cases.json", "w", encoding="utf-8"), indent=2, ensure_ascii=False)

@@ -5,9 +5,10 @@
 //   node tools/prompt.test.mjs
 
 import {
-    chatFormat, wrapTurn, stopRe, SYSTEM, LLAMA3_SYSTEM, QWEN_SYSTEM,
+    chatFormat, wrapTurn, wrapTurnParts, stopRe, SYSTEM, LLAMA3_SYSTEM, QWEN_SYSTEM,
     registerFormat, formatNames, hasThinking, chatNotice,
 } from '../web/prompt.js';
+import { readFileSync, existsSync } from 'node:fs';
 
 let pass = 0, fail = 0;
 const ok = (name, cond, detail = '') => {
@@ -153,6 +154,38 @@ console.log('\nformats are a registry');
     eq('and used by wrapTurn', wrapTurn('inst', 'hi', { first: true }), '<s>[INST] hi [/INST]');
     ok('the notice goes away', chatNotice(mistral, template) === null);
     eq('the built-in classification is untouched', chatFormat({ chat_format: 'qwen' }, '<|im_start|>'), 'qwen');
+}
+
+console.log('\ndeepseek_v41: the release encoder (encoding.py), token for token');
+{
+    eq('a manifest names it', chatFormat({ chat_format: 'deepseek_v41' }), 'deepseek_v41');
+    ok('it has a thinking mode', hasThinking('deepseek_v41'));
+    ok('stops on a marker written as text', stopRe('deepseek_v41').test('ok<｜User｜>'));
+    const path = 'weights/.hf-dsv41-meta/tokenizer.json';
+    if (!existsSync(path)) {
+        console.log(`  skip  token checks: no ${path}`);
+    } else {
+        const tk = JSON.parse(readFileSync(path, 'utf8'));
+        globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => tk });
+        const T = await import('../web/model/tokenizer.js?dsv41-prompt');
+        T.source('/dsv41');
+        const ref = JSON.parse(readFileSync('oracle/dsv41-prompt-cases.json', 'utf8'));
+        const ids = (parts) => T.encode(parts);
+        const by = Object.fromEntries(ref.cases.map((c) => [c.name, c.ids]));
+        const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+        const turn = (text, o) => ids(wrapTurnParts('deepseek_v41', text, o));
+        ok('chat, first turn, with a system prompt',
+            same(await turn(ref.u1, { first: true, system: ref.system }), by['chat, first turn, system']));
+        ok('chat, first turn, no system prompt',
+            same(await turn(ref.u1, { first: true, system: '' }), by['chat, first turn, no system']));
+        const two = [...await turn(ref.u1, { first: true, system: ref.system }), ...ref.a1_ids,
+                     ...await turn(ref.u2, { first: false, system: ref.system })];
+        ok('chat, two turns: turn 1, the reply, then turn 2 continues the cache', same(two, by['chat, two turns']));
+        ok('thinking, first turn, with a system prompt',
+            same(await turn(ref.u1, { first: true, system: ref.system, thinking: true }), by['thinking, first turn, system']));
+        ok('thinking, first turn, no system prompt',
+            same(await turn(ref.u1, { first: true, system: '', thinking: true }), by['thinking, first turn, no system']));
+    }
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

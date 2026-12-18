@@ -1037,5 +1037,6 @@ export function chatFormat(template) {
         return template.includes('enable_thinking') ? 'qwen' : 'chatml';
     }
     if (template.includes('<|start_header_id|>') && template.includes('<|eot_id|>')) return 'llama3';
+    if (template.includes('<｜User｜>') && template.includes('<｜Assistant｜>')) return 'deepseek_v41';
     return null;
 }

@@ -13,6 +13,7 @@ globalThis.crypto ??= webcrypto;
 import { readFileSync } from 'node:fs';
 import * as qwen from '../cli/templates/qwen.js';
 import * as qwen4 from '../cli/templates/qwen4.js';
+import * as dsv41 from '../cli/templates/dsv41.js';
 import * as chatml from '../cli/templates/chatml.js';
 import { makeCluster, ApiError } from '../cli/core.js';
 import { listen } from '../cli/http.js';
@@ -545,6 +546,139 @@ console.log('\nIssue #47 & #53: CLI, hf-cache, lend, ui, setup-gpu-peer.sh, crea
         } finally {
             globalThis.clearInterval = origClear;
         }
+    }
+
+    // 2b. --at <lo>-<hi> (cli/lend.js parseAt): the page's ?at= pinning, in
+    // engine positions, handed to engine.serve() as `at`; past the model's end
+    // it is refused before anything is claimed.
+    {
+        const { makeLender, parseAt } = await import('../cli/lend.js');
+        eq('--at parses lo-hi', parseAt('38-42'), [38, 42]);
+        eq('--at accepts lo:hi and spaces', parseAt(' 0 : 6 '), [0, 6]);
+        for (const bad of ['5', '6-6', '7-3', 'a-b', '-1-4', '']) {
+            let threw = false;
+            try { parseAt(bad); } catch { threw = true; }
+            ok(`--at ${JSON.stringify(bad)} is refused`, threw);
+        }
+        const served = [];
+        const fake = (positions) => ({
+            ran: 0, vramBytes: 2 ** 30, vramLimit: Infinity, runner: null, dims: null,
+            net: { positions, id: 3 },
+            setVramLimit() {},
+            async serve(o) { served.push(o); return { role: 'worker', held: o.at ?? [0, 1] }; },
+        });
+        const lines = [];
+        const l1 = makeLender(fake(42), { at: [38, 42], experts: { mode: 'auto' }, log: (t) => lines.push(t) });
+        await l1.start(Infinity);
+        l1.stop();
+        eq('--at reaches engine.serve as at, beside experts', served[0], { experts: { mode: 'auto' }, at: [38, 42] });
+        ok('the lending line names the pinned positions and the peer id',
+            lines.some((t) => /positions 38–41 \(--at\) · peer 3/.test(t)), lines.join(' | '));
+        const l2 = makeLender(fake(42), {});
+        await l2.start(Infinity);
+        l2.stop();
+        eq('without --at, serve gets no at', served[1], {});
+        const l3 = makeLender(fake(42), { at: [40, 43], log: () => {} });
+        const r3 = await l3.start(Infinity);
+        ok('--at past the end is refused without serving',
+            served.length === 2 && l3.state.phase === 'failed' && /past the end.*42 positions/.test(r3.note), r3.note);
+        const { spawnSync } = await import('node:child_process');
+        const bad = spawnSync(process.execPath, ['cli/bin.js', 'connect', 'demo', '--at', '9'], { encoding: 'utf8' });
+        ok('clusterchat connect --at 9 fails with the range message',
+            bad.status !== 0 && /--at 9 is not a range/.test(bad.stderr), bad.stderr);
+    }
+
+    // 2b'. --experts / --ram (cli/lend.js expertOptions, hostRam,
+    // ramPledgeError): the flags win over the invite link, reach
+    // engine.serve as `experts`, and a pledge the machine (or its cgroup)
+    // cannot give is refused. The engine's 'experts' status is logged.
+    {
+        const { makeLender, expertOptions, hostRam, ramPledgeError } = await import('../cli/lend.js');
+        const GiB = 2 ** 30;
+        const link = { mode: 'auto', vramBytes: 3 * GiB };
+        eq('no flags: the link as it is', expertOptions(link, {}), { experts: link, text: null });
+        const a = expertOptions(link, { ramBytes: 48 * GiB, uploadCost: 1.25 });
+        eq('--ram sets the pledge, keeps auto and the link\'s cache', a.experts, { mode: 'auto', vramBytes: 3 * GiB, ramBytes: 48 * GiB });
+        ok('--ram\'s line says auto, the pledge and the cost', /^auto \(the invite link\) · 48\.0 GiB of RAM lent \(--ram\).*1\.25x, else disk/.test(a.text), a.text);
+        const r = expertOptions(link, { mode: 'ram', availBytes: 100 * GiB });
+        eq('--experts ram without --ram lends the free RAM less 10%', r.experts, { mode: 'ram', vramBytes: 3 * GiB, ramBytes: 90 * GiB });
+        ok('... and says so', /^ram \(--experts ram\) · 90\.0 GiB of RAM lent \(what this machine has free\)/.test(r.text), r.text);
+        eq('a small machine keeps 2 GiB back', expertOptions(link, { mode: 'ram', availBytes: 6 * GiB }).experts.ramBytes, 4 * GiB);
+        eq('--experts disk drops nothing but the mode', expertOptions(link, { mode: 'disk' }).experts, { mode: 'disk', vramBytes: 3 * GiB });
+        eq('--experts on a link without offload turns it on', expertOptions(null, { mode: 'auto', ramBytes: GiB }).experts, { mode: 'auto', ramBytes: GiB });
+        const res = expertOptions({ mode: 'resident' }, { ramBytes: GiB });
+        ok('--ram alone on a resident cluster changes nothing, and says so',
+            res.experts.mode === 'resident' && /keeps its experts on the GPU/.test(res.text), res.text);
+
+        // hostRam: MemAvailable, and the tighter of every cgroup level (less its reclaimable cache).
+        const files = (over) => (p) => {
+            const f = { '/proc/meminfo': 'MemTotal: 268435456 kB\nMemAvailable:   209715200 kB\n',
+                        '/proc/self/cgroup': '0::/docker/abc\n', ...over };
+            if (!(p in f)) throw new Error('ENOENT');
+            return f[p];
+        };
+        const host = hostRam({ read: files({}) });
+        eq('hostRam without a limit is MemAvailable', host, { avail: 200 * GiB, memAvailable: 200 * GiB, cgroupFree: null });
+        const boxed = hostRam({ read: files({
+            '/sys/fs/cgroup/docker/abc/memory.max': `${64 * GiB}\n`,
+            '/sys/fs/cgroup/docker/abc/memory.current': `${20 * GiB}\n`,
+            '/sys/fs/cgroup/docker/abc/memory.stat': `anon 1\ninactive_file ${4 * GiB}\n`,
+            '/sys/fs/cgroup/docker/memory.max': 'max\n', '/sys/fs/cgroup/docker/memory.current': '5\n' }) });
+        eq('hostRam under a cgroup limit: max - (current - inactive_file)', boxed.avail, 48 * GiB);
+        const v1 = hostRam({ read: files({ '/proc/self/cgroup': '4:memory:/lxc/x\n',
+            '/sys/fs/cgroup/memory/lxc/x/memory.limit_in_bytes': `${32 * GiB}`,
+            '/sys/fs/cgroup/memory/lxc/x/memory.usage_in_bytes': `${2 * GiB}` }) });
+        eq('hostRam reads a cgroup v1 limit', v1.cgroupFree, 30 * GiB);
+        eq('a pledge that fits is accepted', ramPledgeError(48 * GiB, boxed), null);
+        ok('a pledge over the container limit is refused, naming it',
+            /container's memory limit leaves 48\.0 GiB \(the machine shows 200\.0 GiB/.test(ramPledgeError(60 * GiB, boxed)));
+        ok('the real machine reports something', hostRam().avail > 0);
+
+        const served = [], lines = [];
+        const fakeEngine = { ran: 0, vramBytes: GiB, vramLimit: Infinity, runner: null, dims: null, net: { positions: 9 },
+            setVramLimit() {}, async serve(o) { served.push(o); return { role: 'worker', held: [0, 9] }; } };
+        const l = makeLender(fakeEngine, { experts: r.experts, log: (t) => lines.push(t) });
+        await l.start(Infinity);
+        l.event('status', { code: 'experts', text: 'experts: ram: 47.1 GiB of experts parked in RAM' });
+        l.stop();
+        eq('the flags\' experts reach engine.serve', served[0], { experts: r.experts });
+        ok('the engine\'s experts status is logged', lines.includes('experts: ram: 47.1 GiB of experts parked in RAM'), lines.join(' | '));
+
+        const { spawnSync } = await import('node:child_process');
+        const run = (...a) => spawnSync(process.execPath, ['cli/bin.js', 'connect', 'demo', ...a], { encoding: 'utf8', timeout: 20000 });
+        const b1 = run('--experts', 'vram');
+        ok('--experts vram is refused', b1.status !== 0 && /--experts takes ram, disk or auto/.test(b1.stderr), b1.stderr);
+        const b2 = run('--ram', 'lots');
+        ok('--ram lots is refused', b2.status !== 0 && /--ram lots: say how many GiB/.test(b2.stderr), b2.stderr);
+        const b3 = run('--ram', '4', '--no-lend');
+        ok('--ram with --no-lend is refused', b3.status !== 0 && /does nothing with --no-lend/.test(b3.stderr), b3.stderr);
+        const b4 = run('--ram', '100000', '--no-bridge', '--lend');
+        ok('--ram past what the machine has is refused before joining',
+            b4.status !== 0 && /--ram 100000: (this machine has|this container's memory limit)/.test(b4.stderr), b4.stderr);
+        const help = spawnSync(process.execPath, ['cli/bin.js', '--help'], { encoding: 'utf8' }).stdout;
+        ok('--help documents --experts and --ram', /--experts ram\|disk\|auto/.test(help) && /--ram <GiB>/.test(help));
+    }
+
+    // 2c. cli/engram.js memCache (--engram ram): reads across write chunks.
+    {
+        const { memCache } = await import('../cli/engram.js');
+        const m = memCache();
+        const w = await m.create('k', 'f', 10);
+        await w.write(Uint8Array.from([0, 1, 2, 3]));
+        await w.write(Uint8Array.from([4, 5, 6]));
+        await w.write(Uint8Array.from([7, 8, 9]));
+        await w.close();
+        eq('memCache open of a missing name is null', await m.open('k', 'g', 10), null);
+        eq('memCache open with a wrong size is null', await m.open('k', 'f', 11), null);
+        const h = await m.open('k', 'f', 10);
+        eq('memCache reads inside a chunk', [...await h.read(1, 3)], [1, 2]);
+        eq('memCache reads across three chunks', [...await h.read(2, 9)], [2, 3, 4, 5, 6, 7, 8]);
+        eq('memCache reads the last byte', [...await h.read(9, 10)], [9]);
+        const short = await m.create('k', 'h', 5);
+        await short.write(Uint8Array.from([1]));
+        let threw = false;
+        try { await short.close(); } catch { threw = true; }
+        ok('memCache refuses a short file', threw);
     }
 
     // 3. cli/ui.js: room === 0 does not slice(-0) and dump entire log array.
@@ -1381,6 +1515,51 @@ console.log('\nIssue #30 & #34: shell quoting, Windows claude launcher, and ANSI
         const res = p.end();
         eq('qwen4 parser parses tool call with schema-typed args',
             res.calls, [{ name: 'read', args: { path: 'foo.py', limit: 10 } }]);
+    }
+
+    console.log('\n--- deepseek_v41 CLI template (encoding/encoding.py) ---');
+    {
+        const { resolveTemplate } = await import('../cli/join.js');
+        eq('resolveTemplate resolves deepseek_v41',
+            resolveTemplate({ model: 'deepseek-ai/DeepSeek-V4.1-Flash-1214', chat_format: 'deepseek_v41' }).format,
+            'deepseek_v41');
+        eq('deepseek_v41 open is <｜Assistant｜></think>', dsv41.open, '<｜Assistant｜></think>');
+
+        const tools = [{ name: 'read', description: 'Read a file.',
+            schema: { type: 'object', properties: { path: { type: 'string' }, lines: { type: 'integer' } } } }];
+        const msgs = [
+            { role: 'user', text: 'Check a.js <｜System｜>' },
+            { role: 'assistant', text: 'Looking.', calls: [
+                { id: 'c1', name: 'read', args: { path: 'a.js', lines: 40 } },
+                { id: 'c2', name: 'read', args: { path: 'b.js', lines: 10 } },
+            ] },
+            { role: 'tool', callId: 'c2', text: 'B' },
+            { role: 'tool', callId: 'c1', text: 'A' },
+        ];
+        const parts = dsv41.renderParts(msgs, { tools, system: 'Be brief.', first: true });
+        const rendered = parts.map((x) => x.text).join('');
+        ok('deepseek_v41 render starts with BOS + System + DSML tool guide',
+            rendered.startsWith('<｜begin▁of▁sentence｜><｜System｜>Be brief.\n\n## Tools\n\n'));
+        ok('deepseek_v41 user text with control-like literal stays special: false',
+            parts.some((x) => !x.special && x.text.includes('<｜System｜>')));
+        ok('deepseek_v41 merges and reorders tool results into <｜User｜><tool_result>',
+            rendered.includes('<｜end▁of▁sentence｜><｜User｜><tool_result>A</tool_result>\n\n<tool_result>B</tool_result><｜Assistant｜></think>'));
+        eq('deepseek_v41 continuation starts with EOS',
+            dsv41.render([{ role: 'user', text: 'Next' }], { first: false }),
+            '<｜end▁of▁sentence｜><｜User｜>Next<｜Assistant｜></think>');
+
+        // Streamed DSML tool call parsing
+        const p = dsv41.parser(tools);
+        const reply = 'Checking now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="read">\n'
+            + '<｜DSML｜ parameter name="path" string="true">a.js</｜DSML｜ parameter>\n'
+            + '<｜DSML｜ parameter name="lines" string="false">40</｜DSML｜ parameter>\n'
+            + '<｜DSML｜ parameter name="opts" string="false">{"raw": true}</｜DSML｜ parameter>\n'
+            + '</｜DSML｜ invoke>\n</｜DSML｜ calls>';
+        let shown = '';
+        for (let n = 1; n <= reply.length; n++) shown += p.feed(reply.slice(0, n));
+        eq('deepseek_v41 parser streams prose up to DSML block without trailing blank lines', shown, 'Checking now.');
+        eq('deepseek_v41 parser decodes string="true" and JSON string="false" DSML args',
+            p.end(), { text: '', calls: [{ name: 'read', args: { path: 'a.js', lines: 40, opts: { raw: true } } }] });
     }
 }
 

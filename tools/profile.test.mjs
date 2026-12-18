@@ -9,7 +9,7 @@
 //
 //   node tools/profile.test.mjs
 
-import { summarize, formatText, formatLine, pct } from '../web/profile.js';
+import { summarize, formatText, formatLine, pct, pipeSummary } from '../web/profile.js';
 
 let pass = 0, fail = 0;
 const ok = (name, cond, detail = '') => {
@@ -139,6 +139,28 @@ console.log('\na closed-loop reply');
     ok('labelled as a closed loop, with an interval rather than a round trip',
         /decode \(closed loop\) · 2 jobs, 2 tok · interval 60/.test(text), `\n${text}`);
     ok('and no return path claimed', !/decode \(closed loop\)[\s\S]*return path/.test(text.split('prefill')[0]));
+}
+
+console.log('\npipeSummary: pipelined speculation\'s numbers from the answers\' counters');
+{
+    const P = (pipe, trace = []) => ({ kind: 'decode', n: 1, rt: 1, loop: true, pipe, trace });
+    const s = [
+        P({ i: 4, d: 0, a: 0, f: 4, x: 0, z: 0, n: 1, k: 0, ta: 40, ts: 10 }),
+        P({ i: 3, d: 1, a: 1, f: 4, x: 0, z: 0, n: 1, k: 0, ta: 70, ts: 20 }),
+        P({ i: 4, d: 1, a: 0, f: 8, x: 2, z: 1, n: 2, k: 1, ta: 110, ts: 30 },
+          [{ id: 9, from: 8, to: 12, ms: 5, mtp: 2 }]),
+        P({ d: 2, a: 1, f: 8, x: 3, z: 1, n: 2, k: 1, ta: 110, ts: 30 }),
+    ];
+    const r = pipeSummary(s);
+    eq('in flight: max and per-answer mean (the last, which ended the reply, has none)',
+        [r.maxInflight, r.meanInflight], [4, 3.67]);
+    eq('frames per token, g = tokens / (cancels + 1), time-weighted in-flight',
+        [r.framesPerToken, r.g, r.inflightTimeAvg], [2, 2, 3.67]);
+    eq('acceptance by draft depth, and the dead answers', [r.byDepth, r.accepted, r.stale, r.fenced, r.drafts],
+        [[[1, 2], [1, 1]], 2, 3, 1, 2]);
+    eq('the head\'s draft ms and per-peer ms', [r.draftMs, r.peers], [2, [{ id: 9, from: 8, to: 12, ms: 5 }]]);
+    ok('and summarize() carries it', summarize({ samples: s }).pipe?.frames === 8);
+    ok('no answer with `pipe`: null', pipeSummary([{ kind: 'decode', trace: [] }]) === null);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

@@ -186,7 +186,23 @@ export function readPreTokenizer(pre) {
         bad(`only Digits, Split and ByteLevel are modelled, got ${kinds.join('+')}`);
 
     const byteLevel = steps.find((s) => s?.type === 'ByteLevel');
-    const split = steps.find((s) => s?.type === 'Split');
+    const splits = steps.filter((s) => s?.type === 'Split');
+    // Several Isolated splits in a row (DeepSeek V4: digit runs, CJK runs,
+    // then words and punctuation): each applies to every piece the one
+    // before left, keeping the text between matches. `splitChain` carries
+    // them; a single Split keeps the one-regex path below.
+    if (splits.length > 1) {
+        if (kinds.includes('Digits')) bad('Split and Digits together is not a shape any export uses');
+        if (kinds.lastIndexOf('Split') > kinds.indexOf('ByteLevel')) bad('Split must run before ByteLevel');
+        for (const sp of splits) {
+            if (sp.behavior !== 'Isolated' || sp.invert) bad('only Isolated, non-inverted Split steps are modelled');
+            if (typeof sp.pattern?.Regex !== 'string') bad('Split needs a string pattern.Regex');
+        }
+        if (byteLevel.use_regex !== false) bad('ByteLevel after Split steps must have use_regex:false');
+        if (byteLevel.add_prefix_space) bad('add_prefix_space is not implemented');
+        return { splitDigits: false, splitRe: null, splitChain: splits.map((sp) => translateHfRegex(sp.pattern.Regex)) };
+    }
+    const split = splits[0];
     const digits = steps.find((s) => s?.type === 'Digits');
     if (split && digits) bad('Split and Digits together is not a shape any export uses');
 

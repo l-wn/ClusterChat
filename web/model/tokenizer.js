@@ -43,6 +43,12 @@ const BPE_CACHE_MAX_LEN = 256;
 export function readNormalizer(norm) {
     if (norm == null) return null;
     if (typeof norm === 'object' && !Array.isArray(norm) && norm.type === 'NFC') return 'NFC';
+    // A Sequence of nothing (DeepSeek V4's) changes nothing; one of a single
+    // supported normalizer is that normalizer.
+    if (norm?.type === 'Sequence' && Array.isArray(norm.normalizers)) {
+        if (norm.normalizers.length === 0) return null;
+        if (norm.normalizers.length === 1) return readNormalizer(norm.normalizers[0]);
+    }
     throw new Error(`unsupported normalizer ${JSON.stringify(norm)}: only null and NFC are supported`);
 }
 
@@ -78,6 +84,21 @@ async function resolveTokenizerPath() {
     return tokenizerPath ?? pathFor(await activeWeights());
 }
 
+// Load and return the raw parsed tokenizer.json object for `baseUrl` (used by
+// DeepSeek-V4.1's Engram tokenMap without duplicating source vs HTTP logic).
+export async function loadTokenizerJson(baseUrl) {
+    const target = baseUrl ? pathFor(baseUrl) : await resolveTokenizerPath();
+    if (isSource(target)) {
+        return (await openSource(target)).tokenizer();
+    }
+    const res = await fetchRetry(target);
+    if (!res.ok) {
+        throw new Error(`tokenizer.json not found at ${target} (status ${res.status}). ` +
+            `tools/convert_hf.py writes it next to the weights.`);
+    }
+    return res.json();
+}
+
 export function load(path) {
     // Checked before resolving the path, so a loaded tokenizer does not fetch
     // the config, and concurrent cold-start callers share a single load.
@@ -103,7 +124,7 @@ export function load(path) {
             throw new Error('tokenizer.json missing model.vocab or model.merges');
         }
         const normalize = readNormalizer(tk.normalizer);
-        const { splitDigits, splitRe } = readPreTokenizer(tk.pre_tokenizer);
+        const { splitDigits, splitRe, splitChain } = readPreTokenizer(tk.pre_tokenizer);
 
         const vocab = tk.model.vocab;
         const ignoreMerges = Boolean(tk.model.ignore_merges);
@@ -132,7 +153,7 @@ export function load(path) {
         for (let b = 0; b < 256; b++) byteDecoder.set(byteEncoder[b], b);
 
         cache = { vocab, ignoreMerges, idToToken, mergeRanks, addedById, addedByContent, specialRe,
-                  byteEncoder, byteDecoder, normalize, splitDigits, splitRe, bpeCache: new Map() };
+                  byteEncoder, byteDecoder, normalize, splitDigits, splitRe, splitChain, bpeCache: new Map() };
         return cache;
     })().catch((err) => {
         if (loadPromise === p) loadPromise = null;
@@ -304,12 +325,35 @@ function bpe(word, c) {
     return out;
 }
 
+// tokenizers' Split{behavior: Isolated} applied in turn: every match becomes
+// its own piece and so does the text between matches; the next regex then
+// splits each piece.
+function isolatedSplits(text, chain) {
+    let pieces = [text];
+    for (const re of chain) {
+        const next = [];
+        for (const p of pieces) {
+            let at = 0;
+            for (const m of p.matchAll(re)) {
+                if (m.index > at) next.push(p.slice(at, m.index));
+                if (m[0].length) next.push(m[0]);
+                at = m.index + m[0].length;
+            }
+            if (at < p.length) next.push(p.slice(at));
+        }
+        pieces = next;
+    }
+    return pieces;
+}
+
 function encodeChunk(text, c, out) {
     // The pre-tokenizers apply in order: the digit split (when the export has
     // one) cuts the text first, and the GPT-2 regex then runs inside each
     // piece.
     const segments = c.splitDigits ? digitSplit(text) : [text];
-    for (const chunk of segments.flatMap((seg) => seg.match(c.splitRe) ?? [])) {
+    const chunks = c.splitChain ? isolatedSplits(text, c.splitChain)
+        : segments.flatMap((seg) => seg.match(c.splitRe) ?? []);
+    for (const chunk of chunks) {
         let mapped = '';
         for (const b of UTF8_ENC.encode(chunk)) mapped += c.byteEncoder[b];
         // tokenizers' BPE::ignore_merges (and tiktoken's piece lookup): if the

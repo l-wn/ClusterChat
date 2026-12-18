@@ -12,6 +12,7 @@ import {
     dsCaps, uploadMxfp4, quantX32, moeGusFp4, moeDncFp4, moeRouteSqsp, swigluClamp,
     hcPre, hcPost, ropePairs, ropePairsTable, compPool, engramGate, storeRows, groupedGemv,
     indexScores, blockMax, keepBits, topkRadix, sparseAttn, sparseAttnPartBytes,
+    streamMean, dsparkMarkov, dsparkPartWords, dsparkConf,
 } from '../model/kernels-dsv41.js';
 import { quantizeQ8 } from '../hf/convert.js';
 import { fromF16, toF16 } from '../f16.js';
@@ -157,6 +158,22 @@ async function testMoeFp4(device, r) {
         run(device, 'moe_gus_fp4 1', (pass) => moeGusFp4(device, pass, X1, G, P, S1, H1, 1, K, H, inter, lim, b));
         const one = await readF32(device, H1, K * inter * 4);
         r.assert(`moe_gus_fp4 ${b.name}: a row alone = the row in a batch`, same(one, gotH.subarray(K * inter, 2 * K * inter)));
+
+        // Split-range binding path (>2 GiB MXFP4 tables on Dawn/Vulkan): split
+        // the 5-expert table at expert 3 (`maxBind = 3 * expBytes`) and verify
+        // bitwise equality across experts below and above eSplit.
+        if ((device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 10) {
+            const expBytes = inter * (H / 2);
+            const sb = { ...b, maxBind: 3 * expBytes };
+            const Hs = makeStorage(device, T * K * inter * 4);
+            run(device, 'moe_gus_fp4 split', (pass) => moeGusFp4(device, pass, X, G, P, S, Hs, T, K, H, inter, lim, sb));
+            const gotHs = await readF32(device, Hs, T * K * inter * 4);
+            r.assert(`moe_gus_fp4 ${b.name}: split binding bit-identical`, same(gotHs, gotH));
+            const Xs = uploadF32(device, xRes);
+            run(device, 'moe_dnc_fp4 split', (pass) => moeDncFp4(device, pass, Hs, D, S, SW, Xs, T, K, inter, H, sb));
+            const gotXs = await readF32(device, Xs, T * H * 4);
+            r.assert(`moe_dnc_fp4 ${b.name}: split binding bit-identical`, same(gotXs, gotX));
+        }
     }
     if (dsCaps(device).dot4) {
         // The integer build against the exact one: q8 activations cost ~1%.
@@ -574,11 +591,14 @@ async function testIndexer(device, r) {
     }
 }
 
-function attnCPU(q, rowOf, T, H, HD, W, T_past, idx, kc, sink, scale) {
+// `blk`: the T rows are a DSpark block (no causal mask): each sees the W
+// positions before T_past and the whole block.
+function attnCPU(q, rowOf, T, H, HD, W, T_past, idx, kc, sink, scale, blk = false) {
     const out = new Float32Array(T * H * HD);
     for (let t = 0; t < T; t++) {
         const p = T_past + t, rows = [];
-        for (let pos = Math.max(0, p - W + 1); pos <= p; pos++) rows.push(rowOf('w', pos));
+        const [lo, hi] = blk ? [Math.max(0, T_past - W), T_past + T - 1] : [Math.max(0, p - W + 1), p];
+        for (let pos = lo; pos <= hi; pos++) rows.push(rowOf('w', pos));
         for (let i = 0; i < kc; i++) if (idx[t * kc + i] >= 0) rows.push(rowOf('c', idx[t * kc + i]));
         for (let h = 0; h < H; h++) {
             const s = rows.map((row) => dotRow(q, (t * H + h) * HD, row, 0, HD) * scale);
@@ -674,6 +694,18 @@ async function testRealShapes(device, r) {
         r.close(`sparse_attn ${b.name}: head dim 512`, g, want, 2e-6);
         r.assert(`sparse_attn ${b.name}: head dim 512, split = fold`, same(g, await readF32(device, o2, T * H * HD * 4)));
     }
+    {   // A small head dim (the tiny oracle's 64): 16 lanes per head.
+        const H6 = 3, D6 = 64, ring6 = 20, W6 = 12;
+        const wr = randF32(ring6 * D6, rng), q6 = randF32(T * H6 * D6, rng, 2), s6 = randF32(H6, rng);
+        const rowOf6 = (kind, i) => wr.subarray((i % ring6) * D6, (i % ring6 + 1) * D6);
+        const want6 = attnCPU(q6, rowOf6, T, H6, D6, W6, 7, new Int32Array(0), 0, s6, D6 ** -0.5);
+        for (const b of builds(device).filter((bb) => !bb.dot4)) {
+            const o6 = makeStorage(device, T * H6 * D6 * 4);
+            run(device, 'sparse_attn 64', (pass) => sparseAttn(device, pass, uploadF32(device, q6), uploadF32(device, wr), null, null,
+                uploadF32(device, s6), o6, T, H6, D6, ring6, W6, 7, 0, D6 ** -0.5, { sg: b.sg }));
+            r.close(`sparse_attn ${b.name}: head dim 64`, await readF32(device, o6, T * H6 * D6 * 4), want6, 2e-6);
+        }
+    }
     const nh = 32, ID = 128, NK = 300;
     const qi = randF32(T * nh * ID, rng), wi = randF32(T * nh, rng), keys = randF32(NK * ID, rng);
     const wantI = indexScoresCPU(qi, wi, keys, T, nh, ID, NK, NK, 1, null, 8);
@@ -683,7 +715,88 @@ async function testRealShapes(device, r) {
     r.close('index_scores: 32 heads x 128 (16 KiB staged)', finite(gi), finite(wantI), rel(wantI.filter((v) => v !== NEG), 2e-6));
 }
 
+// The DSpark drafter's pieces (dsv41.js dsDraft): the block attention, the
+// main_hidden stream mean, the on-GPU Markov chain and the confidence head.
+async function testDspark(device, r) {
+    const rng = makeRng(2026);
+    {   // A block of 5 at 40 over a ring of W + 5: no causal mask inside it.
+        const T = 5, H = 3, HD = 64, W = 12, ring = W + T, P = 40;
+        const wr = randF32(ring * HD, rng), q = randF32(T * H * HD, rng, 2), sk = randF32(H, rng);
+        const rowOf = (kind, i) => wr.subarray((i % ring) * HD, (i % ring + 1) * HD);
+        for (const [P0, label] of [[P, 'full ring'], [4, 'short history']]) {
+            const want = attnCPU(q, rowOf, T, H, HD, W, P0, new Int32Array(0), 0, sk, HD ** -0.5, true);
+            for (const b of builds(device).filter((bb) => !bb.dot4)) {
+                const o = makeStorage(device, T * H * HD * 4);
+                run(device, 'sparse_attn blk', (pass) => sparseAttn(device, pass, uploadF32(device, q), uploadF32(device, wr), null, null,
+                    uploadF32(device, sk), o, T, H, HD, ring, W, P0, 0, HD ** -0.5, { sg: b.sg, blk: true }));
+                r.close(`sparse_attn ${b.name}: DSpark block, ${label}`, await readF32(device, o, T * H * HD * 4), want, 2e-6);
+            }
+        }
+    }
+    {   // main_hidden: the stream mean into a slice of a wider row.
+        const T = 3, D = 70, NT = 3, ti = 1;
+        const x = randF32(T * 4 * D, rng);
+        const out = makeStorage(device, T * NT * D * 4);
+        run(device, 'stream_mean', (pass) => streamMean(device, pass, uploadF32(device, x), out, T, D, NT * D, ti * D));
+        const g = await readF32(device, out, T * NT * D * 4);
+        const want = new Float32Array(T * D);
+        let got = new Float32Array(T * D);
+        for (let t = 0; t < T; t++) {
+            for (let dd = 0; dd < D; dd++) {
+                let a = x[t * 4 * D + dd];
+                for (let st = 1; st < 4; st++) a = Math.fround(a + x[(t * 4 + st) * D + dd]);
+                want[t * D + dd] = Math.fround(a / 4);
+                got[t * D + dd] = g[t * NT * D + ti * D + dd];
+            }
+        }
+        r.assert('stream_mean: the 4 streams summed in order, / 4, into its slice', same(got, want));
+    }
+    // The Markov chain: logits[i] += head . embed[tok[i]], tok[i+1] = argmax.
+    for (const [V, R, fmt] of [[1001, 32, 'f32'], [1001, 32, 'q8'], [777, 256, 'q8'], [777, 256, 'f32']]) {
+        const B = 4, D = 48;
+        const head = randF32(V * R, rng), emb = randF32(V * R, rng);
+        const upl = (a) => {
+            if (fmt === 'f32') return { buf: uploadF32(device, a), deq: a };
+            const { q, scales } = quantizeQ8(a, V, R, 64);
+            const ng = Math.ceil(R / 64);
+            return { buf: uploadQ8(device, new Uint8Array(q.buffer), scales, 64),
+                     deq: Float32Array.from(q, (v, i) => v * scales[Math.floor(i / R) * ng + Math.floor((i % R) / 64)]) };
+        };
+        const H = upl(head), E = upl(emb);
+        const lg = randF32(B * V, rng, 3);
+        const tok0 = 17;
+        // CPU: the chain, in f64 sums.
+        const wantL = Float32Array.from(lg), ids = [tok0], me = new Float32Array(B * R);
+        for (let i = 0; i < B; i++) {
+            for (let k = 0; k < R; k++) me[i * R + k] = E.deq[ids[i] * R + k];
+            let best = 0;
+            for (let v = 0; v < V; v++) {
+                wantL[i * V + v] += dotRow(H.deq, v * R, me, i * R, R);
+                if (wantL[i * V + v] > wantL[i * V + best]) best = v;
+            }
+            ids.push(best);
+        }
+        const L = uploadF32(device, lg), tok = uploadF32(device, new Float32Array(1 + 2 * B).fill(0));
+        device.queue.writeBuffer(tok, 0, new Float32Array([tok0]));
+        const ME = makeStorage(device, B * R * 4), part = makeStorage(device, dsparkPartWords(V) * 4);
+        run(device, 'dspark_markov', (pass) => dsparkMarkov(device, pass, L, tok, H.buf, E.buf, ME, part, B, V, R));
+        const gIds = Array.from(await readF32(device, tok, (1 + B) * 4), Math.round);
+        r.assert(`dspark_markov ${fmt} R=${R}: the chain's ids [${gIds.slice(1)}]`, gIds.join() === ids.join());
+        r.close(`dspark_markov ${fmt} R=${R}: logits with the bias`, await readF32(device, L, B * V * 4), wantL, rel(wantL, 2e-6));
+        r.close(`dspark_markov ${fmt} R=${R}: the embeddings kept`, await readF32(device, ME, B * R * 4), me, 1e-6);
+        if (fmt === 'f32' && R === 32) {
+            // Confidence: [h, me] . w per row.
+            const h = randF32(B * D, rng), w = randF32(D + R, rng);
+            const out = makeStorage(device, (1 + 2 * B) * 4);
+            run(device, 'dspark_conf', (pass) => dsparkConf(device, pass, uploadF32(device, h), ME, uploadF32(device, w), out, B, D, R, 1 + B));
+            const want = Float32Array.from({ length: B }, (_, t) => dotRow(h, t * D, w, 0, D) + dotRow(me, t * R, w, D, R));
+            r.close('dspark_conf: [hidden, markov embedding] . w', (await readF32(device, out, (1 + 2 * B) * 4)).subarray(1 + B), want, rel(want, 2e-6));
+        }
+    }
+}
+
 export async function testsDsv41(device, r) {
+    await testDspark(device, r);
     await testQuantX32(device, r);
     await testMoeFp4(device, r);
     await testRouteSqsp(device, r);

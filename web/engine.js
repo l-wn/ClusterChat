@@ -13,14 +13,15 @@ import { adapterLabel, gpuFingerprint, safeCeilingBytes, trimRangeToCeiling, CEI
 import { checkDims, scratchBytes } from './model/model.js';
 import { claimCost, claimPositions, EXPERT_VRAM } from './model/budget.js';
 import { autoMode } from './moe-settings.js';
-import { loadManifest, loadBlock, loadEmbed, loadHead, loadMtp, dimsFromManifest,
+import { loadManifest, loadBlock, loadEmbed, loadHead, loadMtp, loadDspark, dimsFromManifest,
          expertsDesc, loadFileInto, activeWeights, destroyTensors } from './model/loader.js';
 import { makePle, httpPleReader } from './ple.js';
+import { tokenMap, EngramHasher, EngramRows, httpEngramReader } from './engram.js';
 import { makeExpertStore, expertHostPlan, defaultExpertRam, UPLOAD_COST } from './model/experts.js';
 import { ingestExperts, OpfsExpertReader, persistStorage, expertFileName,
          expertKey, EXPERT_DISK_DIR } from './model/expert-disk.js';
 import { Runner, KEEP_WARM_MS, COALESCE_WINDOW } from './model/stage.js';
-import { encode, createStreamDecoder, source as tokenizerSource } from './model/tokenizer.js';
+import { encode, createStreamDecoder, source as tokenizerSource, loadTokenizerJson } from './model/tokenizer.js';
 import { isSource, openSource } from './model/sources.js';
 import { runAllTests } from './dev/kernels.test.js';
 import { setWgslLanguageFeatures } from './model/kernels-dsv41.js';
@@ -30,7 +31,7 @@ import { Mesh } from './net.js';
 import { makeRouter, makeConversation, T_MAX } from './route.js';
 import { blockBytes, expertCacheBytes, expertFileBytes, endBytes, mtpBytes, floorBlocks, positions, blockRange,
          describeRange, DEFAULT_CTX, SLOTS, OFFLOAD_DEFAULT_BYTES,
-         SESSIONS, SNAP_SLOTS, runnerSessions, runnerSnaps, runnerCtx } from './split.js';
+         SESSIONS, SNAP_SLOTS, runnerSessions, runnerSnaps, runnerCtx, dsparkSpan } from './split.js';
 
 // How long a Runner must be idle before #growClaim() takes another step, so
 // downloads and warm-ups do not compete with live chats.
@@ -136,6 +137,10 @@ export class Engine {
     // read ple.bin from disk (cli/ple.js) instead of HTTP ranges.
     #ple = null;
     #pleReader = null;
+    // DeepSeek-V4.1's Engram: { cfg, hasher, tables, reader }. #engramReader
+    // is an optional factory (cfg, baseUrl, manifest) => reader (cli/engram.js).
+    #engram = null;
+    #engramReader = null;
     // The context window serve() sized this tab's Runner for. Null for a tab
     // that only chats; ctxMax then reads the mesh's.
     #ctx = null;
@@ -152,6 +157,11 @@ export class Engine {
     #targetDepth = 1;        // minimum mesh coverage depth growth aims for before parking
     #mtpTried = null;        // the runner the MTP head was last tried on
     #mtpWanted = false;      // load the MTP head at the head (constructor option)
+    #dsparkWanted = false;   // load DeepSeek V4.1's DSpark drafter at the head (constructor option)
+    #dsparkBlock = null;     // its runtime block size (null: the trained size)
+    #dsDebug = null;         // test-only Runner knobs (constructor option)
+    #netDebug = null;        // test-only Mesh knobs: { highWater, pace } (constructor option)
+    #dsparkTried = null;     // `${lo}-${hi}` of the runner it was last tried on
     #keepWarm = true;        // run the keep-warm kernel while serving (constructor option)
     #batch = true;           // run queued chats' jobs in one pass (constructor option)
     #sp = 0;                 // blocks/sec measured by warmup() in #fill()
@@ -187,15 +197,25 @@ export class Engine {
     // `share`: the runner content-addresses the pages a prompt fills, so a
     // later chat with the same prefix can be handed them (stage.js
     // #indexPages; off with ?share=0).
-    constructor({ onEvent = () => {}, mtp = false, warm = true, batch = true,
-                  share = true, pleReader = null, expertDisk = null,
-                  targetDepth = 1, ceilingHeadroom = CEILING_HEADROOM } = {}) {
+    // `dspark`: on a DeepSeek V4.1 checkpoint with a DSpark drafter, the peer
+    // holding the head and the target layers loads it (default: as `mtp`).
+    // `dsparkBlock`: its draft block size (default: the trained size).
+    // `dsDebug`: test-only Runner knobs (stage.js; e.g. `{ noFence: true }`,
+    // tools/mesh.gpu.test.mjs's --no-fence mutation check).
+    constructor({ onEvent = () => {}, mtp = false, dspark = mtp, dsparkBlock = null, warm = true, batch = true,
+                  share = true, pleReader = null, engramReader = null, expertDisk = null,
+                  targetDepth = 1, ceilingHeadroom = CEILING_HEADROOM, dsDebug = null, netDebug = null } = {}) {
         this.#onEvent = onEvent;
+        this.#dsDebug = dsDebug;
+        this.#netDebug = netDebug;
         this.#mtpWanted = mtp;
+        this.#dsparkWanted = !!dspark;
+        this.#dsparkBlock = dsparkBlock;
         this.#keepWarm = warm;
         this.#batch = batch;
         this.#share = share;
         this.#pleReader = pleReader;
+        this.#engramReader = engramReader;
         this.#expertDisk = expertDisk;
         this.#targetDepth = Math.max(1, targetDepth);
         this.#ceilingHeadroom = ceilingHeadroom;
@@ -216,7 +236,7 @@ export class Engine {
                      vramLimit = Infinity, grow = false, onEvent = () => {},
                      load = null, growRetryMs = GROW_RETRY_MS,
                      openDevice = null, serveArgs = null,
-                     manifest = null, offload = null, reader = null, ple = null,
+                     manifest = null, offload = null, reader = null, ple = null, engram = null,
                      targetDepth = 1, ceilingBytes = Infinity,
                      ceilingHeadroom = CEILING_HEADROOM, gpuLabel = null,
                      webglRenderer = null } = {}) {
@@ -238,6 +258,7 @@ export class Engine {
         engine.#offload = offload ? offloadOpts(offload) : null;
         engine.#reader = reader;
         engine.#ple = ple;
+        engine.#engram = engram;
         engine.#canPrompt = true;
         engine.#role = runner ? 'worker' : 'spectator';
         engine.#vramLimit = vramLimit;
@@ -293,6 +314,9 @@ export class Engine {
         this.#gpu = gpu;
         const net = new Mesh({
             ...meshPlatform,
+            // Test-only: `{ highWater, pace }` (net.js; tools/mesh.gpu.test.mjs).
+            ...(Number.isFinite(this.#netDebug?.highWater) && { highWater: this.#netDebug.highWater }),
+            ...(this.#netDebug?.pace === false && { pace: false }),
             room,
             chats,
             sessions,
@@ -300,7 +324,7 @@ export class Engine {
             ctx,
             relayOnly,
             ran: () => this.#router?.ran ?? 0,
-            onMessage: (h, payload, raw, from) => this.#router.route(h, payload, raw, from),
+            onMessage: (h, payload, raw, from, side) => this.#router.route(h, payload, raw, from, side),
             onChange: () => { this.#wakeGrowth(); this.#emit('change'); },
             onRelease: (want, got) => this.#onReclaimLost(want, got),
         });
@@ -308,6 +332,7 @@ export class Engine {
         this.#router = makeRouter({
             net,
             ple: () => this.#ple,
+            engram: () => this.#engram,
             // The scope chats are stored and checked under. Not the invite.
             mesh: room?.historyTag ?? 'global',
             runner: () => this.#runner,
@@ -345,8 +370,23 @@ export class Engine {
             const base = this.#baseUrl ?? await activeWeights();
             this.#ple = { cfg, reader: this.#pleReader?.(cfg, base) ?? httpPleReader(base, cfg) };
         }
+        if (manifest.engram) {
+            const base = this.#baseUrl ?? await activeWeights();
+            const tk = await loadTokenizerJson(base);
+            const { map, classes } = tokenMap(tk);
+            if (classes !== manifest.engram.compressed_vocab) {
+                throw new Error(`engram compressed_vocab mismatch: tokenizer produced ${classes} classes, `
+                    + `manifest expects ${manifest.engram.compressed_vocab}`);
+            }
+            const hasher = new EngramHasher(manifest.engram, map);
+            const reader = this.#engramReader?.(manifest.engram, base, manifest) ?? httpEngramReader(base);
+            const tables = manifest.engram.tables.map((t) => new EngramRows(t, reader));
+            this.#engram = { cfg: manifest.engram, hasher, tables, reader };
+        }
         this.#router.eos = manifest.eos_token_id ?? 0;
-        this.#router.hybrid = !!dimsFromManifest(manifest).hybrid;
+        const d0 = dimsFromManifest(manifest);
+        this.#router.hybrid = !!(d0.hybrid || d0.ds);
+        this.#router.ds = d0;
 
         this.#canPrompt = await encode('warm').then(() => true, (err) => {
             console.warn('no tokenizer:', err);
@@ -480,6 +520,7 @@ export class Engine {
 
             await this.#fill(device, d, lo, hi, slowMs, sessions, slots, this.ctxMax, pageTokens,
                              snapEvery, snapSlots, waitMs);
+            await this.#maybeDspark(device, d, this.#runner);
 
             const note = `Holding ${held} of ${manifest.model}: ${hi - lo} of ` +
                 `${positions(d.n_layer)} positions. This tab runs that stretch of every job ` +
@@ -640,8 +681,9 @@ export class Engine {
         const L = d.n_layer, N = positions(L);
 
         // Under expert offload the scratch holds a coalescing window of
-        // prefill chunks (stage.js #coalesce), not just one.
-        const tMax = this.#offload ? COALESCE_WINDOW * T_MAX : T_MAX;
+        // prefill chunks (stage.js #coalesce), except on d.ds where M4 runs
+        // uncoalesced single-session passes.
+        const tMax = this.#offload && !d.ds ? COALESCE_WINDOW * T_MAX : T_MAX;
         device.pushErrorScope('out-of-memory');
         device.pushErrorScope('validation');
         const runner = new Runner(device, d, { layers: [] },
@@ -652,6 +694,7 @@ export class Engine {
               ...(pageTokens ? { pageTokens } : {}),
               ...(snapEvery ? { snapEvery } : {}),
               ...(snapSlots ? { snapSlots } : {}),
+              ...(this.#dsDebug ? { dsDebug: this.#dsDebug } : {}),
               ...(waitMs !== undefined ? { waitMs } : {}) });
         const validation = await device.popErrorScope();
         const oom = await device.popErrorScope();
@@ -678,9 +721,24 @@ export class Engine {
             }
             if (layers.length) {
                 const o = this.#offload;
-                if (o.want === 'auto') {
-                    const parked = layers.reduce((n, l) => n + expertFileBytes(d, l + blockLo), 0);
-                    o.mode = autoMode(parked, o.ramBytes, UPLOAD_COST);
+                const parked = layers.reduce((n, l) => n + expertFileBytes(d, l + blockLo), 0);
+                if (o.want === 'auto') o.mode = autoMode(parked, o.ramBytes, UPLOAD_COST);
+                // Where the experts went and why, for a log line (the CLI
+                // prints it: `--ram` and `--experts` are its knobs).
+                {
+                    const g = (b) => b >= 2 ** 30 ? `${(b / 2 ** 30).toFixed(1)} GiB`
+                        : `${Math.ceil(b / 2 ** 20)} MiB`;
+                    const need = parked * UPLOAD_COST;
+                    const why = o.mode === 'ram'
+                        ? `${g(parked)} of experts parked in RAM, ~${g(need)} real at ${UPLOAD_COST}x`
+                            + `, of ${g(o.ramBytes)} lent`
+                        : o.want === 'auto'
+                            ? `the slice's ${g(parked)} of experts need ~${g(need)} of RAM at `
+                                + `${UPLOAD_COST}x, ${g(o.ramBytes)} is lent`
+                            : `${g(parked)} of experts read from disk on a miss`;
+                    this.#emit('status', { code: 'experts', mode: o.mode, want: o.want,
+                        expertBytes: parked, ramBytes: o.ramBytes, uploadCost: UPLOAD_COST,
+                        text: `experts: ${o.mode}${o.want === 'auto' ? ' (auto)' : ''}: ${why}` });
                 }
                 // Sized to the claim unless the URL set it; the selection
                 // buffer (rows × K ids) comes out of the same budget.
@@ -742,6 +800,10 @@ export class Engine {
                 await this.#takeExperts(store, p - 1, p - 1 - blockLo, progress(`${what} · experts`));
                 if (this.#runner !== runner) throw new Error('the GPU was lost while downloading');
             }
+            if (p >= 1 && p <= L && d.ds?.engram?.layers.includes(p - 1)) {
+                await this.#engram?.reader?.prepareLayer?.(p - 1, progress(`${what} · engram`));
+                if (this.#runner !== runner) throw new Error('the GPU was lost while downloading');
+            }
             runner.append(weights);
             const warm = await this.#check(runner);
             if (this.#runner !== runner) throw new Error('the GPU was lost during a warm-up pass');
@@ -789,6 +851,13 @@ export class Engine {
         for (;;) {
             const r = this.#runner;
             if (!r || this.#device !== device) return;
+            // DeepSeek V4.1: a head holder that has grown over the DSpark
+            // drafter's target layers takes the drafter.
+            if (this.#dsparkWanted && d.ds && d.mtp?.dspark && r.head && r.have === r.hi && !r.dspark
+                && this.#dsparkTried !== `${r.lo}-${r.hi}` && r.dsparkHolds()) {
+                await this.#maybeDspark(device, d, r);
+                continue;
+            }
             // An offloading runner does not grow: the store's slot pools were
             // split over the claim's offloaded layers once (experts.js
             // build()), and re-splitting them under live traffic is not worth
@@ -803,7 +872,8 @@ export class Engine {
             // No MTP under hyper-connections: the draft head predates the
             // stream format (its chain runs single-stream, and a qwen4 draft
             // chain could not get PLE rows either) — converted but not loaded.
-            if (this.#mtpWanted && r.head && r.have === r.hi && d.mtp && !d.hc
+            // DeepSeek V4.1's DSpark drafter is not an MTP head: dsv41.js loads it.
+            if (this.#mtpWanted && r.head && r.have === r.hi && d.mtp && !d.hc && !d.mtp.dspark
                 && !r.mtp && this.#mtpTried !== r) {
                 this.#mtpTried = r;
                 await this.#loadMtp(device, d, r);
@@ -836,7 +906,7 @@ export class Engine {
             // wakes the loop to fill the gap.
             const cov = net.coverage;
             const minD = cov?.r ?? (cov?.depths?.length ? Math.min(...cov.depths) : 0);
-            if (minD >= this.#targetDepth) {
+            if (minD >= this.#targetDepth && !this.#dsparkLeft(d, r)) {
                 if (this.#growPausedReason !== 'covered') {
                     this.#growPausedReason = 'covered';
                     this.#emit('status', {
@@ -862,6 +932,7 @@ export class Engine {
             const rightDepth = canRight ? depths[r.hi] : Infinity;
             const dir = !canLeft ? 'right'
                 : !canRight ? 'left'
+                : this.#dsparkLeft(d, r) ? 'left'
                 : leftDepth < rightDepth ? 'left'
                 : rightDepth < leftDepth ? 'right'
                 : side;
@@ -1006,6 +1077,9 @@ export class Engine {
                 }
 
                 weights = await this.#loadForGrowth(device, d, p, r);
+                if (p >= 1 && p <= L && d.ds?.engram?.layers.includes(p - 1)) {
+                    await this.#engram?.reader?.prepareLayer?.(p - 1);
+                }
 
                 if (this.#runner !== r) {
                     await rollback();
@@ -1069,6 +1143,57 @@ export class Engine {
                 });
                 return;
             }
+        }
+    }
+
+    // DeepSeek V4.1's DSpark placement rule: the drafter lives on the peer
+    // holding the head and every target layer (split.js dsparkSpan). A
+    // growing head holder short of them grows left toward them first.
+    #dsparkLeft(d, r) {
+        if (!this.#dsparkWanted || !d.ds || !d.mtp?.dspark || !r?.head) return false;
+        return r.lo > dsparkSpan(d)[0];
+    }
+
+    // Load the drafter onto `r` if it holds the head and the target layers
+    // and it fits under the VRAM limit. Otherwise say why: speculation then
+    // drafts from the chat only (route.js feed()'s n-gram lookup).
+    async #maybeDspark(device, d, r) {
+        if (!this.#dsparkWanted || !r || !d.ds || !d.mtp?.dspark || !r.head || r.dspark) return;
+        const key = `${r.lo}-${r.hi}`;
+        if (this.#dsparkTried === key) return;
+        this.#dsparkTried = key;
+        const p = d.mtp.dspark, [lo] = dsparkSpan(d);
+        const fallback = 'Speculative decoding drafts from the chat only.';
+        if (!r.dsparkHolds()) {
+            this.#emit('status', { code: 'mtp', text: `Not loading the DSpark drafter: it needs blocks `
+                + `${p.targets.join(', ')} and the head on one peer (positions ${lo}–${positions(d.n_layer) - 1}), `
+                + `and this tab holds ${describeRange(r.lo, r.hi, d.n_layer)}. ${fallback}` });
+            return;
+        }
+        const wteBytes = r.embed ? 0 : endBytes(d, 'embed');
+        const needed = r.vramBytes + mtpBytes(d, { nMax: r.nMax, sessions: r.sessions, offload: !!r.experts })
+            + wteBytes;
+        const cap = Math.min(this.#vramLimit, this.#ceilingBytes);
+        if (needed > cap) {
+            this.#emit('status', { code: 'mtp', text: `Not loading the DSpark drafter: it would take this tab to `
+                + `${gib(needed)}, past its ${gib(cap)} VRAM limit. ${fallback}` });
+            return;
+        }
+        let wte = null;
+        try {
+            this.#emit('status', { code: 'mtp', text: 'Loading the DSpark drafter…' });
+            const { manifest, baseUrl } = this;
+            const m = await loadDspark(device, { baseUrl, manifest, d });
+            if (!r.embed) wte = await loadEmbed(device, { baseUrl, manifest, d, have: r.w });
+            device.pushErrorScope('out-of-memory');
+            await r.schedule(() => r.attachDspark(m, { wte: wte?.wte ?? null, wteBytes: wte?.bytes ?? 0,
+                                                     ...(this.#dsparkBlock && { blockSize: this.#dsparkBlock }) }));
+            const oom = await device.popErrorScope();
+            if (oom) throw new Error(`GPU ran out of memory (${oom.message || 'out of memory'})`);
+            this.#emit('status', { code: 'mtp', text: `Holding the DSpark drafter (${gib((m.bytes ?? 0) + (wte?.bytes ?? 0))}, `
+                + `block ${r.dsparkBlock}): speculative decoding drafts with it here.` });
+        } catch (err) {
+            this.#emit('status', { code: 'mtp', cause: err, text: `Could not load the DSpark drafter (${err.message}). ${fallback}` });
         }
     }
 
@@ -1310,9 +1435,9 @@ export class Engine {
             + `${(adapter.limits.maxBufferSize / 2 ** 20).toFixed(0)} MiB)`);
         this.#emit('progress', { text: `GPU: ${gpu}` });
 
-        // 2 GiB fits Qwen3.8-27B's ~1.27 GiB q8 wte and lm_head. Clamped to
-        // the adapter's limit below.
-        const want = 2 * (1 << 30);
+        // 4 GiB fits Qwen3.8-27B's ~1.27 GiB q8 wte/lm_head and DeepSeek-V4.1's
+        // ~2.11 GiB 384-expert MXFP4 slice tables. Clamped to adapter limits.
+        const want = 4 * 2 ** 30;
         // `timestamp-query` is used only by profiled jobs (model/gpuprof.js).
         // Without it a profile has only CPU phases. `subgroups` and the
         // adapter's full workgroup memory select the faster builds of the
@@ -1325,6 +1450,7 @@ export class Engine {
             requiredLimits: {
                 maxBufferSize: Math.min(want, adapter.limits.maxBufferSize),
                 maxStorageBufferBindingSize: Math.min(want, adapter.limits.maxStorageBufferBindingSize),
+                maxStorageBuffersPerShaderStage: Math.min(16, adapter.limits.maxStorageBuffersPerShaderStage),
                 maxComputeWorkgroupStorageSize: adapter.limits.maxComputeWorkgroupStorageSize,
             },
         });
@@ -1460,6 +1586,7 @@ export class Engine {
             }
             await this.#fill(device, d, lo, hi, 0, a.sessions, a.slots, a.ctx, a.pageTokens,
                              a.snapEvery, a.snapSlots, a.waitMs);
+            await this.#maybeDspark(device, d, this.#runner);
             this.#emit('status', {
                 code: 'gpu-recovered',
                 text: `Lending again, holding ${describeRange(lo, hi, d.n_layer)}.`,
@@ -1546,7 +1673,9 @@ export class Engine {
 
     // Shared setup: the prompt's ids, the budget, and which limit applies.
     async #prepare(text, { temp, topK, topP, rep, freq, pres, ngram, maxTokens = Infinity, prof = 0,
-                           spec = false, allowSpecial = false, parts = null }) {
+                           spec = false, specConf = null, specBlock = null, pipelined = false,
+                           pipeFloor = null, pipeDepth = null, pipeLazy = null, pipeTest = null,
+                           wire = null, allowSpecial = false, parts = null }) {
         this.#stopRequested = false;
         this.#router.resetRepairs();
         // `rep`/`freq`/`pres`/`ngram` are passed through. The router turns
@@ -1554,7 +1683,26 @@ export class Engine {
         // the token ids and the head has the logits row.
         // `spec`: the head drafts and verifies (closed loop only; see
         // route.js feed()).
-        const opts = { temp, topK, ...(topP != null && { topP }), rep, freq, pres, ngram, prof, spec };
+        // DeepSeek V4.1 verifies on its own path (stage.js #ds*; S3) and drafts
+        // with DSpark where the head holder loaded it, else from the chat.
+        // `specConf` / `specBlock`: the DSpark knobs (route.js specKnobs).
+        // `pipelined` (with `spec`; DeepSeek V4.1 with the DSpark drafter):
+        // the head streams each block as one-row frames, several in flight
+        // (route.js pipeStep(), S4b); `pipeFloor` / `pipeDepth` / `pipeLazy`
+        // its knobs (route.js pipeKnobs) and `pipeTest` a test hook.
+        // `wire: 'q8'` (DeepSeek V4.1; ignored elsewhere): the rows between
+        // peers go as q8 instead of f16 (net.js quantQ8), about half the
+        // bytes, not bit-exact. A one-peer path sends no rows either way.
+        const useSpec = !!spec;
+        const opts = { temp, topK, ...(topP != null && { topP }), rep, freq, pres, ngram, prof, spec: useSpec,
+                       ...(wire === 'q8' && { wire }),
+                       ...(useSpec && Number.isFinite(specConf) && { specConf }),
+                       ...(useSpec && Number.isInteger(specBlock) && { specBlock }),
+                       ...(useSpec && pipelined && { pipelined: true,
+                           ...(Number.isInteger(pipeFloor) && { pipeFloor }),
+                           ...(Number.isInteger(pipeDepth) && { pipeDepth }),
+                           ...(pipeLazy === false && { pipeLazy }),
+                           ...(pipeTest && { pipeTest }) }) };
         const samples = [];
         this.#lastProfile = { level: prof, samples };
         const promptIds = parts ? await encode(parts) : await encode(text, { allowSpecial });
@@ -1572,6 +1720,7 @@ export class Engine {
     async *#closedLoop(text, options) {
         const { opts, samples, promptIds, budget, ceiling } = await this.#prepare(text, options);
         const keep = (kind, n, a) => samples.push({ kind, n, rt: a.rt, loop: true, closed: a.closed,
+            ...(a.draft && { draft: true }), ...(a.spec && { spec: a.spec }), ...(a.pipe && { pipe: a.pipe }),
             ...(a.link && { link: a.link }), trace: a.trace ?? [] });
 
         // The router sends every chunk but the last as prefill, several in
@@ -1695,6 +1844,9 @@ export class Engine {
         const ple = this.#ple;
         this.#ple = null;
         Promise.resolve(ple?.reader?.close?.()).catch((err) => console.warn('ple reader close:', err));
+        const engram = this.#engram;
+        this.#engram = null;
+        Promise.resolve(engram?.reader?.close?.()).catch((err) => console.warn('engram reader close:', err));
         this.#net?.stop();
         try { runner?.destroy?.(); } catch { /* already gone */ }
         dev?.destroy?.();

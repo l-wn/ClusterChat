@@ -13,8 +13,11 @@
 
 import { penaltyState } from './model/sampling.js';
 import { lookup, makeDepth, pickDepth, noteDepth, MIN_DRAFTS } from './draft.js';
-import { SPEC_COLS, DEFAULT_CTX, rowWidth } from './split.js';
+import { SPEC_COLS, DEFAULT_CTX, DS_SPEC_DEPTH, rowWidth, dsparkSpan, wireRowBytes, dsSideRowBytes }
+    from './split.js';
+import { SEND_HIGH_WATER } from './net.js';
 import { pleRowIds, fetchPleRows, plePrevOf } from './ple.js';
+import { engramInputs } from './engram.js';
 import { fromF16 } from './f16.js';
 
 // Longest run of tokens in one job. Chosen for latency: net.js fragments a
@@ -25,6 +28,14 @@ export const T_MAX = 64;
 // peers on a path then work on different chunks at the same time. Each chunk
 // can sit in a runner's queue ahead of other chats' jobs, so this stays small.
 export const PREFILL_WINDOW = 4;
+
+// DeepSeek V4.1's prefill window is also sized in bytes: the chunks of one
+// prompt in flight, at the request's row wire (f16 or q8) plus the most side
+// payload a row carries, stay under this. One link can then hold a whole
+// window with room for other sessions' jobs, below net.js's SEND_HIGH_WATER.
+// At the release's dims a 64-row chunk is ~2.7 MiB at f16 (2 in flight) and
+// ~1.5 MiB at q8 (4).
+export const FILL_BYTES = Math.floor(SEND_HIGH_WATER * 3 / 4);
 
 // Halvings of `prefillWindow` that observed loss may force: 4 -> 2 -> 1 chunks
 // in flight. The response to loss has to be to send less; nothing else in the
@@ -135,6 +146,13 @@ const EARLY = 8;
 // ids.
 let minted = 0;
 
+// Pipelined speculation (S4b): a loop's epochs are `loop.id * EPOCH_SPAN`
+// plus its cancels, so every later loop of a session (loop ids only grow, per
+// enqueuer) fences every frame of an earlier one on every peer, and a cancel
+// within a loop fences the frames streamed before it.
+const EPOCH_SPAN = 2 ** 20;
+export const epochBase = (loopId) => (loopId ?? 0) * EPOCH_SPAN;
+
 // Whether any repetition setting needs the token history.
 export const penalized = (opts) =>
     (opts.rep ?? 1) !== 1 || opts.freq > 0 || opts.pres > 0 || (opts.ngram ?? 0) >= 2;
@@ -207,6 +225,8 @@ export function makeRouter({
     // qwen4's PLE: () => { cfg, reader } (web/ple.js) once the engine loaded
     // a manifest with an n-gram table; () => null otherwise.
     ple = () => null,
+    // DeepSeek-V4.1's Engram: () => { cfg, hasher, tables, reader } once loaded.
+    engram = () => null,
     ctxMax = () => DEFAULT_CTX,    // the mesh's context window, in tokens
     jobTimeout = JOB_TIMEOUT,
     ackTimeout = ACK_TIMEOUT,
@@ -292,10 +312,27 @@ export function makeRouter({
 
     let backoff = 0;               // halvings of prefillWindow in force
     let clean = 0;                 // consecutive acks with no re-arm
+    // DeepSeek V4.1's dims, from the manifest (the `ds` setter), else null.
+    // Their jobs are paced on a full link instead of refused (net.js send()'s
+    // `pace`), their prefill window is sized in bytes (FILL_BYTES), and only
+    // they may ask for q8 rows (`wire`).
+    let dsDims = null;
+    const paced = (h) => ({ pace: !!dsDims && h?.k === 'job' });
+
+    // Bytes of one T_MAX prefill chunk on the wire, for DeepSeek V4.1 at row
+    // wire `wire`; 0 for any other model.
+    const chunkBytes = (wire) => (dsDims
+        ? T_MAX * (wireRowBytes(rowWidth(dsDims), wire) + dsSideRowBytes(dsDims, ctxMax())) : 0);
 
     // Chunks of one prompt in flight, after any backoff. Read per chunk, so a
     // window that shrinks mid-prompt takes effect on the next one.
-    const window = () => Math.max(1, prefillWindow >> backoff);
+    const window = (wire = 'f16') => {
+        const bytes = chunkBytes(wire);
+        const cap = bytes > 0 ? Math.max(1, Math.floor(FILL_BYTES / bytes)) : prefillWindow;
+        return Math.max(1, Math.min(prefillWindow, cap) >> backoff);
+    };
+    // The row wire a request asks for: q8 only on DeepSeek V4.1.
+    const wireOf = (opts) => (dsDims && opts?.wire === 'q8' ? 'q8' : null);
 
     // An ack wait was re-armed on an open link: the link is losing packets.
     function stalling() {
@@ -338,11 +375,11 @@ export function makeRouter({
     // peer on the other end of the channel it arrived on, or null for a message
     // this tab produced. `from` comes from the connection, not the header, so
     // the reverse path is authenticated.
-    function route(h, payload, raw = null, from = null) {
+    function route(h, payload, raw = null, from = null, side = null) {
         // A probe routes by cursor, as a job does, so it measures and pins the
         // path the jobs will take. Everything else is addressed.
         const mine = h.k === 'job' || h.k === 'probe' ? iCanRun(h.pos) : h.to === net.id;
-        if (mine) return deliver(h, payload, from);
+        if (mine) return deliver(h, payload, from, side);
         if (h.to != null && !net.has(h.to)) return;   // its addressee left
 
         // Relay an answer only from a peer that could have produced or carried it.
@@ -359,9 +396,9 @@ export function makeRouter({
                     remember(h.s, h.pos, from);
                     return fail(h, null);
                 }
-                return forward({ ...h, ttl }, payload, null, from, from);
+                return forward({ ...h, ttl }, payload, null, from, from, undefined, side);
             }
-            return forward(h, payload, raw, from);
+            return forward(h, payload, raw, from, null, undefined, side);
         }
         // A peer that cannot run the probe's cursor relays it, exactly as it
         // relays a job it cannot run: it computes nothing, so it adds nothing
@@ -426,7 +463,7 @@ export function makeRouter({
     // `notify: false`, immediate send failures do not trigger repair() or
     // fail() — used by feed() so the enqueuer receives `fed: false` instead of
     // an `err` + rebuild.
-    function forward(h, payload, raw = null, from = null, skip = null, { notify = true } = {}) {
+    function forward(h, payload, raw = null, from = null, skip = null, { notify = true } = {}, side = null) {
         // Keyed by the cursor the job leaves at (runJob() already moved it), so
         // `upstream` and `routes` share keys and fail() can look it up.
         // Recorded before the send so it is set even when the send fails.
@@ -437,12 +474,12 @@ export function makeRouter({
         const all = hops(h.s, h.pos);
         const cands = skip != null ? all.filter((id) => id !== skip) : all;
         for (const to of cands) {
-            if (!net.send(to, raw ?? h, payload)) continue;
+            if (!net.send(to, raw ?? h, payload, side, paced(h))) continue;
             // `outbound` keeps the latest job, to re-send if this boundary
             // breaks. A successful crossing resets the repair budget. A replay
             // does neither: it is part of a repair, and counting it would let
             // two peers reset each other's budget indefinitely.
-            if (!h.replay) { put(outbound, key, h); fixes.delete(key); armAck(key, h, payload, raw, to); }
+            if (!h.replay) { put(outbound, key, h); fixes.delete(key); armAck(key, h, payload, raw, to, side); }
             pin(h.s, h.pos, to);
             return true;
         }
@@ -456,7 +493,7 @@ export function makeRouter({
 
         // Only a pinned boundary is repaired. Unpinned, the loop above already
         // tried every candidate.
-        if (routes.has(key) && repair(h, payload, raw, cands[0] ?? skip ?? null)) return true;
+        if (routes.has(key) && repair(h, payload, raw, cands[0] ?? skip ?? null, side)) return true;
         fail(h, cands[0] ?? null);
         return false;
     }
@@ -630,11 +667,11 @@ export function makeRouter({
     // The first wait is this peer's retransmit estimate (ackRto) plus the
     // message's size at ACK_RATE, since the queue empties into SCTP before the
     // bytes arrive.
-    function armAck(key, h, payload, raw, to) {
+    function armAck(key, h, payload, raw, to, side = null) {
         clearAck(key);   // a new send at this boundary replaces any earlier wait
         const wait = { to, past: h.past, sentAt: performance.now(),
                        queued: net.buffered?.(to) ?? 0, step: 0, waits: 0 };
-        const bytes = raw?.byteLength ?? payload?.byteLength ?? 0;
+        const bytes = raw?.byteLength ?? ((payload?.byteLength ?? 0) + (side?.byteLength ?? 0));
         const first = ackRto(to) + bytes / ackRate * 1000;
         const expire = () => {
             const queued = net.buffered?.(to) ?? 0;
@@ -664,9 +701,12 @@ export function makeRouter({
                     + `${(ackCap / 1000).toFixed(1)}s on an open link. Treating it as dead.`);
             }
             acks.delete(key);
+            // Whatever of this session still waits to be paced onto the link
+            // goes no further: the session is failed or repaired from here.
+            net.unpace?.(to, h.s);
             // Backed up and not draining: a busy refusal.
             if (net.backedUp?.(to)) return fail(h, to, true);
-            if (routes.has(key) && repair(h, payload, raw, to)) return;
+            if (routes.has(key) && repair(h, payload, raw, to, side)) return;
             fail(h, to);
         };
         wait.timer = setTimeout(expire, first);
@@ -781,18 +821,26 @@ export function makeRouter({
     // Refuses when the log is shorter than `upto`. A log restarted after its
     // session was released or evicted here can be shorter than the job, and
     // replaying past its end would send rows of zeros as the residual stream.
-    function replay(s, key, at, upto, to) {
+    function replay(s, key, at, upto, to, wire = null) {
         const log = runner()?.logs.get(s)?.get(at);
         if (!log || log.len < upto) return false;
-        // A replayed job carries no ids, so a new holder below the PLE block
-        // could not recompute its injection rows. Only a sub-minimum claim
-        // puts a boundary there; the enqueuer rebuilds instead.
+        // A replayed job carries no ids, so a new holder below the PLE or
+        // Engram blocks could not recompute their injection rows. Only a
+        // sub-minimum claim puts a boundary there; the enqueuer rebuilds instead.
         if (ple() && at <= ple().cfg.layer + 1) return false;
+        if (engram() && at <= engMaxPos()) return false;
         const H = rowWidth(runner().d);   // the boundary row: every hc stream
         for (let i = 0; i < upto; i += T_MAX) {
             const n = Math.min(T_MAX, upto - i);
-            const h = { k: 'job', s, key, from: net.id, pos: at, past: i, n, replay: true };
-            if (!net.send(to, h, log.rows.subarray(i * H, (i + n) * H))) return false;
+            const sideSlice = log.sliceSide?.(i, n) ?? null;
+            // The failed job's row wire: q8 is a function of each row alone,
+            // so the replay frames the bytes the next peer first received.
+            const h = { k: 'job', s, key, from: net.id, pos: at, past: i, n, replay: true,
+                        ...(wire && { wire }),
+                        ...(sideSlice?.meta && { side: sideSlice.meta }) };
+            if (!net.send(to, h, log.rows.subarray(i * H, (i + n) * H), sideSlice?.bytes ?? null, paced(h))) {
+                return false;
+            }
         }
         return true;
     }
@@ -808,7 +856,7 @@ export function makeRouter({
     //
     // Links are ordered and Runner.run queues, so the chunks and the job after
     // them execute in order at every hop.
-    function repair(h, payload, raw, failed) {
+    function repair(h, payload, raw, failed, side = null) {
         if (h.past > maxLocalReplay) return false;
 
         const key = `${h.s}|${h.pos}`;
@@ -818,11 +866,11 @@ export function makeRouter({
         routes.delete(key);                      // so hops() ranks every holder
         for (const to of hops(h.s, h.pos)) {
             if (to === failed) continue;
-            if (!replay(h.s, h.key, h.pos, h.past, to)) continue;
-            if (!net.send(to, raw ?? h, payload)) continue;
+            if (!replay(h.s, h.key, h.pos, h.past, to, h.wire ?? null)) continue;
+            if (!net.send(to, raw ?? h, payload, side, paced(h))) continue;
             put(fixes, key, (fixes.get(key) ?? 0) + 1);
             pin(h.s, h.pos, to);
-            if (!h.replay) armAck(key, h, payload, raw, to);   // the replacement may be dead too
+            if (!h.replay) armAck(key, h, payload, raw, to, side);   // the replacement may be dead too
             repaired++;
             onChange();
             // Tell the enqueuer (`h.from`). This is not an answer.
@@ -862,7 +910,7 @@ export function makeRouter({
                 busy: busy || undefined });
     }
 
-    function deliver(h, payload, from = null) {
+    function deliver(h, payload, from = null, side = null) {
         if (h.k === 'job') {
             // A set: a repair can hand the same session in from another peer,
             // and either may free it.
@@ -879,7 +927,7 @@ export function makeRouter({
                                      ...(r.overheadMs != null && { o: round(r.overheadMs) }),
                                  }) });
             }
-            return runJob(h, payload, from);
+            return runJob(h, payload, from, side);
         }
 
         // A probe this peer can run. Never acked and never answered with an
@@ -1051,7 +1099,10 @@ export function makeRouter({
         if (log && log.len >= sent.past + sent.n) {
             const H = rowWidth(runner().d);   // the boundary row: every hc stream
             const rows = log.rows.subarray(sent.past * H, (sent.past + sent.n) * H);
-            if (repair(sent, rows, null, null)) return;
+            const hasSideLog = typeof log.sliceSide === 'function';
+            const sideSlice = hasSideLog ? log.sliceSide(sent.past, sent.n) : null;
+            const sentH = hasSideLog ? { ...sent, side: sideSlice?.meta ?? undefined } : sent;
+            if (repair(sentH, rows, null, null, sideSlice?.bytes ?? null)) return;
         }
 
         // Otherwise one more hop back, through route() so the ttl is spent.
@@ -1127,7 +1178,16 @@ export function makeRouter({
 
         const far = cands[0];
         const end = (c) => c.at + net.reach(c.who, c.at);
-        const ok = cands.filter((c) => end(c) >= end(far));
+        let ok = cands.filter((c) => end(c) >= end(far));
+        // DeepSeek V4.1's DSpark drafter runs where one pass crosses its
+        // target layers and the head (split.js dsparkSpan): never hand a
+        // session to a peer that would finish the line from inside that
+        // span when an exit at or before it costs no extra hop.
+        const span = dsparkSpan(r.d ?? {});
+        if (span) {
+            const keep = ok.filter((c) => c.at <= span[0] || end(c) < net.positions);
+            if (keep.length) ok = keep;
+        }
         const me = loadOf(net.id);
         const them = ok.map((c) => loadOf(c.who));
         const take = (c) => {
@@ -1161,7 +1221,7 @@ export function makeRouter({
         // a slow peer looks as fast as a quick one, so until then the path is
         // the furthest.
         const timed = me.p != null && them.every((l) => l.p != null);
-        if (!timed) return take(far);
+        if (!timed) return take(ok[0]);
 
         // The exit after which the busier of the two carries least. Ties go
         // to the further exit, which `ok` lists first. An earlier exit hands
@@ -1206,7 +1266,7 @@ export function makeRouter({
                               path: [...(h.path ?? []), `${want}@${net.id}`] });
     }
 
-    async function runJob(h, hidden, from = null) {
+    async function runJob(h, hidden, from = null, side = null) {
         // At the entry, only the loop the enqueuer opened last may feed the
         // session. A head-fed job of any other loop is dropped. Such a job can
         // arrive when a late repair revives a loop after its reply ended or
@@ -1220,6 +1280,8 @@ export function makeRouter({
                 return console.warn(`dropped a job of loop ${h.loop?.id} of ${h.s}, which is no longer its loop`);
             }
         }
+        // A frame an earlier peer fenced: pass it on, computing nothing.
+        if (h.fenced) return passFenced(h);
         try {
             const t0 = performance.now();
             // At position 0 this peer has the ids, so it is the only one that
@@ -1238,6 +1300,13 @@ export function makeRouter({
             // chain's shape). The cursor settles as soon as run() is invoked,
             // not when it finishes, so the pipeline stays full.
             const pl = ple();
+            const eng = engram();
+            const rCur = runner();
+            const stopAt = rCur ? Math.max(h.pos + 1, Math.min(want, rCur.have)) : want;
+            const engWanted = eng && rCur && Array.isArray(h.ids) && !h.replay
+                ? eng.cfg.layers.map((L, li) =>
+                    (h.pos <= L + 1 && L + 1 < stopAt && rCur.holds(L + 1) ? li : -1)).filter((li) => li >= 0)
+                : [];
             const t1 = performance.now();
             let r;
             if (pl && Array.isArray(h.ids) && !h.replay
@@ -1254,13 +1323,32 @@ export function makeRouter({
                 try {
                     const pleRows = await rowsP;
                     await prior;
-                    running = runner().run(h, hidden, want, pleRows);
+                    running = runner().run(h, hidden, want, pleRows, side);
+                } finally {
+                    settle();
+                }
+                r = await running;
+            } else if (engWanted.length) {
+                const rowsP = engramInputs(
+                    eng.hasher,
+                    eng.tables.map((t, li) => (engWanted.includes(li) ? t : null)),
+                    h.ids,
+                    h.engPrev ?? [],
+                );
+                const prior = pleOrder.get(h.s);
+                let settle;
+                put(pleOrder, h.s, new Promise((res) => { settle = res; }));
+                let running;
+                try {
+                    const engRows = await rowsP;
+                    await prior;
+                    running = runner().run(h, hidden, want, engRows, side);
                 } finally {
                     settle();
                 }
                 r = await running;
             } else {
-                r = await runner().run(h, hidden, want);
+                r = await runner().run(h, hidden, want, null, side);
             }
             const t2 = performance.now();
             ran += h.n;            // token positions, so every peer counts the same work
@@ -1289,6 +1377,20 @@ export function makeRouter({
             const out = `${h.s}|${r.at}`;
             if (links.has(out)) hop.link = links.get(out);
             const trace = [...(h.trace ?? []), hop];
+            if (r.token !== undefined && h.loop?.pipe && h.epoch != null && closedLoop) {
+                // Pipelined speculation: this head is the coordinator. Only a
+                // committed frame (or the opener) is answered, after the next
+                // frames are on their way.
+                const a = pipeStep(h, r);
+                if (a?.serial == null) {
+                    if (a) {
+                        route({ k: 'tok', s: h.s, key: h.key, to: h.from, past: h.past, token: r.token,
+                                eos: a.eos, trace, fed: a.fed, head: net.id, pipe: a.stats,
+                                ...(links.has(`${h.s}|0`) && { link: links.get(`${h.s}|0`) }) });
+                    }
+                    return;
+                }
+            }
             if (r.token !== undefined) {
                 // A verify job answers with every token it kept: the accepted
                 // drafts and the sample after them. Nothing after end-of-text
@@ -1299,9 +1401,12 @@ export function makeRouter({
                 const token = tokens ? tokens[tokens.length - 1] : r.token;
                 // Send the next job first: it is on the critical path.
                 const looping = h.loop && closedLoop;
-                const fed = looping ? feed(h, token, tokens ?? [token], r.mtp) : false;
+                // What this verify's drafts were and how they did, for the
+                // profile (S5 calibrates the DSpark confidence from it).
+                const spec = h.drafts ? specStats(h, tokens ?? [token]) : null;
+                const fed = looping ? feed(h, token, tokens ?? [token], r.mtp, r.mtpConf) : false;
                 route({ k: 'tok', s: h.s, key: h.key, to: h.from, past: h.past, token,
-                        ...(tokens && { tokens }),
+                        ...(tokens && { tokens }), ...(spec && { spec }),
                         eos: token === eos, trace,
                         ...(looping && { fed, head: net.id,
                                          ...(links.has(`${h.s}|0`) && { link: links.get(`${h.s}|0`) }) }) });
@@ -1311,13 +1416,18 @@ export function makeRouter({
                 // which fills its KV from them. `replay` is copied by the
                 // spread, so a replay rebuilds caches to the end of the line.
                 // The peer that ran position 0 stamps `entry` for the head.
+                // A pipelined frame (`epoch`) keeps its one id to the head,
+                // which judges the frame by it (stage.js #dsPrepare).
+                const keepIds = h.mtp || h.epoch != null
+                    || (ple() && r.at <= ple().cfg.layer + 1)
+                    || (engram() && r.at <= engMaxPos());
                 forward({ ...h, pos: r.at,
+                          side: r.side?.meta ?? undefined,
                           ...(h.ttl !== undefined && { ttl: undefined }),
                           // ids are dropped at the first hand-off — except
-                          // for the MTP head, and below the PLE block, whose
-                          // holder recomputes its rows from them.
-                          ...(!h.mtp && !(ple() && r.at <= ple().cfg.layer + 1)
-                              && { ids: undefined }), trace,
+                          // for the MTP head, and below the PLE / Engram blocks,
+                          // whose holders recompute their rows from them.
+                          ...(!keepIds && { ids: undefined, engPrev: undefined }), trace,
                           ...(h.pos === 0 && { entry: net.id }),
                           // Where every cut so far fell and who ran it, for the
                           // page index's key (model/stage.js's #pageKey). Only
@@ -1329,7 +1439,7 @@ export function makeRouter({
                           ...(h.hash !== undefined
                               && { path: [...(h.path ?? []), `${r.at}@${net.id}`],
                                    reused }) },
-                        r.hidden, null, from);
+                        r.hidden, null, from, null, undefined, r.side?.bytes ?? null);
                 // Packing and sending time on this tab, stored with the RTT.
                 if (!h.replay) put(links, out, { ...links.get(out), send: round(performance.now() - t3) });
             }
@@ -1341,6 +1451,11 @@ export function makeRouter({
             }
             // Neither: a replay reached the end of the line. Nobody is waiting.
         } catch (err) {
+            // A pipelined frame of an older epoch than this peer's session
+            // (stage.js #dsSeekPlan): nothing was computed. It goes on marked
+            // `fenced`, so every later peer makes the same decision, and the
+            // head counts it (pipeFenced()).
+            if (err.fenced && h.epoch != null) return passFenced(h);
             // A duplicate of a loop job the session is already past. Nobody is
             // waiting on it, so no `err` is sent.
             if (err.stale) return console.warn(`dropped ${err.message}`);
@@ -1391,7 +1506,20 @@ export function makeRouter({
     // the verify's plus their count, and each peer rolls back the rest (see
     // stage.js). `rowOpts` carries the repetition summary for each draft's
     // row, as plain decoding would have computed it.
-    function feed(h, token, tokens = [token], mtp = null) {
+    // The drafts of verify job `h` (sent by this head's feed()), how many the
+    // head accepted, where they came from and, for DSpark's, the confidence
+    // of each draft position.
+    function specStats(h, tokens) {
+        const st = heading.get(h.s);
+        const mine = st?.key === h.key && st.fedTo === h.past ? st : null;
+        return { k: h.drafts.length, acc: Math.min(tokens.length - 1, h.drafts.length),
+                 ...(mine?.src && { src: mine.src }), ...(mine?.conf && { conf: mine.conf }) };
+    }
+
+    // `mtp`: draft ids the head's own draft head produced after `token` (the
+    // Qwen MTP head; DeepSeek V4.1's DSpark drafter, with `mtpConf`, its
+    // confidence per position).
+    function feed(h, token, tokens = [token], mtp = null, mtpConf = null) {
         const { s, key, loop } = h;
         // The rows of this job the session keeps.
         const at = h.past + (h.drafts ? tokens.length : h.n);
@@ -1432,6 +1560,18 @@ export function makeRouter({
                 return end();
             }
         }
+        let engTail = null;
+        if (engram()) {
+            const need = Math.max(0, (engram().cfg.max_ngram ?? 1) - 1);
+            if (state && state.engTail) {
+                const kept = [state.lastToken, ...tokens.slice(0, -1)];
+                engTail = need ? [...state.engTail, ...kept].slice(-need) : [];
+            } else if (!state && Array.isArray(h.loop.eng)) {
+                engTail = need ? h.loop.eng.slice(-need) : [];
+            } else {
+                return end();
+            }
+        }
         // The context through this job's kept rows: carried by the loop's
         // first job, then kept here.
         let ctx = null;
@@ -1450,15 +1590,32 @@ export function makeRouter({
         const depth = spec ? (state?.depth ?? makeDepth()) : null;
         if (depth && state?.stepAt != null) noteDepth(depth, state.k, tokens.length, now - state.stepAt);
         const opts = jobOpts(settings, ctx ?? [], eos);
-        let drafts = [], chosen = 0, rowOpts = null;
+        let drafts = [], chosen = 0, rowOpts = null, src = null, conf = null;
         if (depth && ctx) {
             const nMax = runner()?.nMax ?? ctxMax();
             chosen = pickDepth(depth);
             const K = Math.min(chosen, left - 1, SPEC_COLS - 1, nMax - at - 1);
             if (K >= MIN_DRAFTS) {
-                drafts = lookup(ctx, K);
+                // DeepSeek V4.1's DSpark drafter first (a trained drafter
+                // beats a repeat): its block, cut at the first position whose
+                // confidence is under the loop's threshold (`loop.conf`).
+                if (mtpConf && mtp) {
+                    let n = Math.min(K, mtp.length);
+                    const cut = Number.isFinite(loop.conf) ? loop.conf : -Infinity;
+                    for (let i = 0; i < n; i++) if (!(mtpConf[i] >= cut)) { n = i; break; }
+                    if (n >= MIN_DRAFTS) {
+                        drafts = mtp.slice(0, n);
+                        conf = mtpConf.slice(0, n).map((c) => Math.round(c * 1e4) / 1e4);
+                        src = 'dspark';
+                    }
+                }
+                if (drafts.length < MIN_DRAFTS) {
+                    drafts = lookup(ctx, K);
+                    src = 'ngram';
+                    conf = null;
+                }
                 // The MTP head's drafts, when lookup finds no repeat.
-                if (drafts.length < MIN_DRAFTS && mtp) drafts = mtp.slice(0, K);
+                if (drafts.length < MIN_DRAFTS && mtp && !mtpConf) { drafts = mtp.slice(0, K); src = 'mtp'; }
             }
         }
         if (drafts.length && penalized(settings)) {
@@ -1468,27 +1625,34 @@ export function makeRouter({
             // proposes) could never be accepted, so the drafts stop there.
             const rows = [opts];
             for (let i = 0; i < drafts.length; i++) {
-                if (rows[i].ban?.includes(drafts[i])) { drafts = drafts.slice(0, i); break; }
+                if (rows[i].ban?.includes(drafts[i])) { drafts = drafts.slice(0, i); conf = conf?.slice(0, i) ?? null; break; }
                 rows.push(jobOpts(settings, [...ctx, ...drafts.slice(0, i + 1)], eos));
             }
             rowOpts = rows.slice(1, drafts.length + 1);
         }
-        if (drafts.length < MIN_DRAFTS) { drafts = []; rowOpts = null; }
+        if (drafts.length < MIN_DRAFTS) { drafts = []; rowOpts = null; src = null; conf = null; }
         // A step without drafts is measured as a plain one, whatever depth
         // was picked.
         put(heading, s, { key, id, ctx, halt: false, fedTo: at, ended: false,
                           depth, k: drafts.length ? chosen : 0, stepAt: now,
-                          ...(pleTail && { pleTail, lastToken: token }) });
+                          ...(src && { src }), ...(conf && { conf }),
+                          ...((pleTail || engTail) && { lastToken: token }),
+                          ...(pleTail && { pleTail }),
+                          ...(engTail && { engTail }) });
 
         const next = {
             k: 'job', s, key, from: h.from, pos: 0, past: at, n: 1 + drafts.length,
             ids: [token, ...drafts],
             opts,
             ...(drafts.length && { drafts, ...(rowOpts && { rowOpts }) }),
-            loop: { id, left: left - 1, ...(loop.ngram && { ngram: loop.ngram }), ...(spec && { spec }) },
+            loop: { id, left: left - 1, ...(loop.ngram && { ngram: loop.ngram }), ...(spec && { spec }),
+                    ...(spec && loop.conf != null && { conf: loop.conf }),
+                    ...(spec && loop.block != null && { block: loop.block }) },
             ...(pleTail && { plePrev: pleTail }),
+            ...(engTail && { engPrev: engTail }),
             auto: true,
             prof: h.prof,
+            ...(h.wire && { wire: h.wire }),
             ...(h.mtp && { mtp: true }),
         };
         if (entry === net.id) {
@@ -1502,6 +1666,317 @@ export function makeRouter({
             }
         }
         return true;
+    }
+
+    // --- Pipelined speculation (S4b): the head as the coordinator ---
+    //
+    // Ported from leyten/shard's coordinate_dspark_pipelined (Apache-2.0;
+    // docs/deepseek-v41.md "Speculation: pipelined"). The head peer holds the
+    // drafter and closes the loop, so the coordinator, the accept rule
+    // (stage.js #dsPrepare) and the drafter live on one peer, and the
+    // enqueuer receives the committed stream as a chain of plain answers.
+    //
+    // The round. The opener (the prompt's last chunk, epoch E0) commits m at
+    // c0 and carries a block drafted after it. The head streams [m] + block
+    // as one-row frames at c0, c0 + 1, ..., each its own job to the entry,
+    // without waiting for answers, at most W in flight. Each committed
+    // frame's answer is the head's token for the next position plus, when
+    // the round will consume it, a block drafted from that frame's own
+    // main_hidden. On the answer for the frame at `pos` (m, the token at
+    // c = pos + 1):
+    //   - nothing streamed at c: stream [m] + block from c;
+    //   - the frame at c carries m: accepted. Nothing to send, unless the
+    //     in-flight level has fallen to the refill floor (default 1, drain
+    //     only: the frame at c is the deepest), when the block streams past
+    //     the deepest frame in flight;
+    //   - it carries another token: cancel. The epoch goes up, everything
+    //     streamed past pos is forgotten, and [m] + block streams from c. Its
+    //     `past` is the rewind command on every peer (W-deep rollback); the
+    //     frames already in the ring still run, and their answers come back
+    //     from a dead epoch and are dropped (`stale`).
+    // Every token the reply gains is a committed frame's sample, so the
+    // reply is plain decoding's whatever the drafts were.
+    //
+    // A frame carries `epoch` (older ones are fenced on every peer: passed on
+    // uncomputed, marked `fenced`), `cpos` = c - 1 (the settled watermark: the
+    // deepest rewind still possible is to c itself), its id to the end of
+    // the line, and the lazy-drafting hints `dnxt`/`dprev` (pipeCommit()).
+    //
+    // Several frames of a session in flight against the per-hop maps: a hop's
+    // ack wait (`acks`) and its repair job (`outbound`) follow the latest
+    // frame. On an ordered, reliable channel that is sound: the latest
+    // frame's ack means every earlier one arrived, and a local repair replays
+    // the boundary log through the latest frame's `past` and re-sends it,
+    // which covers every earlier frame's rows. Those frames' answers never
+    // come back: the coordinator sees the latest one land past its frontier
+    // and restarts from the frontier (the gap in pipeStep()). The
+    // coordinator's own state is per position (`sent`), and the enqueuer's is
+    // unchanged: it only ever sees one answer per committed position, in
+    // order.
+
+    // The head's answer to a pipelined job. Returns null (nothing for the
+    // enqueuer: a dead or duplicate frame), `{ serial: true }` (run the loop
+    // serially after all: feed()), or the `tok` fields for a commit.
+    function pipeStep(h, r) {
+        const { s, key } = h;
+        const id = h.loop.id ?? 0;
+        const hs = heading.get(s)?.key === key ? heading.get(s) : null;
+        if (!h.auto) {
+            if (hs && id <= hs.id) return null;              // a re-sent opener
+            return pipeOpen(h, r);
+        }
+        const st = hs?.id === id ? hs.pipe : null;
+        if (!st) return null;                                // not this head's loop, or replaced
+        if (r.mtp) st.drafts++;
+        if (st.ended || h.epoch !== st.epoch || h.past < st.c) { st.stale++; return null; }
+        if (h.past > st.c) {
+            // Frames before this one were lost (a repaired hop re-sent only
+            // its latest): restart from the frontier, whose token is
+            // committed and was fed.
+            st.restarts++;
+            pipeCancel(st, st.c - 1);
+            if (!pipeSend(st, st.c, st.ctx[st.c], null, 0)) pipeAbort(st, hs, 'could not restart');
+            return null;
+        }
+        if (r.acc === false) {
+            // The Runner's accept rule disagrees with this coordinator about
+            // a frame both should judge committed: the drafter would follow a
+            // history the line is not taking. Hand back to the enqueuer, which
+            // re-sends the frontier's token without speculation.
+            pipeAbort(st, hs, `the head judged the frame at ${h.past} off the committed path`);
+            return null;
+        }
+        return pipeCommit(st, hs, h.past, r.token, r);
+    }
+
+    // The opener's answer: the loop's state, then its first commit.
+    function pipeOpen(h, r) {
+        const { s, key, loop } = h;
+        const settings = { ...h.opts, ngram: loop.ngram };
+        const entry = h.pos === 0 ? net.id : h.entry;
+        const c0 = h.past + h.n;
+        // W-deep rollback is DeepSeek V4.1's (stage.js #ds*); anything else
+        // speculates serially.
+        if (!runner()?.d?.ds || penalized(settings) || ple() || entry == null
+            || !Array.isArray(loop.ctx) || loop.ctx.length !== c0) return { serial: true };
+        const pp = loop.pipe ?? {};
+        const id = loop.id ?? 0;
+        const st = {
+            s, key, id, from: h.from, entry, prof: h.prof, mtp: !!h.mtp, wire: h.wire ?? null,
+            opts: jobOpts(settings, [], eos),
+            loop: { id, spec: true, pipe: pp, ...(loop.conf != null && { conf: loop.conf }),
+                    ...(loop.block != null && { block: loop.block }) },
+            epoch: h.epoch, c: c0 - 1, ctx: loop.ctx.slice(), sent: new Map(), horizon: c0 - 1, c0,
+            maxPos: Math.min(c0 + (loop.left ?? 0) - 1, (runner()?.nMax ?? ctxMax()) - 1),
+            F: pp.floor ?? 1, W: Math.min(DS_SPEC_DEPTH, pp.depth ?? DS_SPEC_DEPTH), lazy: pp.lazy !== false,
+            test: pp.test ?? null, engNeed: engram() ? Math.max(0, (engram().cfg.max_ngram ?? 1) - 1) : 0,
+            ended: false, injected: false, last: null,
+            frames: 0, stale: 0, fenced: 0, drafts: r.mtp ? 1 : 0, accepted: 0, cancels: 0,
+            restarts: 0, topups: 0, emitted: 0, area: 0, span: 0, at: null,
+        };
+        const hs = { key, id, ctx: null, halt: false, fedTo: c0, ended: false, pipe: st };
+        put(heading, s, hs);
+        return pipeCommit(st, hs, c0 - 1, r.token, r);
+    }
+
+    // Commit `m` at pos + 1 and stream what the round needs next.
+    function pipeCommit(st, hs, pos, m, r) {
+        pipeMark(st);
+        const c = pos + 1;
+        const prior = st.sent.get(c);                       // what was streamed at c
+        for (const p of [...st.sent.keys()]) if (p <= pos) st.sent.delete(p);
+        st.c = c;
+        st.ctx.push(m);
+        st.emitted++;
+        const dep = prior?.dep ?? 0;
+        const hit = prior !== undefined && prior.t === m;
+        if (hit) st.accepted++;
+        const t = st.test;
+        // `test.eos`: the reply's token of that index is taken as end-of-text
+        // (tools/mesh.gpu.test.mjs: an EOS landing mid-block).
+        const eosHit = m === eos || (Number.isInteger(t?.eos) && st.emitted - 1 === t.eos);
+        const owner = st.from === net.id || net.has(st.from);
+        const reach = st.entry === net.id || net.linked(st.entry);
+        if (eosHit || hs.halt || c > st.maxPos || !owner || !reach) {
+            pipeEnd(st, hs);
+            return { fed: false, eos: eosHit, stats: pipeStats(st, dep, hit) };
+        }
+        // The span this burst leaves in flight: m at c, then the block.
+        let blk = pipeBlock(st, pos, r);
+        blk = blk.slice(0, Math.max(0, Math.min(blk.length, st.W - 1, st.maxPos - c)));
+        // Lazy drafting (shard's _hints). The frame at c + i is told the token
+        // already streamed after it (`dnxt`) when its reply provably cannot be
+        // the one the round refills from: the span is contiguous, so its
+        // successor is decided, and in-flight at its reply is above the
+        // floor. Its block is then consumed only on a disagreement, which the
+        // head sees for itself. The last F + 1 positions draft unhinted; the
+        // deepest at floor 1 gets `dprev` (its successor is the head of the
+        // block the frame before it returns), which the head dereferences.
+        const span = [m, ...blk], F = st.F;
+        const hint = (i) => (st.lazy && i <= span.length - F - 2 ? span[i + 1] : null);
+        if (prior === undefined || !hit) {
+            if (prior !== undefined) { st.cancels++; pipeCancel(st, pos); }
+            if (!pipeSend(st, c, m, hint(0), 0)) {
+                pipeEnd(st, hs);
+                return { fed: false, eos: false, stats: pipeStats(st, dep, hit) };
+            }
+        }
+        if (blk.length && st.horizon - c + 1 <= F) {
+            const base = st.horizon;                        // the deepest frame in flight
+            if (base > c) st.topups++;
+            for (let i = 0; i < blk.length; i++) {
+                const p = c + 1 + i;
+                if (p <= base) continue;
+                const prev = st.lazy && F === 1 && !t?.oracle && i === blk.length - 1 && blk.length >= 2;
+                if (!pipeSend(st, p, blk[i], hint(i + 1), p - c, prev)) break;
+            }
+        }
+        // `test.stale`: once the reply has that many tokens, a frame of an
+        // older epoch at the deepest position, with a wrong token, right
+        // behind the real one. Fenced, it changes nothing; believed, it
+        // rewrites that position.
+        if (Number.isInteger(t?.stale) && !st.injected && st.emitted - 1 >= t.stale && st.last) pipeInject(st);
+        return { fed: true, eos: false, stats: pipeStats(st, dep, hit) };
+    }
+
+    // The block a reply carries, as the round will stream it. `test.oracle`
+    // (the reply plain decoding gives, by index from c0) replaces each draft
+    // with the right token (full accept), or with a wrong one where `force`
+    // is 'wrong' (zero accept) or the position p has p % k === j for
+    // `wrongMod` [k, j] (cancels landing on chosen positions).
+    function pipeBlock(st, pos, r) {
+        const blk = Array.isArray(r.mtp) ? r.mtp.slice() : [];
+        const t = st.test;
+        if (!t?.oracle || !blk.length) return blk;
+        const V = runner()?.d?.vocab ?? 2 ** 16;
+        const [k, j] = Array.isArray(t.wrongMod) ? t.wrongMod : [0, 0];
+        return blk.map((d, i) => {
+            const p = pos + 2 + i, want = t.oracle[p - st.c0];
+            if (!Number.isInteger(want)) return d;
+            return t.force === 'wrong' || (k > 0 && p % k === j) ? (want + 1) % V : want;
+        });
+    }
+
+    // Stream one frame. False when it could not be sent; nothing is recorded.
+    function pipeSend(st, p, tok, dnxt, dep, prev = false) {
+        const next = {
+            k: 'job', s: st.s, key: st.key, from: st.from, pos: 0, past: p, n: 1, ids: [tok],
+            opts: st.opts, epoch: st.epoch, cpos: st.c - 1, loop: st.loop, auto: true,
+            prof: st.prof, ...(st.mtp && { mtp: true }), ...(st.wire && { wire: st.wire }),
+            ...(st.engNeed && { engPrev: pipeTail(st, p, st.engNeed) }),
+            ...(dnxt != null && { dnxt }), ...(prev && { dprev: true }),
+        };
+        if (!pipeRoute(st, next)) return false;
+        pipeMark(st);
+        st.sent.set(p, { t: tok, dep });
+        st.horizon = Math.max(st.horizon, p);
+        st.frames++;
+        st.last = next;
+        return true;
+    }
+
+    // Hand a frame to the entry, as feed() hands a job: acked like any
+    // hand-off, and a send that fails sends nothing.
+    function pipeRoute(st, next) {
+        if (st.entry === net.id) { runJob(next, null, null); return true; }
+        const hadPin = routes.has(`${st.s}|0`);
+        pin(st.s, 0, st.entry);
+        if (forward(next, null, null, null, null, { notify: false })) return true;
+        if (!hadPin) routes.delete(`${st.s}|0`);
+        return false;
+    }
+
+    // The `need` tokens before position p, committed or streamed in this
+    // epoch (the frame's Engram n-gram predecessors).
+    function pipeTail(st, p, need) {
+        const out = [];
+        for (let x = Math.max(0, p - need); x < p; x++) {
+            const v = x < st.ctx.length ? st.ctx[x] : st.sent.get(x)?.t;
+            if (v !== undefined) out.push(v);
+        }
+        return out;
+    }
+
+    // A cancel: a new epoch, and nothing past `pos` is in flight any more.
+    function pipeCancel(st, pos) {
+        st.epoch++;
+        for (const p of [...st.sent.keys()]) if (p > pos) st.sent.delete(p);
+        pipeMark(st);
+        st.horizon = Math.min(st.horizon, pos);
+    }
+
+    function pipeEnd(st, hs) {
+        pipeMark(st);
+        st.ended = true;
+        st.epoch++;                                         // nothing in flight is judged any more
+        hs.ended = true;
+    }
+
+    // Give the loop back to the enqueuer: a `nospec` err makes it re-send
+    // the frontier's token itself, without speculation (route.js failed()).
+    function pipeAbort(st, hs, why) {
+        console.warn(`pipelined speculation for ${st.s} stopped at ${st.c}: ${why}`);
+        pipeEnd(st, hs);
+        route({ k: 'err', s: st.s, key: st.key, to: st.from, from: net.id, past: st.c,
+                msg: `pipelined speculation stopped: ${why}`, nospec: true });
+    }
+
+    // The in-flight level held since the last change, integrated over time
+    // (Little's law wants the time average; the per-answer mean overstates).
+    function pipeMark(st) {
+        const now = performance.now();
+        if (st.at != null && st.frames > 0 && !st.ended) {
+            const dt = now - st.at;
+            st.area += Math.max(0, st.horizon - st.c + 1) * dt;
+            st.span += dt;
+        }
+        st.at = now;
+    }
+
+    // What a commit's `tok` carries for the profile (profile.js
+    // pipeSummary): in flight after it (`i`; absent on the last), the depth
+    // the judged draft was streamed at (`d`, 0: none) and whether it was
+    // accepted (`a`), and running totals: frames streamed (`f`), dead answers
+    // dropped (`x`, of which `z` fenced), blocks drafted (`n`), cancels
+    // (`k`), restarts after a lost frame (`r`), mid-run refills (`u`), and
+    // the time-weighted in-flight integral (`ta` frame-ms over `ts` ms).
+    function pipeStats(st, dep, hit) {
+        const round = (x) => Math.round(x * 100) / 100;
+        return { ...(!st.ended && { i: Math.max(0, st.horizon - st.c + 1) }), d: dep, a: hit ? 1 : 0,
+                 f: st.frames, x: st.stale, z: st.fenced, n: st.drafts, k: st.cancels,
+                 ...(st.restarts && { r: st.restarts }), ...(st.topups && { u: st.topups }),
+                 ta: round(st.area), ts: round(st.span) };
+    }
+
+    // The stale-epoch test frame (pipeCommit's `test.stale`).
+    function pipeInject(st) {
+        const f = st.last;
+        const V = runner()?.d?.vocab ?? 2 ** 16;
+        const { dnxt: _n, dprev: _p, ...rest } = f;
+        st.injected = true;
+        console.warn(`test: injecting a frame of epoch ${st.epoch - 1} at ${f.past} for ${st.s}`);
+        pipeRoute(st, { ...rest, ids: [(f.ids[0] + 1) % V], epoch: st.epoch - 1 });
+    }
+
+    // A fenced frame reached the end of the line: count it.
+    function pipeFenced(h) {
+        const hs = heading.get(h.s);
+        if (hs?.key !== h.key || !hs.pipe || hs.id !== (h.loop?.id ?? 0)) return;
+        hs.pipe.stale++;
+        hs.pipe.fenced++;
+    }
+
+    // Pass a fenced frame on along the session's own cut, computing nothing:
+    // no payload, no ack wait, no boundary log, no repair job (it is not
+    // `outbound`). At the end of the line the coordinator counts it.
+    function passFenced(h) {
+        const cut = runner()?.cuts?.get(h.s)?.get(h.pos);
+        if (cut == null) return console.warn(`dropped a fenced frame of ${h.s} at ${h.past}: not run here`);
+        if (cut >= net.positions) { if (h.loop && closedLoop) pipeFenced(h); return; }
+        const out = { ...h, pos: cut, fenced: true, ttl: undefined, side: undefined,
+                      ...(h.pos === 0 && { entry: net.id }) };
+        for (const to of hops(h.s, cut)) if (net.send(to, out, null)) return;
+        console.warn(`dropped a fenced frame of ${h.s} at ${h.past}: no next hop`);
     }
 
     // --- Content addressing a prompt's pages ---
@@ -1603,14 +2078,23 @@ export function makeRouter({
                     return { ...h, hash: undefined };
                 }
                 const prior = state;
+                const tail = [...(prior?.tail ?? []), ...h.ids].slice(-16);
                 state = { acc: next, at: h.past + h.ids.length,
                           p1: h.ids[h.ids.length - 1],
-                          p2: h.ids.length > 1 ? h.ids[h.ids.length - 2] : prior?.p1 };
-                // A verified chunk's PLE predecessors come from the chain the
-                // hash covers, never the header: indexed pages must be a pure
-                // function of verified ids.
-                return ple() ? { ...h, plePrev: h.past === 0 ? undefined
-                                   : [prior?.p1, prior?.p2] } : h;
+                          p2: h.ids.length > 1 ? h.ids[h.ids.length - 2] : prior?.p1,
+                          tail };
+                // A verified chunk's PLE / Engram predecessors come from the
+                // chain the hash covers, never the header: indexed pages must
+                // be a pure function of verified ids.
+                let out = h;
+                if (ple()) {
+                    out = { ...out, plePrev: h.past === 0 ? undefined : [prior?.p1, prior?.p2] };
+                }
+                if (engram()) {
+                    const need = Math.max(0, (engram().cfg.max_ngram ?? 1) - 1);
+                    out = { ...out, engPrev: h.past === 0 || !need ? [] : (prior?.tail ?? []).slice(-need) };
+                }
+                return out;
             } finally {
                 settle(state);
             }
@@ -1706,6 +2190,30 @@ export function makeRouter({
     // The job header's sampler settings for `ids`, from the chat's history.
     const optsFor = (ids, opts, c = conv) => jobOpts(opts, [...c.history, ...ids], eos);
 
+    // DeepSeek V4.1's DSpark knobs, carried by the loop to the head:
+    // `conf`, the confidence below which a draft position and the ones after
+    // it are cut (opts.specConf; unset cuts nothing: the score's meaning is
+    // still to be measured, S5), and `block`, the drafter's block size per
+    // draft (opts.specBlock; unset: the head's setting, the trained size).
+    function specKnobs(opts) {
+        return { ...(Number.isFinite(opts.specConf) && { conf: opts.specConf }),
+                 ...(Number.isInteger(opts.specBlock) && opts.specBlock > 0 && { block: opts.specBlock }) };
+    }
+
+    // Pipelined speculation's knobs (S4b), carried by the loop to the head:
+    // `floor`, the in-flight level at or below which a reply's fresh block is
+    // streamed (opts.pipeFloor; default 1, drain-only); `depth`, the most
+    // frames in flight (opts.pipeDepth; default the block + 1, at most
+    // DS_SPEC_DEPTH); `lazy: false` drafts on every committed frame
+    // (opts.pipeLazy). `test` is a test hook (tools/mesh.gpu.test.mjs): see
+    // pipeBlock() and pipeCommit().
+    function pipeKnobs(opts) {
+        return { ...(Number.isInteger(opts.pipeFloor) && opts.pipeFloor >= 1 && { floor: opts.pipeFloor }),
+                 ...(Number.isInteger(opts.pipeDepth) && opts.pipeDepth >= 2 && { depth: opts.pipeDepth }),
+                 ...(opts.pipeLazy === false && { lazy: false }),
+                 ...(opts.pipeTest && { test: opts.pipeTest }) };
+    }
+
     // What a job asks of the loop: `left` more tokens and, when a penalty
     // needs them, the n-gram setting and the context the head computes its
     // summaries from. Each call opens a loop with the next id.
@@ -1714,13 +2222,41 @@ export function makeRouter({
         const id = ++loops;
         const spec = !!opts.spec;
         const base = { id, left,
-                       // Where the head's closed loop starts hashing PLE rows
-                       // from: the two tokens before the position after this
-                       // prompt (feed() carries the tail on from there).
-                       ...(ple() && { ple: pleBefore(c, ids, ids.length) }) };
+                       // Where the head's closed loop starts hashing PLE /
+                       // Engram rows from: the predecessor tokens before the
+                       // position after this prompt (feed() carries the tail on).
+                       ...(ple() && { ple: pleBefore(c, ids, ids.length) }),
+                       ...(engram() && { eng: engBefore(c, ids, ids.length) }) };
         if (!penalized(opts) && !spec) return base;
+        // `pipe`: stream the drafts as one-row frames, several in flight
+        // (pipeStep()). Greedy-or-sampled alike, but not with a penalty (each
+        // frame would need its own summary) nor on a PLE checkpoint.
+        const pipe = spec && opts.pipelined && !penalized(opts) && !ple();
         return { ...base, ...(opts.ngram && { ngram: opts.ngram }), ...(spec && { spec }),
+                 ...(spec && specKnobs(opts)),
+                 ...(pipe && { pipe: pipeKnobs(opts) }),
                  ctx: [...c.history, ...ids] };
+    }
+
+    // Highest position (1-indexed) holding an Engram block, or -1 when none.
+    const engMaxPos = () => {
+        const e = engram();
+        return e?.cfg?.layers?.length ? Math.max(...e.cfg.layers) + 1 : -1;
+    };
+
+    // Chronological last `max_ngram - 1` token IDs before prompt-relative
+    // position `k` of `ids` (reaching back into `c.history`), for EngramHasher.
+    function engBefore(c, ids, k) {
+        const e = engram();
+        if (!e) return null;
+        const need = Math.max(0, (e.cfg.max_ngram ?? 1) - 1);
+        if (!need) return [];
+        const out = [];
+        for (let j = k - need; j < k; j++) {
+            const id = j >= 0 ? ids[j] : c.history[c.history.length + j];
+            if (id !== undefined) out.push(id);
+        }
+        return out;
     }
 
     // The two tokens before prompt-relative position k of `ids`, reaching
@@ -1745,7 +2281,7 @@ export function makeRouter({
     // its earlier chunks are not yet in the history. `from`: where that
     // prompt starts; an `err` below it is late (see deliver()).
     function submitJob(ids, past, opts, loop = null, prompt = ids, from = past, hash = null,
-                       { adopt = 0, plePrev = null } = {}) {
+                       { adopt = 0, plePrev = null, engPrev = null } = {}) {
         const s = conv.session, k = conv.key;
         return new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
@@ -1764,6 +2300,7 @@ export function makeRouter({
                 k: 'job', s, key: k, from: net.id, pos: 0, past, n: ids.length, ids,
                 opts: optsFor(prompt, opts),
                 prof: opts.prof || undefined,
+                ...(wireOf(opts) && { wire: wireOf(opts) }),
                 ...(loop && { loop }),
                 // The MTP head fills its KV from every job, prefill included.
                 ...(opts.spec && { mtp: true }),
@@ -1774,6 +2311,7 @@ export function makeRouter({
                 // than answered from pages nobody promised.
                 ...(adopt > 0 && { adopt }),
                 ...(plePrev && { plePrev }),
+                ...(engPrev && { engPrev }),
             });
         });
     }
@@ -1849,7 +2387,8 @@ export function makeRouter({
     //
     // `cancellable`: a rebuild checks isCancelled() before each chunk.
     function sendFills(c, ids, past0, opts, { onChunk = null, cancellable = false,
-                                              hashes = null, adopt = 0, plePrev = null } = {}) {
+                                              hashes = null, adopt = 0, plePrev = null,
+                                              engPrev = null } = {}) {
         const s = c.session, key = c.key;
         const waiting = new Map();     // past -> { n, t0, timer }
         let wake = null, error = null, closed = false;
@@ -1898,7 +2437,9 @@ export function makeRouter({
 
         const sent = (async () => {
             for (let i = 0; i < ids.length; i += T_MAX) {
-                while (!closed && waiting.size >= window()) await new Promise((res) => { wake = res; });
+                while (!closed && waiting.size >= window(wireOf(opts) ?? 'f16')) {
+                    await new Promise((res) => { wake = res; });
+                }
                 if (!closed && cancellable && isCancelled()) {
                     f.fail(Object.assign(new Error('rebuild cancelled'), { cancelled: true }));
                 }
@@ -1914,12 +2455,17 @@ export function makeRouter({
                     k: 'job', s, key, from: net.id, pos: 0, past, n: chunk.length, ids: chunk,
                     fill: true,
                     prof: opts.prof || undefined,
+                    ...(wireOf(opts) && { wire: wireOf(opts) }),
                     ...(opts.spec && { mtp: true }),
                     // What this chunk's ids are, for the peers' page index.
                     ...(hashes?.[i / T_MAX] && { hash: hashes[i / T_MAX] }),
                     // The two tokens before this chunk, for its PLE rows.
                     ...(plePrev && { plePrev: i === 0 ? plePrev
                         : [ids[i - 1], i >= 2 ? ids[i - 2] : plePrev[0]] }),
+                    ...(engPrev && (() => {
+                        const need = Math.max(0, (engram()?.cfg?.max_ngram ?? 1) - 1);
+                        return { engPrev: need ? [...engPrev, ...ids.slice(Math.max(0, i - need), i)].slice(-need) : [] };
+                    })()),
                     // Only the first chunk adopts: it is the one that takes the
                     // frame, and every chunk after it continues in it.
                     ...(adopt > 0 && i === 0 && { adopt }),
@@ -1959,22 +2505,23 @@ export function makeRouter({
         // divergent tail, since everything it shares it has already adopted.
         const keys = skip ? null : hashes;
         const pleAt = ple() ? (k) => pleBefore(c, ids, k) : () => null;
+        const engAt = engram() ? (k) => engBefore(c, ids, k) : () => null;
         if (!cut) return submitJob(ids, past, opts, null, ids, past, keys?.[0] ?? null,
-                                   { plePrev: pleAt(0) });
+                                   { plePrev: pleAt(0), engPrev: engAt(0) });
         // The whole offered prefix was held: there are no prefill chunks left
         // to send, and the last chunk both adopts and commits.
         if (skip === cut) {
             return await submitJob(ids.slice(cut), past + cut, opts, null, ids, past,
-                                   null, { adopt, plePrev: pleAt(cut) });
+                                   null, { adopt, plePrev: pleAt(cut), engPrev: engAt(cut) });
         }
         const pre = sendFills(c, ids.slice(skip, cut), past + skip, opts,
                               { onChunk, cancellable, hashes: keys, adopt,
-                                plePrev: pleAt(skip) });
+                                plePrev: pleAt(skip), engPrev: engAt(skip) });
         try {
             await pre.sent;
             if (pre.error) throw pre.error;
             return await submitJob(ids.slice(cut), past + cut, opts, null, ids, past,
-                                   keys?.[cut / T_MAX] ?? null, { plePrev: pleAt(cut) });
+                                   keys?.[cut / T_MAX] ?? null, { plePrev: pleAt(cut), engPrev: engAt(cut) });
         } finally {
             pre.close();
         }
@@ -2187,17 +2734,23 @@ export function makeRouter({
         const opts = st.nospec ? { ...st.opts, spec: false } : st.opts;
         const job = (hash = null, adopt = 0) => {
             arm(st);
-            // The summary and the loop's context cover the whole prompt.
+            const loop = loopFor(ids, opts, st.budget - st.sent, c);
+            // The summary and the loop's context cover the whole prompt. A
+            // pipelined loop's opener carries its first epoch, which fences
+            // every frame of an earlier loop of this session on every peer.
             route({
                 k: 'job', s: st.s, key: st.key, from: net.id, pos: 0, past: st.expect,
                 n: ids.length - cut, ids: ids.slice(cut), opts: optsFor(ids, opts, c),
                 prof: opts.prof || undefined,
-                loop: loopFor(ids, opts, st.budget - st.sent, c),
+                ...(wireOf(opts) && { wire: wireOf(opts) }),
+                loop,
+                ...(loop.pipe && { epoch: epochBase(loop.id) }),
                 ...(rb && { rb }),
                 ...(st.opts.spec && { mtp: true }),
                 ...(hash && { hash }),
                 ...(adopt > 0 && { adopt }),
                 ...(ple() && { plePrev: pleBefore(c, ids, cut) }),
+                ...(engram() && { engPrev: engBefore(c, ids, cut) }),
             });
         };
         // `hashes` content-addresses the pages each chunk fills, and `adopt`
@@ -2212,7 +2765,8 @@ export function makeRouter({
             if (skip === cut) return job(null, adopt);
             const pre = sendFills(c, ids.slice(skip, cut), past + skip, opts,
                                   { onChunk, cancellable, hashes, adopt,
-                                    plePrev: ple() ? pleBefore(c, ids, skip) : null });
+                                    plePrev: ple() ? pleBefore(c, ids, skip) : null,
+                                    engPrev: engram() ? engBefore(c, ids, skip) : null });
             st.fills = pre;
             // Either may come after the stream has failed and moved on.
             const fail = (e) => { if (st.fills === pre && !st.done) failed(st, e); };
@@ -2280,6 +2834,10 @@ export function makeRouter({
         const answer = {
             token: h.token, eos: !!h.eos, fed: !!h.fed, closed: !!h.fed, trace: h.trace ?? [],
             rt: Math.round((now - st.at) * 100) / 100,
+            // A verify's drafts and how many were accepted (specStats).
+            ...(h.spec && { spec: h.spec }),
+            // Pipelined speculation's counters at this commit (pipeStats).
+            ...(h.pipe && { pipe: h.pipe }),
             ...(h.link && { link: h.link }),
         };
         st.at = now;
@@ -2517,7 +3075,14 @@ export function makeRouter({
         // because the channel was open but silent — packet loss, or a far
         // relayed link. `dead`: waits that reached ackCap and were treated as
         // a failure anyway. `backoff`/`window`: the prefill window in force.
-        get congestion() { return { extended, dead, backoff, window: window() }; },
+        // `rows`: jobs with rows this tab sent, their rows and bytes (net.js
+        // rowStats). `paced`: messages queued on a full link instead of
+        // refused, and ones dropped from a queue (net.js pacing).
+        get congestion() {
+            return { extended, dead, backoff, window: window(),
+                     ...(net.rowStats && { rows: { ...net.rowStats } }),
+                     ...(net.pacing && { paced: { ...net.pacing } }) };
+        },
         // What the prefix probes have found. `probes` is how many were
         // answered, `full` how many found the whole offered prefix, `partial`
         // how many found some of it, and `headOnly` how many of those partials
@@ -2536,5 +3101,10 @@ export function makeRouter({
         set eos(v) { eos = v; },
         get hybrid() { return hybrid; },
         set hybrid(v) { hybrid = !!v; },
+        // DeepSeek V4.1's dims (dimsFromManifest), or null: see dsDims.
+        get ds() { return dsDims; },
+        set ds(d) { dsDims = d?.ds ? d : null; },
+        // The prefill window a request at row wire `wire` gets now.
+        fillWindow: (wire = 'f16') => window(wire),
     };
 }

@@ -8,6 +8,9 @@ spec in prose.
     .venv/bin/python tools/dsv41_ref.py --check     # cross-check vs transformers deepseek_v4
     .venv/bin/python tools/dsv41_ref.py --engram-golden weights/.hf-dsv41-meta \
         docs/dsv41-config.json oracle/dsv41-engram-golden.json
+    .venv/bin/python tools/dsv41_ref.py --layer-check <hf dir> <dump dir>
+                                         # real blocks on the GPU vs here
+                                         # (tools/dsv41-layers.gpu.mjs --dump)
 
 Deliberate differences from the release, matching what the engine computes:
   * activations stay f32: no FP8/FP4 activation fake-quant (act_quant,
@@ -15,6 +18,10 @@ Deliberate differences from the release, matching what the engine computes:
   * every forward is a full prefill from position 0 (start_pos = 0). The
     release's decode path (ring buffers, compressor carry) computes the same
     values, so a greedy walk here simply re-runs the prefix.
+
+The DSpark drafter (mtp.*, DSparkBlock / forward_spec) is `draft()`, fed by
+the target layers' mean-stream rows that forward() records as
+rec["main_hidden"]; it too recomputes its window rings instead of keeping them.
 
 Weights are read in the release's stored formats (FP8 e4m3 with an e8m0
 scale per 32x32 block, packed e2m1 experts with an e8m0 scale per 32 along K,
@@ -317,8 +324,13 @@ class DeepseekV41Ref:
         self.kv_src, self.idx_src = c["kv_source_layer_ids"], c["index_source_layer_ids"]
         self.cand_src = c.get("candidate_source_layer_id", -1)
         self.engram_layers = c.get("engram_layer_ids") or []
-        self.hash = EngramHash(c, token_map) if self.engram_layers else None
+        # Without a token map (a block-level check) the Engram blocks cannot run.
+        self.hash = EngramHash(c, token_map) if self.engram_layers and token_map is not None else None
         self.cache = {}
+        # DSpark draft head (mtp.*): off when dspark_block_size is 0
+        self.dspark_bs = c.get("dspark_block_size") or 0
+        self.dspark_targets = list(c.get("dspark_target_layer_ids") or []) if self.dspark_bs else []
+        self.dspark_stages = c.get("num_nextn_predict_layers", 0) if self.dspark_bs else 0
 
     # weights, dequantized once per name
     def w(self, name):
@@ -449,11 +461,12 @@ class DeepseekV41Ref:
         u = (h @ self.w(p + "w3.weight").T).clamp(-lim, lim)
         return (F.silu(g) * u) @ self.w(p + "w2.weight").T
 
-    def moe(self, L, h, rec):
-        c, p = self.c, f"layers.{L}.ffn."
+    def moe(self, L, h, rec, p=None, K=None):
+        """`p`/`K` name a DSpark stage's FFN (its own expert count) instead of block L's."""
+        c, p = self.c, p or f"layers.{L}.ffn."
         s = F.softplus(h @ self.w(p + "gate.weight").T).sqrt()
         biased = s + self.w(p + "gate.bias")
-        K = c["num_experts_per_tok"]
+        K = K or c["num_experts_per_tok"]
         srt = biased.sort(-1, descending=True).values
         rec["route_gaps"] += (srt[:, K - 1] - srt[:, K]).tolist()
         idx = biased.topk(K, dim=-1).indices
@@ -466,6 +479,33 @@ class DeepseekV41Ref:
             y[rows] += wts[rows, slot, None] * self.expert(f"{p}experts.{e}.", h[rows])
         return y
 
+    def layer(self, L, x, pre, shared, rec, hashes=None):
+        """Block L over the streams x [T, HC, D], collapsed by the previous
+        FFN's pre [T, HC]. `shared` carries the compressed stores and top-k
+        between layers. Returns the new streams and this FFN's pre."""
+        p = f"layers.{L}."
+        if L in self.engram_layers:
+            li = self.engram_layers.index(L)
+            x = self.engram(L, x, [hh[li] for hh in hashes])
+        if L in self.dspark_targets:
+            # the drafter reads the attention input of its target layers (after
+            # Engram), averaged over the hc streams: Transformer.forward main_hiddens
+            rec.setdefault("main_hidden", {})[L] = x.mean(1)
+        return self.block(p, x, pre, lambda h: self.attention(L, h, shared, rec),
+                          lambda h: self.moe(L, h, rec))
+
+    def block(self, p, x, pre, attn, ffn):
+        """Block.forward: the mHC wiring around an attention and an FFN."""
+        a_pre, a_post, a_comb = self.hc_mixes(x, p + "hc_attn")
+        h = rmsnorm((pre.unsqueeze(-1) * x).sum(1), self.w(p + "attn_norm.weight"), self.eps)
+        o = attn(h)
+        x = a_post.unsqueeze(-1) * o.unsqueeze(1) + torch.einsum("trs,trd->tsd", a_comb, x)
+        f_pre, f_post, f_comb = self.hc_mixes(x, p + "hc_ffn")
+        h = rmsnorm((a_pre.unsqueeze(-1) * x).sum(1), self.w(p + "ffn_norm.weight"), self.eps)
+        y = ffn(h)
+        x = f_post.unsqueeze(-1) * y.unsqueeze(1) + torch.einsum("trs,trd->tsd", f_comb, x)
+        return x, f_pre
+
     def forward(self, input_ids):
         """Full prefill. Returns logits [T, vocab] and a record of every
         intermediate the oracle dumps (block outs, pre mixes, selections, gaps)."""
@@ -477,27 +517,18 @@ class DeepseekV41Ref:
         x = emb.unsqueeze(1).repeat(1, self.HC, 1)
         pre = torch.zeros(T, self.HC)
         pre[:, 0] = 1.0
+        assert self.hash or not self.engram_layers, "the Engram blocks need a token map"
         hashes = self.hash.ids(input_ids) if self.hash else None
         rec["engram_ids"] = hashes
         shared = {}
         for L in range(self.NL):
-            p = f"layers.{L}."
-            if L in self.engram_layers:
-                li = self.engram_layers.index(L)
-                x = self.engram(L, x, [hh[li] for hh in hashes])
-            a_pre, a_post, a_comb = self.hc_mixes(x, p + "hc_attn")
-            h = rmsnorm((pre.unsqueeze(-1) * x).sum(1), self.w(p + "attn_norm.weight"), self.eps)
-            o = self.attention(L, h, shared, rec)
-            x = a_post.unsqueeze(-1) * o.unsqueeze(1) + torch.einsum("trs,trd->tsd", a_comb, x)
-            f_pre, f_post, f_comb = self.hc_mixes(x, p + "hc_ffn")
-            h = rmsnorm((a_pre.unsqueeze(-1) * x).sum(1), self.w(p + "ffn_norm.weight"), self.eps)
-            y = self.moe(L, h, rec)
-            x = f_post.unsqueeze(-1) * y.unsqueeze(1) + torch.einsum("trs,trd->tsd", f_comb, x)
-            pre = f_pre
+            x, pre = self.layer(L, x, pre, shared, rec, hashes)
             rec["blocks"].append(x.clone())
             rec["pre"].append(pre.clone())
         h = rmsnorm((pre.unsqueeze(-1) * x).sum(1), self.w("norm.weight"), self.eps)
         rec["final_norm"] = h
+        if self.dspark_targets:
+            rec["main_hidden"] = torch.cat([rec["main_hidden"][L] for L in sorted(self.dspark_targets)], -1)
         return h @ self.w("head.weight").T, rec
 
     def greedy(self, input_ids, steps):
@@ -506,6 +537,106 @@ class DeepseekV41Ref:
             logits, _ = self.forward(ids)
             ids.append(int(logits[-1].argmax()))
         return ids[len(input_ids):]
+
+    # --- DSpark: the release's block-parallel drafter (mtp.0 .. mtp.N-1) -----
+    #
+    # model.py DSparkBlock / DSparkAttention / Transformer.forward_spec, with
+    # the stage caches recomputed instead of kept (as forward() does for the
+    # backbone). One draft reads:
+    #   main_hidden [P, n_targets * D]: Transformer.forward's main_hiddens for
+    #       the committed positions 0..P-1 (rec["main_hidden"]);
+    #   token: the token at position P, the one the main model chose from row
+    #       P-1 (forward_spec's `input_ids`).
+    # Every stage keeps its own window ring of K = rope(kv_norm(wkv(main_x)))
+    # over the last `sliding_window` real positions, main_x being stage 0's
+    # main_norm(main_proj(main_hidden)), shared by all stages. The block
+    # [token, noise x (bs-1)] sits at positions P..P+bs-1 and every block row
+    # attends to the whole ring plus the whole block (no causal mask inside
+    # it: get_dspark_topk_idxs). A stage is Block.forward with that attention
+    # and its own expert count; stage 0 starts from the one-hot pre mix.
+    # The last stage's head: logits = head(norm(hc_pre(x))), then, in order,
+    # logits[i] += markov_head(ids[i]) and ids[i+1] = argmax(logits[i])
+    # (temperature 0); confidence[i] = proj([hc_pre(x)[i], markov_embed(ids[i])]).
+
+    def dspark_attention(self, p, h, kv_main, P):
+        """h [bs, D] block rows at positions P.., kv_main [n, HD] the ring
+        (post-RoPE, any order)."""
+        c, H, HD, rd = self.c, self.H, self.HD, self.rd
+        bs = h.shape[0]
+        ang = rope_freqs(rd, P + bs, c["rope_theta"])[P:]
+        qr = rmsnorm(h @ self.w(p + "wq_a.weight").T, self.w(p + "q_norm.weight"), self.eps)
+        q = (qr @ self.w(p + "wq_b.weight").T).unflatten(-1, (H, HD))
+        q = torch.cat([q[..., :-rd], rope(q[..., -rd:], ang)], -1)
+        kv = rmsnorm(h @ self.w(p + "wkv.weight").T, self.w(p + "kv_norm.weight"), self.eps)
+        kv = torch.cat([kv[..., :-rd], rope(kv[..., -rd:], ang)], -1)
+        vals = torch.cat([kv_main, kv], 0)
+        s = torch.einsum("thd,sd->ths", q, vals) * HD ** -0.5
+        sink = self.w(p + "attn_sink").view(1, H, 1).expand(bs, H, 1)
+        s = torch.cat([s, sink], -1)
+        prob = (s - s[..., :-1].amax(-1, keepdim=True)).exp()
+        prob = prob / prob.sum(-1, keepdim=True)
+        o = torch.einsum("thj,jd->thd", prob[..., :-1], vals)
+        o = torch.cat([o[..., :-rd], rope(o[..., -rd:], ang, inverse=True)], -1)
+        G, OR = c["o_groups"], c["o_lora_rank"]
+        wo_a = self.w(p + "wo_a.weight").view(G, OR, -1)
+        y = torch.einsum("tgd,grd->tgr", o.reshape(bs, G, -1), wo_a)
+        return y.flatten(1) @ self.w(p + "wo_b.weight").T
+
+    def dspark_main_x(self, main_hidden):
+        return rmsnorm(main_hidden @ self.w("mtp.0.main_proj.weight").T, self.w("mtp.0.main_norm.weight"), self.eps)
+
+    def dspark_ring(self, s, main_x):
+        """Stage s's window KV over the last sliding_window rows of main_x
+        [P, D] (positions P-n..P-1): what DSparkAttention keeps in its ring."""
+        c, rd, p = self.c, self.rd, f"mtp.{s}.attn."
+        P = main_x.shape[0]
+        lo = max(0, P - c["sliding_window"])
+        ang = rope_freqs(rd, P, c["rope_theta"])[lo:]
+        kv = rmsnorm(main_x[lo:] @ self.w(p + "wkv.weight").T, self.w(p + "kv_norm.weight"), self.eps)
+        return torch.cat([kv[..., :-rd], rope(kv[..., -rd:], ang)], -1)
+
+    def draft(self, main_hidden, token, rec=None):
+        """One forward_spec: the bs draft ids following `token`, the logits
+        they were chosen from ([bs, vocab], Markov bias included) and the
+        confidence [bs]. `rec` (a dict) collects every stage's streams and pre
+        mix, the routing gaps and the experts."""
+        c, bs, HC = self.c, self.dspark_bs, self.HC
+        assert bs and main_hidden.shape[0] >= 1
+        rec = {} if rec is None else rec
+        for k in ("stages", "pre", "experts"):
+            rec.setdefault(k, [])
+        rec.setdefault("route_gaps", [])
+        P = main_hidden.shape[0]
+        main_x = self.dspark_main_x(main_hidden)
+        rec["main_x"] = main_x
+        ids = [token] + [c["dspark_noise_token_id"]] * (bs - 1)
+        x = self.w("embed.weight")[torch.tensor(ids)].unsqueeze(1).repeat(1, HC, 1)
+        pre = torch.zeros(bs, HC)
+        pre[:, 0] = 1.0
+        K = c.get("dspark_num_experts_per_tok") or c["num_experts_per_tok"]
+        for s in range(self.dspark_stages):
+            p = f"mtp.{s}."
+            kv_main = self.dspark_ring(s, main_x)
+            moe_rec = {"route_gaps": rec["route_gaps"], "experts": {}}
+            x, pre = self.block(p, x, pre, lambda h: self.dspark_attention(p + "attn.", h, kv_main, P),
+                                lambda h: self.moe(None, h, moe_rec, p + "ffn.", K))
+            rec["experts"].append(moe_rec["experts"][None])
+            rec["stages"].append(x.clone())
+            rec["pre"].append(pre.clone())
+        last = f"mtp.{self.dspark_stages - 1}."
+        h = (pre.unsqueeze(-1) * x).sum(1)
+        logits = rmsnorm(h, self.w(last + "norm.weight"), self.eps) @ self.w("head.weight").T
+        out, membeds, gaps = [token], [], []
+        for i in range(bs):
+            me = self.w(last + "markov_head.embed.weight")[out[i]]
+            logits[i] += self.w(last + "markov_head.head.weight") @ me
+            membeds.append(me)
+            top = logits[i].topk(2).values
+            gaps.append(float(top[0] - top[1]))
+            out.append(int(logits[i].argmax()))
+        conf = torch.cat([h, torch.stack(membeds)], -1) @ self.w(last + "confidence_head.proj.weight").T
+        rec["draft_gaps"] = gaps
+        return out[1:], logits, conf.squeeze(-1)
 
 
 # --- cross-check against transformers' deepseek_v4 ----------------------------
@@ -627,7 +758,39 @@ def engram_golden(tok_dir, config_path, out):
     print(f"{out}: {n} classes, {len(ids)} golden tokens")
 
 
+def layer_check(hf_dir, dump_dir, tol=0.05):
+    """Compare real blocks run on the GPU (tools/dsv41-layers.gpu.mjs --dump)
+    with this reference from the same input stream. The GPU runs the dense
+    weights requantized to q8, so the two differ by that rounding: the gate
+    is on each block's update (out - in), relative to the reference's."""
+    meta = json.load(open(os.path.join(dump_dir, "meta.json")))
+    T, D, HC = meta["T"], meta["D"], 4
+    load = lambda name, *shape: torch.from_numpy(
+        np.fromfile(os.path.join(dump_dir, name), dtype=np.float32).reshape(*shape))
+    x_in, x_gpu, mix_gpu = load("x_in.f32", T, HC, D), load("x_out.f32", T, HC, D), load("mix_out.f32", T, 24)
+    ref = DeepseekV41Ref(json.load(open(os.path.join(hf_dir, "config.json"))), Weights(hf_dir))
+    rec = {"topk": {}, "cand": {}, "experts": {}, "compressed": {},
+           "route_gaps": [], "index_gaps": [], "cand_gaps": []}
+    x, pre, shared = x_in, torch.zeros(T, HC), {}
+    pre[:, 0] = 1.0
+    for L in meta["layers"]:
+        x, pre = ref.layer(L, x, pre, shared, rec)
+    rel = lambda a, b: float((a - b).norm() / b.norm())
+    upd = rel(x_gpu - x_in, x - x_in)
+    print(f"blocks {meta['layers']}, {T} tokens:")
+    print(f"  stream out    rel err {rel(x_gpu, x):.2e}")
+    print(f"  block update  rel err {upd:.2e}  (gate {tol})")
+    print(f"  pre mix       max abs {float((mix_gpu[:, :HC] - pre).abs().max()):.2e}")
+    K = ref.c["num_experts_per_tok"]
+    print(f"  routing margin (top-{K} vs next), min {min(rec['route_gaps']):.2e}")
+    print("OK" if upd < tol else "MISMATCH")
+    return upd < tol
+
+
 if __name__ == "__main__":
+    if "--layer-check" in sys.argv:
+        i = sys.argv.index("--layer-check")
+        sys.exit(0 if layer_check(*sys.argv[i + 1:i + 3]) else 1)
     if "--check" in sys.argv:
         sys.exit(1 if crosscheck() else 0)
     if "--engram-golden" in sys.argv:

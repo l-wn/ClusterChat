@@ -18,6 +18,7 @@
       <a class="brand" href="/" aria-label="ClusterChat home"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>ClusterChat</a>
       <nav aria-label="Main">
         <a href="/about">About</a>
+        <a href="/blog/deepseek-v41-consumer-wan">Research</a>
         <a class="btn btn-sm star-btn" href="https://github.com/l-wn/ClusterChat" rel="noopener"><span class="star-long">GitHub<span class="star-sep" aria-hidden="true"></span></span><svg class="star" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 .9l2.2 4.5 4.9.7-3.6 3.5.9 4.9L8 12.2l-4.4 2.3.9-4.9L.9 6.1l4.9-.7z"/></svg><span class="star-count" data-stars>Star</span></a>
       </nav>
     </div>
@@ -28,7 +29,7 @@
 
     <p>ClusterChat keeps as little about you as it can: no accounts, no cookies, no analytics, and your chats are saved only in your own browser. The one thing to know: <strong>the AI model runs in other people's browsers, so they can see what you send it.</strong> Don't send anything private.</p>
 
-    <p><strong>What "cluster" means on this page.</strong> A cluster is a group of browser tabs that are open on ClusterChat at the same time and run the AI model together, each on its own graphics card. Your tab is in one cluster at a time. There is one public cluster, the <strong>public demo</strong>, which anyone can join by opening the chat page. Anyone can also start a <strong>private cluster</strong>, which only people who have its invite link can join.</p>
+    <p><strong>What "cluster" means on this page.</strong> A cluster is a group of browser tabs that are open on ClusterChat at the same time and run the AI model together, each on its own graphics card. Your tab is in one cluster at a time. There is one public cluster, the <strong>community cluster</strong>, which anyone can join by opening the chat page. Anyone can also start a <strong>private cluster</strong>, which only people who have its invite link can join.</p>
 
     <h2>Who runs ClusterChat</h2>
     <p>ClusterChat is a personal, non-commercial project run by lwn, who is the "controller" of the little personal data it handles. For anything on this page, contact <a href="mailto:contact@clusterchat.io">contact@clusterchat.io</a>.</p>
@@ -53,13 +54,13 @@
     <h2 id="cluster">What other people in your cluster can see</h2>
     <p>There's no central server running the AI. Your message and the reply are processed by the browsers of other people in the same cluster, on their graphics cards, and <strong>they can in principle see or record what passes through them</strong>.</p>
     <ul>
-      <li>In the <strong>public demo</strong>, those people are strangers.</li>
+      <li>In the <strong>community cluster</strong>, those people are strangers.</li>
       <li>In a <strong>private cluster</strong>, they're only people who have that cluster's invite link.</li>
     </ul>
     <p>Some tabs receive your words directly. Other tabs receive information derived from your words, which isn't your text word for word but can be turned back into it. Every tab that helps run your chat keeps some of this in memory between messages (see <a href="#kv-cache">The KV cache</a> below), so treat all of it as though it were your chats.</p>
     <p>Between tabs, your messages travel encrypted through the relay server, which passes them on but can't read them. So lwn and ClusterChat's servers never see, store or have access to your messages: only your cluster does.</p>
     <p>Everyone in your cluster also sees a random name for your tab, such as "amber-otter", which the connection server makes up when you join, and whether your tab is lending its graphics card. The name isn't linked to you and changes every time you join.</p>
-    <p>Please don't send anything sensitive or personal, especially in the public demo.</p>
+    <p>Please don't send anything sensitive or personal, especially in the community cluster.</p>
 
     <h3 id="kv-cache">The KV cache</h3>
     <p>An AI model rereads the whole conversation every time it writes the next word. So that it doesn't start from scratch each time, every tab that runs part of the model keeps notes on the conversation so far in its graphics card's memory. These notes are called the KV cache.</p>

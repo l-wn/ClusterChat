@@ -46,6 +46,7 @@ import { EngineClient } from '../serve-client.js';
 import { ContextFullError } from '../errors.js';
 import { chatFormat, stopRe } from '../prompt.js';
 import { runTurn } from '../turn.js';
+import { specSummary, pipeSummary } from '../profile.js';
 
 // Assigned in boot(). Nothing in this module may use `location`, the DOM or
 // the GPU at import time: tools/parse.test.mjs imports every browser module
@@ -131,6 +132,19 @@ export async function boot() {
         },
         batch: q.get('batch') !== '0',
         share: q.get('share') !== '0',
+        // `?mtp=1`: the head holder loads its draft head (Qwen MTP, or
+        // DeepSeek V4.1's DSpark drafter); `?dsblock=N` its block size.
+        mtp: q.get('mtp') === '1',
+        ...(q.has('dsblock') && { dsparkBlock: Number(q.get('dsblock')) }),
+        // `?nofence=1`: the Runner believes stale-epoch frames (pipelined
+        // speculation's mutation check, tools/mesh.gpu.test.mjs --no-fence).
+        ...(q.get('nofence') === '1' && { dsDebug: { noFence: true } }),
+        // `?highwater=N`: a link's high-water mark in bytes (net.js), so a
+        // test can back a link up; `?nopace=1`: refuse on a full link instead
+        // of pacing (tools/mesh.gpu.test.mjs --high-water, --no-pace).
+        ...((q.has('highwater') || q.get('nopace') === '1') && { netDebug: {
+            ...(q.has('highwater') && { highWater: Number(q.get('highwater')) }),
+            ...(q.get('nopace') === '1' && { pace: false }) } }),
     });
     wire = { wire: WIRE };
 
@@ -292,6 +306,10 @@ async function one(text, { stopAfter = 0, ...opts } = {}) {
             // The peers this token crossed, from the profile the router
             // returns. Reported so a wrong answer can be traced to its path.
             path: hops(),
+            // Speculative decoding: accepted tokens per pass (profile.js).
+            spec: specSummary(engine.lastProfile?.samples ?? []),
+            // Pipelined speculation: in-flight depth, frames per token, g.
+            pipe: pipeSummary(engine.lastProfile?.samples ?? []),
             events: events.slice(before).map((e) => e.type),
         };
     } catch (err) {

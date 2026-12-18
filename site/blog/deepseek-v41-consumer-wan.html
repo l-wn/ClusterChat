@@ -1,0 +1,837 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Peer-to-Peer Frontier Inference in the Browser · ClusterChat</title>
+  <meta name="description" content="Serving 763B DeepSeek-V4.1 at 5.3 tok/s across 8x 3090/4090s in 5 European countries using WebGPU and WebRTC — no CUDA or PyTorch." />
+  <meta name="theme-color" content="#ffffff" />
+  <link rel="canonical" href="https://clusterchat.io/blog/deepseek-v41-consumer-wan" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="ClusterChat" />
+  <meta property="og:title" content="Peer-to-Peer Frontier Inference in the Browser" />
+  <meta property="og:description" content="Serving 763B DeepSeek-V4.1 at 5.3 tok/s across 8x 3090/4090s in 5 European countries using WebGPU and WebRTC — no CUDA or PyTorch." />
+  <meta property="og:url" content="https://clusterchat.io/blog/deepseek-v41-consumer-wan" />
+  <meta property="og:image" content="https://clusterchat.io/blog/deepseek-v41-consumer-wan-og.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="Peer-to-Peer Frontier Inference in the Browser — 763B DeepSeek-V4.1 across 8x 3090/4090s in five European countries" />
+  <meta property="article:published_time" content="2026-12-18" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Peer-to-Peer Frontier Inference in the Browser" />
+  <meta name="twitter:description" content="Serving 763B DeepSeek-V4.1 at 5.3 tok/s across 8x 3090/4090s in 5 European countries using WebGPU and WebRTC — no CUDA or PyTorch." />
+  <meta name="twitter:image" content="https://clusterchat.io/blog/deepseek-v41-consumer-wan-og.png" />
+  <link rel="icon" href="/favicon.ico" sizes="48x48" />
+  <link rel="icon" href="/favicon.svg?v=3" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/tokens.css" />
+  <link rel="stylesheet" href="/site.css" />
+  <link rel="stylesheet" href="/blog.css" />
+  <script src="/js/toc.js" defer></script>
+  <script src="/js/stars.js" defer></script>
+  <script src="/js/blog-hero.js" defer></script>
+</head>
+<body class="page blog">
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="/" aria-label="ClusterChat home"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>ClusterChat</a>
+      <nav aria-label="Main">
+        <a href="/about">About</a>
+        <a href="/blog/deepseek-v41-consumer-wan" aria-current="page">Research</a>
+        <a class="btn btn-sm star-btn" href="https://github.com/l-wn/ClusterChat" rel="noopener"><span class="star-long">GitHub<span class="star-sep" aria-hidden="true"></span></span><svg class="star" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 .9l2.2 4.5 4.9.7-3.6 3.5.9 4.9L8 12.2l-4.4 2.3.9-4.9L.9 6.1l4.9-.7z"/></svg><span class="star-count" data-stars>Star</span></a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <article>
+      <p class="post-date">December 18, 2026</p>
+
+      <h1>Peer-to-Peer Frontier Inference in the Browser</h1>
+
+      <p class="post-subtitle">Serving DeepSeek-V4.1-Flash (763B) across eight 3090/4090 GPUs in five European countries using WebGPU and WebRTC.</p>
+
+      <div class="post-byline">
+        <span>lwn</span>
+        <span>·</span>
+        <a href="https://github.com/l-wn/ClusterChat" rel="noopener">GitHub</a>
+        <span>·</span>
+        <a href="/chat">Community cluster</a>
+        <span>·</span>
+        <a href="#citation">Cite</a>
+      </div>
+
+      <figure class="hero-arc" data-hero-arc aria-label="Animated arc diagram of eight consumer GPUs connected across Spain, France, the Netherlands, Slovakia, and Serbia">
+        <svg viewBox="0 0 640 152" role="img" aria-hidden="true">
+          <!-- Quiet baseline -->
+          <line x1="32" y1="104" x2="608" y2="104" class="ha-axis" />
+
+          <!-- Static architectural arcs (actual ring order: FR -> ES -> SK -> NL -> FR -> RS -> FR) -->
+          <path data-hop="0" data-to="es" class="ha-arc" d="M 192 104 Q 128 40 64 104" />
+          <path data-hop="1" data-to="sk" class="ha-arc" d="M 64 104 Q 256 -40 448 104" />
+          <path data-hop="2" data-to="nl" class="ha-arc" d="M 448 104 Q 384 40 320 104" />
+          <path data-hop="3" data-to="fr" class="ha-arc" d="M 320 104 Q 256 40 192 104" />
+          <path data-hop="4" data-to="rs" class="ha-arc" d="M 192 104 Q 384 -40 576 104" />
+          <path data-hop="5" data-to="fr" class="ha-arc-ret" d="M 576 104 Q 384 -72 192 104" />
+
+          <!-- Glowing comet trails riding along each arc -->
+          <path data-trail="0" class="ha-trail" d="M 192 104 Q 128 40 64 104" opacity="0" />
+          <path data-trail="1" class="ha-trail" d="M 64 104 Q 256 -40 448 104" opacity="0" />
+          <path data-trail="2" class="ha-trail" d="M 448 104 Q 384 40 320 104" opacity="0" />
+          <path data-trail="3" class="ha-trail" d="M 320 104 Q 256 40 192 104" opacity="0" />
+          <path data-trail="4" class="ha-trail" d="M 192 104 Q 384 -40 576 104" opacity="0" />
+          <path data-trail="5" class="ha-trail" d="M 576 104 Q 384 -72 192 104" opacity="0" />
+
+          <!-- Soft ripples on arrival -->
+          <circle data-ripple="es" class="ha-ripple" cx="64" cy="104" r="4" opacity="0" />
+          <circle data-ripple="fr" class="ha-ripple" cx="192" cy="104" r="4" opacity="0" />
+          <circle data-ripple="nl" class="ha-ripple" cx="320" cy="104" r="4" opacity="0" />
+          <circle data-ripple="sk" class="ha-ripple" cx="448" cy="104" r="4" opacity="0" />
+          <circle data-ripple="rs" class="ha-ripple" cx="576" cy="104" r="4" opacity="0" />
+
+          <!-- Single light pulse -->
+          <g data-pulse>
+            <circle class="ha-dot-halo" r="8" cx="128" cy="72" opacity="0" />
+            <circle class="ha-dot-core" r="3" cx="128" cy="72" opacity="0" />
+          </g>
+
+          <!-- Five European hubs (West -> East) with tiny pips for the 8 GPUs -->
+          <g class="ha-hub" data-hub="es">
+            <circle cx="64" cy="104" r="3.5" class="ha-hub-dot" />
+            <text x="64" y="126" text-anchor="middle" class="ha-hub-name">Spain</text>
+            <circle cx="57" cy="138" r="1.8" class="ha-gpu-pip" />
+            <circle cx="64" cy="138" r="1.8" class="ha-gpu-pip" />
+            <circle cx="71" cy="138" r="1.8" class="ha-gpu-pip" />
+          </g>
+
+          <g class="ha-hub" data-hub="fr">
+            <circle cx="192" cy="104" r="3.5" class="ha-hub-dot" />
+            <text x="192" y="126" text-anchor="middle" class="ha-hub-name">France</text>
+            <circle cx="188.5" cy="138" r="1.8" class="ha-gpu-pip" />
+            <circle cx="195.5" cy="138" r="1.8" class="ha-gpu-pip" />
+          </g>
+
+          <g class="ha-hub" data-hub="nl">
+            <circle cx="320" cy="104" r="3.5" class="ha-hub-dot" />
+            <text x="320" y="126" text-anchor="middle" class="ha-hub-name">Netherlands</text>
+            <circle cx="320" cy="138" r="1.8" class="ha-gpu-pip" />
+          </g>
+
+          <g class="ha-hub" data-hub="sk">
+            <circle cx="448" cy="104" r="3.5" class="ha-hub-dot" />
+            <text x="448" y="126" text-anchor="middle" class="ha-hub-name">Slovakia</text>
+            <circle cx="448" cy="138" r="1.8" class="ha-gpu-pip" />
+          </g>
+
+          <g class="ha-hub" data-hub="rs">
+            <circle cx="576" cy="104" r="3.5" class="ha-hub-dot" />
+            <text x="576" y="126" text-anchor="middle" class="ha-hub-name">Serbia</text>
+            <circle cx="576" cy="138" r="1.8" class="ha-gpu-pip" />
+          </g>
+        </svg>
+      </figure>
+
+      <p class="post-lead">
+        I served <code>DeepSeek-V4.1-Flash-1214</code> (763B total parameters, ~17B active) across eight rented 24&nbsp;GB consumer (3090 &amp; 4090) GPUs in five European countries using <strong>ClusterChat</strong> - a distributed inference engine built to run on browsers via WebGPU and WebRTC, with no CUDA or PyTorch. In these runs, all eight GPU workers ran the Node.js CLI (Dawn WebGPU + WebRTC) with every routed MoE expert and both 101.5&nbsp;GB Engram tables held in system RAM, while chats ran directly in browser tabs. The best single-chat run reached <strong>5.3&nbsp;tok/s</strong> (165 tokens in 30.5&nbsp;s, 4.8&times; over the unspeculated baseline of 1.1&nbsp;tok/s) at a total fleet rental cost of ~$3.5–$4/hr. Profiling shows the GPUs are active for only ~10% of compute time: throughput is bounded by cross-border latency, per-hop CPU encoding, and V8 garbage-collection pauses - not by GPU compute.
+      </p>
+
+      <h2 id="motivation"><span class="sec-num">1.</span> Why run on browsers and consumer cards</h2>
+
+      <p>
+        Large mixture-of-experts (MoE) models are difficult to run outside a datacenter not because of raw FLOPs, but because of memory capacity. In <code>DeepSeek-V4.1-Flash-1214</code> (763B total, ~17B active), each of the 40 transformer blocks carries 384 routed MXFP4 experts plus a shared expert (~7.4&nbsp;GB per layer), and layers 1 and 14 attach two <strong>Engram</strong> n-gram lookup tables of ~101.5&nbsp;GB each. Even pooled across eight 24&nbsp;GB consumer cards (192&nbsp;GB of total VRAM), neither the routed experts nor the Engram tables fit in GPU memory.
+      </p>
+      <p>
+        Most distributed inference systems assume native CUDA kernels, workstation or datacenter GPUs with large VRAM, and operator-managed networking. With ClusterChat, I wanted to test the opposite extreme: an engine built to run <strong>directly on browsers</strong> using only standard web APIs - hand-written WGSL shaders on WebGPU for compute, and peer-to-peer WebRTC datachannels for activation transport.
+      </p>
+      <p>
+        Because the entire engine is plain JavaScript and WGSL with no native ML framework, the exact same code runs inside an ordinary browser tab (Chrome, Edge, Safari, or Firefox) or headlessly in Node.js via Dawn. Anyone can open an invite link in a browser tab to chat with the model or lend spare GPU memory to the cluster with zero installs, while headless GPU boxes can join the exact same mesh with a single CLI command.
+      </p>
+
+      <h2 id="how-clusterchat-works"><span class="sec-num">2.</span> How ClusterChat works</h2>
+
+      <p>
+        ClusterChat has no central inference server. A small Node.js signaling server introduces peers and relays signed WebRTC handshakes; once connected, peers exchange activations directly over WebRTC SCTP datachannels and run their slice of the model locally on WebGPU.
+      </p>
+
+      <h3>Positions and the ring</h3>
+      <p>
+        An <em>L</em>-block model is divided into <em>L</em>&nbsp;+&nbsp;2 contiguous <strong>positions</strong>: position&nbsp;0 is the token embedding, positions&nbsp;1 through <em>L</em> are transformer blocks, and position <em>L</em>&nbsp;+&nbsp;1 is the final RMSNorm, LM head, and sampler. Each peer claims a contiguous range <code>[lo, hi)</code> sized to its memory budget.
+      </p>
+      <p>
+        In DeepSeek-V4.1-Flash (40 blocks, 4-stream Sinkhorn hyper-connections, hidden size <em>D</em>&nbsp;=&nbsp;5120), the residual stream carries four streams plus four <code>pre</code> mixing coefficients across every block boundary - <code>4D + 4</code> floats per token, rounded to <code>f16</code> on the wire (~42&nbsp;KB for a single-token decode hop). Rounding at every block boundary keeps outputs <strong>bit-identical</strong> regardless of how many peers split the model, or whether a peer is a browser tab or a Node process.
+      </p>
+
+      <figure class="fig" id="fig-1">
+        <svg viewBox="0 0 740 272" role="img" aria-labelledby="f1-t f1-d">
+          <title id="f1-t">Eight-node European ring topology for DeepSeek-V4.1-Flash</title>
+          <desc id="f1-d">Ring of 8 GPUs across France, Spain, Slovakia, Netherlands, and Serbia connected over direct WebRTC links.</desc>
+          <defs>
+            <marker id="arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M0 0 L8 4 L0 8 z" class="svg-arrow" />
+            </marker>
+            <marker id="arr-slow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M0 0 L8 4 L0 8 z" class="svg-arrow-slow" />
+            </marker>
+            <marker id="arr-ret" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M0 0 L8 4 L0 8 z" class="svg-arrow-ret" />
+            </marker>
+          </defs>
+
+          <!-- Top row: 0 -> 1 -> 2 -> 3 -->
+          <g transform="translate(8 14)">
+            <rect width="150" height="78" rx="3" class="svg-node-end" />
+            <text x="10" y="20" class="svg-title">fr-entry</text>
+            <text x="140" y="20" text-anchor="end" class="svg-mono-ink">4090</text>
+            <text x="10" y="37" class="svg-mono">France · pos 0–3</text>
+            <text x="10" y="52" class="svg-mono">embed, L0–1, Engram L1</text>
+            <text x="10" y="67" class="svg-mono-ink">14 ms / frame</text>
+          </g>
+
+          <g transform="translate(198 14)">
+            <rect width="150" height="78" rx="3" class="svg-node" />
+            <text x="10" y="20" class="svg-title">es-d</text>
+            <text x="140" y="20" text-anchor="end" class="svg-mono-ink">4090</text>
+            <text x="10" y="37" class="svg-mono">Madrid · pos 3–9</text>
+            <text x="10" y="52" class="svg-mono">blocks 2–7 · RAM 52 GB</text>
+            <text x="10" y="67" class="svg-mono-ink">17 ms / frame</text>
+          </g>
+
+          <g transform="translate(388 14)">
+            <rect width="150" height="78" rx="3" class="svg-node" />
+            <text x="10" y="20" class="svg-title">es-g</text>
+            <text x="140" y="20" text-anchor="end" class="svg-mono-ink">4090</text>
+            <text x="10" y="37" class="svg-mono">Madrid · pos 9–15</text>
+            <text x="10" y="52" class="svg-mono">blocks 8–13 · RAM 52 GB</text>
+            <text x="10" y="67" class="svg-mono-ink">13 ms / frame</text>
+          </g>
+
+          <g transform="translate(578 14)">
+            <rect width="154" height="78" rx="3" class="svg-node" />
+            <text x="10" y="20" class="svg-title">es-h-engram</text>
+            <text x="144" y="20" text-anchor="end" class="svg-mono-ink">4090</text>
+            <text x="10" y="37" class="svg-mono">Madrid · pos 15–17</text>
+            <text x="10" y="52" class="svg-mono">Engram L14 (RAM)</text>
+            <text x="10" y="67" class="svg-mono-ink">5 ms / frame</text>
+          </g>
+
+          <!-- Bottom row: 7 <- 6 <- 5 <- 4 -->
+          <g transform="translate(8 172)">
+            <rect width="150" height="82" rx="3" class="svg-node-end" />
+            <text x="10" y="20" class="svg-title">rs-a-head</text>
+            <text x="140" y="20" text-anchor="end" class="svg-mono-ink">3090</text>
+            <text x="10" y="37" class="svg-mono">Serbia · pos 38–42</text>
+            <text x="10" y="52" class="svg-mono">L37–39, head, DSpark</text>
+            <text x="10" y="67" class="svg-mono-ink">18 ms (9 ms draft)</text>
+          </g>
+
+          <g transform="translate(198 172)">
+            <rect width="150" height="82" rx="3" class="svg-node" />
+            <text x="10" y="20" class="svg-title">fr-i</text>
+            <text x="140" y="20" text-anchor="end" class="svg-mono-ink">3090</text>
+            <text x="10" y="37" class="svg-mono">France · pos 31–38</text>
+            <text x="10" y="52" class="svg-mono">blocks 30–36 · RAM 58 GB</text>
+            <text x="10" y="67" class="svg-mono-ink">17 ms / frame</text>
+          </g>
+
+          <g transform="translate(388 172)">
+            <rect width="150" height="82" rx="3" class="svg-node" />
+            <text x="10" y="20" class="svg-title">nl-b</text>
+            <text x="140" y="20" text-anchor="end" class="svg-mono-ink">3090</text>
+            <text x="10" y="37" class="svg-mono">Netherlands · pos 24–31</text>
+            <text x="10" y="52" class="svg-mono">blocks 23–29 · RAM 58 GB</text>
+            <text x="10" y="67" class="svg-mono-ink">15 ms / frame</text>
+          </g>
+
+          <g transform="translate(578 172)">
+            <rect width="154" height="82" rx="3" class="svg-node" />
+            <text x="10" y="20" class="svg-title">sk-j</text>
+            <text x="144" y="20" text-anchor="end" class="svg-mono-ink">3090</text>
+            <text x="10" y="37" class="svg-mono">Slovakia · pos 17–24</text>
+            <text x="10" y="52" class="svg-mono">blocks 16–22 · RAM 58 GB</text>
+            <text x="10" y="67" class="svg-mono-ink">19 ms / frame</text>
+          </g>
+
+          <!-- Links -->
+          <line x1="158" y1="53" x2="195" y2="53" class="svg-link-slow" marker-end="url(#arr-slow)" />
+          <text x="177" y="44" text-anchor="middle" class="svg-mono-warn">133 ms</text>
+          <text x="177" y="67" text-anchor="middle" class="svg-mono">RTT</text>
+
+          <line x1="348" y1="53" x2="385" y2="53" class="svg-link" marker-end="url(#arr)" />
+          <text x="367" y="44" text-anchor="middle" class="svg-mono">5 ms</text>
+
+          <line x1="538" y1="53" x2="575" y2="53" class="svg-link" marker-end="url(#arr)" />
+          <text x="557" y="44" text-anchor="middle" class="svg-mono">4 ms</text>
+
+          <line x1="655" y1="92" x2="655" y2="169" class="svg-link-slow" marker-end="url(#arr-slow)" />
+          <text x="665" y="128" class="svg-mono-warn">73 ms RTT</text>
+          <text x="665" y="141" class="svg-mono">146 ms under load</text>
+
+          <line x1="578" y1="213" x2="541" y2="213" class="svg-link" marker-end="url(#arr)" />
+          <text x="559" y="204" text-anchor="middle" class="svg-mono">34 ms</text>
+
+          <line x1="388" y1="213" x2="351" y2="213" class="svg-link" marker-end="url(#arr)" />
+          <text x="369" y="204" text-anchor="middle" class="svg-mono">24 ms</text>
+
+          <line x1="198" y1="213" x2="161" y2="213" class="svg-link" marker-end="url(#arr)" />
+          <text x="179" y="204" text-anchor="middle" class="svg-mono">37 ms</text>
+
+          <line x1="83" y1="172" x2="83" y2="95" class="svg-link-ret" marker-end="url(#arr-ret)" />
+          <text x="93" y="128" class="svg-mono-accent">~39 ms RTT</text>
+          <text x="93" y="141" class="svg-mono">tokens + drafts</text>
+        </svg>
+        <figcaption>
+          <strong>Figure 1.</strong> The 8-box European ring in position order. Every hop is a direct WebRTC SCTP link. Amber dashed lines mark the two slow cross-border links (<code>fr-entry &rarr; es-d</code> and <code>es-h &rarr; sk-j</code>). The head node in Serbia runs the DSpark drafter and returns sampled tokens and drafts straight to <code>fr-entry</code>.
+        </figcaption>
+      </figure>
+
+      <h3>Expert offloading and Engram tables in RAM</h3>
+      <p>
+        Although a MoE layer's routed experts dominate its weight size, any single token activates only top-6 of 384 experts. ClusterChat's expert store (<code>web/model/experts.js</code>) keeps a small per-layer LRU pool of slots in VRAM and parks all MXFP4 expert records in host-visible <code>MAP_WRITE|COPY_SRC</code> buffers (<code>--experts ram</code>). Because the MoE WGSL kernels are slot-indirect, they execute the same bytes at a remapped slot address - giving bit-identical output to fully resident execution.
+      </p>
+      <p>
+        During a forward pass, each offloaded layer runs attention and routing, then performs a <em>cut</em>: it submits the WebGPU command buffer, reads back the top-6 expert IDs to the CPU, uploads any missed experts from parked RAM over PCIe, and continues on a fresh encoder. The two 101.5&nbsp;GB Engram tables (layers 1 and 14) are served directly from system RAM (<code>--engram ram</code>) on two dedicated nodes, doing 24 small row lookups per token without occupying VRAM.
+      </p>
+
+      <h3>Pipelined speculative decoding</h3>
+      <p>
+        On a wide-area ring with ~175&nbsp;ms of one-way travel and ~117&nbsp;ms of compute, serial token-by-token decoding is capped by the lap time:
+      </p>
+
+      <div class="eq">
+        R<sub>serial</sub> = 1 / (T<sub>compute</sub> + T<sub>net</sub>) &approx; 1 / 0.290&nbsp;s &approx; 3.4&nbsp;tok/s
+        <span class="eq-note">Without pipelining, each token waits a full lap before the next token can enter position 0.</span>
+      </div>
+
+      <p>
+        To get past this limit, ClusterChat places DeepSeek-V4.1's 3-stage <strong>DSpark</strong> drafter (<code>mtp.0</code>–<code>mtp.2</code>, ~7.5&nbsp;GB) on the head peer alongside its target layers 37–39. In pipelined mode (<code>--pipelined</code>, adapted from <code>leyten/shard</code>&nbsp;<a href="#ref-3">[3]</a>), the head peer streams each drafted token as an independent one-row frame directly to position&nbsp;0 without waiting, keeping multiple frames in flight around the ring at once.
+      </p>
+      <p>
+        Every peer supports a <strong>16-deep rollback window</strong> without snapshotting the KV cache: window rings keep 16 slots of slack, compressed KV visibility is position-addressed, and only the ratio-2 compressor's small carry state is checkpointed per pass. On a rejected draft, the head bumps an <code>epoch</code> counter, fences stale frames in transit so peers skip them without GPU work, and rewinds every peer via the next frame's <code>past</code> offset.
+      </p>
+
+      <h2 id="setup"><span class="sec-num">3.</span> Experimental setup</h2>
+
+      <p>
+        I rented eight consumer GPU containers on <code>vast.ai</code> across five countries (France, Spain, Slovakia, the Netherlands, and Serbia). All eight GPU workers ran ClusterChat's Node.js CLI (Dawn WebGPU + <code>node-datachannel</code>) with <code>--lend max --pipelined --no-relay</code>, while chats were driven from browser tabs (browser-tab GPU lending uses the same engine code, though these benchmarks measured only headless Dawn workers). All links were direct peer-to-peer WebRTC connections with no TURN relay.
+      </p>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Box</th>
+              <th>Location</th>
+              <th>GPU</th>
+              <th class="num">Positions</th>
+              <th>Role</th>
+              <th>Flags</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th>fr-entry</th>
+              <td>France (host 69666)</td>
+              <td>4090</td>
+              <td class="num">0–3</td>
+              <td>Embedding, L0–1, Engram L1</td>
+              <td class="mono">--engram ram</td>
+            </tr>
+            <tr>
+              <th>es-d</th>
+              <td>Madrid</td>
+              <td>4090</td>
+              <td class="num">3–9</td>
+              <td>Blocks 2–7</td>
+              <td class="mono">--experts ram --ram 52</td>
+            </tr>
+            <tr>
+              <th>es-g</th>
+              <td>Madrid</td>
+              <td>4090</td>
+              <td class="num">9–15</td>
+              <td>Blocks 8–13</td>
+              <td class="mono">--experts ram --ram 52</td>
+            </tr>
+            <tr>
+              <th>es-h-engram</th>
+              <td>Madrid (same IP as es-d)</td>
+              <td>4090</td>
+              <td class="num">15–17</td>
+              <td>Engram L14</td>
+              <td class="mono">--engram ram</td>
+            </tr>
+            <tr>
+              <th>sk-j</th>
+              <td>Slovakia</td>
+              <td>3090</td>
+              <td class="num">17–24</td>
+              <td>Blocks 16–22</td>
+              <td class="mono">--experts ram --ram 58</td>
+            </tr>
+            <tr>
+              <th>nl-b</th>
+              <td>Netherlands</td>
+              <td>3090</td>
+              <td class="num">24–31</td>
+              <td>Blocks 23–29</td>
+              <td class="mono">--experts ram --ram 58</td>
+            </tr>
+            <tr>
+              <th>fr-i</th>
+              <td>France (same IP as fr-entry)</td>
+              <td>3090</td>
+              <td class="num">31–38</td>
+              <td>Blocks 30–36</td>
+              <td class="mono">--experts ram --ram 58</td>
+            </tr>
+            <tr>
+              <th>rs-a-head</th>
+              <td>Serbia</td>
+              <td>3090</td>
+              <td class="num">38–42</td>
+              <td>L37–39, head, DSpark drafter</td>
+              <td class="mono">--experts ram --ram 36, expertVram 12</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>
+        Dense weights were converted online to q8 (group&nbsp;64), routed experts stayed MXFP4, KV pages were int8, and inter-hop activations traveled as f16. The fleet cost roughly $0.47–$0.50/hr per 4090 and $0.27–$0.38/hr per 3090 (~$3.5–$4.0/hr total, plus bandwidth). Three boxes had to be replaced before the ring formed: an initial Madrid entry and a London host failed direct NAT traversal to most peers, and a France box could not link directly to <code>nl-b</code> (replaced by <code>sk-j</code>). Because boxes behind the same public IP cannot open direct WebRTC links to one another, <code>fr-entry</code>/<code>fr-i</code> and <code>es-d</code>/<code>es-h-engram</code> were placed non-adjacently.
+      </p>
+
+      <h2 id="results"><span class="sec-num">4.</span> Results</h2>
+
+      <figure class="fig" id="fig-demo-single">
+        <video autoplay loop muted playsinline controls preload="auto" src="/blog/demo-single-chat.mp4?v=2"></video>
+        <figcaption>
+          <strong>Live recording (1&times; real-time).</strong> A single browser tab chatting with <code>DeepSeek-V4.1-Flash-1214</code> (763B) across the eight European GPUs at 5.3&nbsp;tok/s.
+        </figcaption>
+      </figure>
+
+      <h3>Impact of each optimization</h3>
+      <p>
+        Enabling pipelined speculation, fixing WebRTC's SCTP burst limit, and tuning V8's young-generation heap lifted single-chat decode speed from <strong>1.1&nbsp;tok/s</strong> to <strong>5.3&nbsp;tok/s</strong> (4.8&times;) on the same hardware and weights.
+      </p>
+
+      <figure class="fig" id="fig-2">
+        <svg viewBox="0 0 720 218" role="img" aria-labelledby="f2-t f2-d">
+          <title id="f2-t">Single-chat decode speed by configuration from 1.1 to 5.3 tokens per second</title>
+          <desc id="f2-d">Bar chart comparing four configurations: 1.1 tok/s baseline without speculation, 1.5 tok/s with pipelined speculation, 4.3 tok/s after setting SCTP maxBurst=0, and 5.3 tok/s after raising V8 semi-space size to 128 MB.</desc>
+
+          <!-- y=164 at 0, y=14 at 6.0 => 25 px per tok/s -->
+          <line x1="48" y1="164" x2="700" y2="164" class="svg-axis" />
+          <line x1="48" y1="114" x2="700" y2="114" class="svg-grid" />
+          <line x1="48" y1="64" x2="700" y2="64" class="svg-grid" />
+          <line x1="48" y1="14" x2="700" y2="14" class="svg-grid" />
+
+          <text x="40" y="168" text-anchor="end" class="svg-mono">0</text>
+          <text x="40" y="118" text-anchor="end" class="svg-mono">2</text>
+          <text x="40" y="68" text-anchor="end" class="svg-mono">4</text>
+          <text x="40" y="18" text-anchor="end" class="svg-mono">6 tok/s</text>
+
+          <!-- 4 bars (width 84, centered at 135, 295, 455, 615) -->
+          <rect x="93" y="136.5" width="84" height="27.5" rx="2" class="svg-bar-muted" />
+          <text x="135" y="129" text-anchor="middle" class="svg-mono-ink">1.1 tok/s</text>
+          <text x="135" y="184" text-anchor="middle" class="svg-mono-ink">Baseline</text>
+          <text x="135" y="198" text-anchor="middle" class="svg-mono">no speculation</text>
+
+          <rect x="253" y="126.5" width="84" height="37.5" rx="2" class="svg-bar-muted" />
+          <text x="295" y="119" text-anchor="middle" class="svg-mono-ink">1.5 tok/s</text>
+          <text x="295" y="184" text-anchor="middle" class="svg-mono-ink">+ Pipelined spec</text>
+          <text x="295" y="198" text-anchor="middle" class="svg-mono">DSpark drafter</text>
+
+          <rect x="413" y="56.5" width="84" height="107.5" rx="2" class="svg-bar-ink" />
+          <text x="455" y="49" text-anchor="middle" class="svg-mono-ink">4.3 tok/s</text>
+          <text x="455" y="184" text-anchor="middle" class="svg-mono-ink">+ SCTP maxBurst: 0</text>
+          <text x="455" y="198" text-anchor="middle" class="svg-mono">all direct links</text>
+
+          <rect x="573" y="31.5" width="84" height="132.5" rx="2" class="svg-bar-hi" />
+          <text x="615" y="24" text-anchor="middle" class="svg-mono-accent">5.3 tok/s</text>
+          <text x="615" y="184" text-anchor="middle" class="svg-mono-accent">+ V8 semi-space 128</text>
+          <text x="615" y="198" text-anchor="middle" class="svg-mono">fewer GC stalls</text>
+        </svg>
+        <figcaption>
+          <strong>Figure 2.</strong> Single-chat decode throughput across cumulative system fixes. Removing libdatachannel's SCTP send-burst cap delivered the largest jump (1.5 &rarr; 4.3&nbsp;tok/s), and widening V8's young generation to reduce stop-the-world pauses brought the final run to 5.3&nbsp;tok/s.
+        </figcaption>
+      </figure>
+
+      <h3>Where a 290 ms lap goes</h3>
+      <p>
+        In the best single-chat run (one prompt, 165 tokens in 30.5&nbsp;s, 5.3&nbsp;tok/s - not a multi-prompt median), one lap of the ring took roughly <strong>290&nbsp;ms</strong>: ~117&nbsp;ms of compute and ~175&nbsp;ms of one-way travel (~350&nbsp;ms summed RTT). About 60% of every lap was network transit.
+      </p>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Box</th>
+              <th class="num">Positions</th>
+              <th class="num">Work / frame</th>
+              <th>Next hop</th>
+              <th class="num">Link RTT</th>
+              <th class="num">Network alone</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><th>fr-entry</th><td class="num">0–3</td><td class="num">14 ms</td><td class="mono">&rarr; es-d</td><td class="num">133 ms</td><td class="num">~54 ms</td></tr>
+            <tr><th>es-d</th><td class="num">3–9</td><td class="num">17 ms</td><td class="mono">&rarr; es-g</td><td class="num">5 ms</td><td class="num">3 ms</td></tr>
+            <tr><th>es-g</th><td class="num">9–15</td><td class="num">13 ms</td><td class="mono">&rarr; es-h</td><td class="num">4 ms</td><td class="num">3 ms</td></tr>
+            <tr><th>es-h-engram</th><td class="num">15–17</td><td class="num">5 ms</td><td class="mono">&rarr; sk-j</td><td class="num">73 ms</td><td class="num">74 ms</td></tr>
+            <tr><th>sk-j</th><td class="num">17–24</td><td class="num">19 ms</td><td class="mono">&rarr; nl-b</td><td class="num">34 ms</td><td class="num">35 ms</td></tr>
+            <tr><th>nl-b</th><td class="num">24–31</td><td class="num">15 ms</td><td class="mono">&rarr; fr-i</td><td class="num">24 ms</td><td class="num">24 ms</td></tr>
+            <tr><th>fr-i</th><td class="num">31–38</td><td class="num">17 ms</td><td class="mono">&rarr; head</td><td class="num">37 ms</td><td class="num">40 ms</td></tr>
+            <tr><th>rs-a-head</th><td class="num">38–42</td><td class="num">18 ms (9 ms draft)</td><td class="mono">&rarr; fr-entry</td><td class="num">~39 ms</td><td class="num">-</td></tr>
+            <tr class="row-total"><th>Total</th><td class="num">0–42</td><td class="num">~117 ms</td><td>Full ring</td><td class="num">~350 ms</td><td class="num">~175 ms one-way</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <figure class="fig" id="fig-3">
+        <svg viewBox="0 0 720 144" role="img" aria-labelledby="f3-t f3-d">
+          <title id="f3-t">Lap time split and wall-clock time budget for 165 tokens</title>
+          <desc id="f3-d">One 290 ms lap is 117 ms compute and 175 ms network travel. The 30.5 s run for 165 tokens splits into 14 s steady streaming, 13 s pipeline refills after ~50 rejected drafts, and 3 s across six stalls.</desc>
+
+          <text x="0" y="14" class="svg-title">Single ring lap (~290 ms)</text>
+          <text x="720" y="14" text-anchor="end" class="svg-mono">60% network travel</text>
+          <rect x="0" y="22" width="288" height="24" rx="2" class="svg-bar-ink" />
+          <rect x="291" y="22" width="429" height="24" rx="2" class="svg-bar-muted" />
+          <text x="144" y="38" text-anchor="middle" class="svg-mono-light">Compute ~117 ms (40%)</text>
+          <text x="505" y="38" text-anchor="middle" class="svg-mono-ink">One-way network ~175 ms (60%)</text>
+
+          <text x="0" y="84" class="svg-title">Wall-clock budget for 165 tokens (30.5 s)</text>
+          <text x="720" y="84" text-anchor="end" class="svg-mono">~4.7 frames in flight</text>
+          <rect x="0" y="92" width="330" height="24" rx="2" class="svg-bar-hi" />
+          <rect x="333" y="92" width="307" height="24" rx="2" class="svg-bar-refill" />
+          <rect x="643" y="92" width="77" height="24" rx="2" class="svg-bar-stall" />
+          <text x="165" y="108" text-anchor="middle" class="svg-mono-light">Steady streaming ~14 s</text>
+          <text x="486" y="108" text-anchor="middle" class="svg-mono-light">Refills (~50 misses) ~13 s</text>
+          <text x="681" y="108" text-anchor="middle" class="svg-mono-light">Stalls 3s</text>
+
+          <text x="0" y="134" class="svg-mono">Six stalls of 400–640 ms occurred on es-h, nl-b, es-g, and rs-a-head.</text>
+        </svg>
+        <figcaption>
+          <strong>Figure 3.</strong> Breakdown of a single lap (top) and the 30.5&nbsp;s wall-clock run (bottom). A rejected draft empties the pipeline and costs a full refill lap; this happened ~50 times (~13&nbsp;s).
+        </figcaption>
+      </figure>
+
+      <h3>Speculative decoding acceptance</h3>
+      <p>
+        Across 440 verify rounds (1,817 drafted tokens), DSpark achieved <strong>2.97 tokens per pass</strong> and <strong>2.50 tokens per verify</strong> (1,102 drafted tokens accepted, 61% overall). Conditional on reaching each draft position, acceptance remained 80–88%:
+      </p>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Draft position</th>
+              <th class="num">Drafted</th>
+              <th class="num">Accepted</th>
+              <th class="num">Rate</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><th>Position 1</th><td class="num">440</td><td class="num">350</td><td class="num">80%</td></tr>
+            <tr><th>Position 2</th><td class="num">350</td><td class="num">283</td><td class="num">81%</td></tr>
+            <tr><th>Position 3</th><td class="num">275</td><td class="num">226</td><td class="num">82%</td></tr>
+            <tr><th>Position 4</th><td class="num">152</td><td class="num">134</td><td class="num">88%</td></tr>
+            <tr><th>Position 5</th><td class="num">130</td><td class="num">109</td><td class="num">84%</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>
+        Ninety of the 440 verifies (20%) accepted nothing, and pipelining averaged ~4.75 frames in flight (~2 frames processed per kept token, since frames queued behind a miss are fenced and discarded).
+      </p>
+
+      <h3>Under load: the GPUs are mostly idle</h3>
+      <p>
+        An aggregate profile taken across 560 passes (1,662 tokens, including a 4-chat concurrent workload) revealed where compute time actually went. Summed across all eight boxes, compute was <strong>457&nbsp;ms per pass</strong> - of which <strong>328&nbsp;ms (72%) was CPU encode</strong> and only <strong>46&nbsp;ms (10%) was GPU execution wait</strong>. Summed link RTTs under load were 738&nbsp;ms (median pass 1,138&nbsp;ms, p90 1,806&nbsp;ms; prefill ran 101 tokens in 10.6&nbsp;s, ~10&nbsp;tok/s).
+      </p>
+
+      <figure class="fig" id="fig-4">
+        <svg viewBox="0 0 720 96" role="img" aria-labelledby="f4-t f4-d">
+          <title id="f4-t">Compute breakdown under load: 328 ms CPU encode, 46 ms GPU wait, 83 ms other</title>
+          <desc id="f4-d">Horizontal stacked bar of 457 ms summed compute across 8 boxes: 328 ms CPU encode (72%), 46 ms GPU wait (10%), and 83 ms other host overhead (18%).</desc>
+
+          <text x="0" y="14" class="svg-title">Summed compute across all 8 boxes: 457 ms / pass</text>
+          <text x="720" y="14" text-anchor="end" class="svg-mono">GPUs active 46 ms (10%)</text>
+
+          <rect x="0" y="24" width="517" height="26" rx="2" class="svg-bar-hi" />
+          <rect x="520" y="24" width="72" height="26" rx="2" class="svg-bar-gpu" />
+          <rect x="595" y="24" width="125" height="26" rx="2" class="svg-bar-soft" />
+
+          <text x="258" y="41" text-anchor="middle" class="svg-mono-light">CPU encode: 328 ms (72%)</text>
+          <text x="556" y="41" text-anchor="middle" class="svg-mono-light">GPU 46</text>
+          <text x="657" y="41" text-anchor="middle" class="svg-mono-ink">Other 83 ms</text>
+
+          <text x="0" y="72" class="svg-mono">CPU encode covers per-layer routing readback, PCIe expert uploads, and WebGPU dispatch recording.</text>
+          <text x="0" y="86" class="svg-mono">In the same profile, summed link RTTs across the ring reached 738 ms.</text>
+        </svg>
+        <figcaption>
+          <strong>Figure 4.</strong> Per-pass compute breakdown summed over all eight boxes under load (full per-hop numbers in the <a href="#appendix">Appendix</a>). Even on 24&nbsp;GB consumer GPUs running WGSL, GPU arithmetic is a small fraction of latency.
+        </figcaption>
+      </figure>
+
+      <div class="aside-note">
+        <p>
+          <strong>Note on 4 concurrent chats:</strong> With four chats running simultaneously, two finished at 2.6&nbsp;tok/s and 1.3&nbsp;tok/s while two were still running. Combined throughput was not recorded because the chats were deleted before their timing tables were saved.
+        </p>
+      </div>
+
+      <figure class="fig" id="fig-demo-4chats">
+        <video autoplay loop muted playsinline controls preload="auto" src="/blog/demo-4-chats.mp4"></video>
+        <figcaption>
+          <strong>Four concurrent browser chats (2.5&times; speed).</strong> Four separate browser windows generating simultaneously on the same 8-GPU ring; the bottom-right chat finishes at 2.6&nbsp;tok/s while the other three continue streaming.
+        </figcaption>
+      </figure>
+
+      <h2 id="bounds"><span class="sec-num">5.</span> Theoretical bounds: zero compute vs. zero network</h2>
+
+      <p>
+        In the best single-chat trace (165 tokens in 30.5&nbsp;s, or 27.5&nbsp;s excluding the 3&nbsp;s of GC stalls), a full ring lap took ~290&nbsp;ms: ~117&nbsp;ms of compute plus ~175&nbsp;ms of one-way network travel. Holding the same pipelined speculation acceptance rate constant (scaling the 27.5&nbsp;s non-stall trace linearly by lap time) isolates the two hard ceilings of this setup:
+      </p>
+
+      <div class="eq">
+        R(T<sub>lap</sub>) &approx; 165 / (27.5&nbsp;s &times; T<sub>lap</sub> / 290&nbsp;ms)
+        <span class="eq-note">Linear lap-time scaling of the 165-token trace with GC stalls removed (~6.0 tok/s at the measured 290 ms lap).</span>
+      </div>
+
+      <ul>
+        <li><strong>Zero compute time (<code>T<sub>compute</sub> = 0</code>, 175&nbsp;ms lap):</strong> Even with infinitely fast GPUs and zero CPU encode overhead, the five-country network alone caps this ring at <strong>~9.9&nbsp;tok/s</strong> (or ~8.4&nbsp;tok/s if the 3&nbsp;s of GC stalls remained). Geography alone prevents this exact ring from breaking 10&nbsp;tok/s.</li>
+        <li><strong>Zero network time (<code>T<sub>net</sub> = 0</code>, 117&nbsp;ms lap):</strong> Conversely, removing all network travel leaves the current WebGPU + RAM-offload compute pipeline alone, which reaches <strong>~14.9&nbsp;tok/s</strong> (or ~11.7&nbsp;tok/s with GC stalls). Placing all eight boxes in one region with &le;5&nbsp;ms hops (~130&nbsp;ms lap) captures most of that bound at ~13&nbsp;tok/s.</li>
+      </ul>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Regime</th>
+              <th class="num">Lap time</th>
+              <th class="num">165 tokens (no stalls)</th>
+              <th class="num">Est. tok/s</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><th>Measured best run (with 3 s GC stalls)</th><td class="num">290 ms</td><td class="num">30.5 s</td><td class="num">5.3–5.4</td></tr>
+            <tr><th>Measured lap, GC stalls removed</th><td class="num">290 ms</td><td class="num">27.5 s</td><td class="num">~6.0</td></tr>
+            <tr><th>Theoretical: zero compute (network only)</th><td class="num">175 ms</td><td class="num">~16.6 s</td><td class="num"><strong>~9.9</strong></td></tr>
+            <tr><th>Theoretical: zero network (compute only)</th><td class="num">117 ms</td><td class="num">~11.1 s</td><td class="num"><strong>~14.9</strong></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="table-note">
+        Theoretical bounds assume unchanged DSpark draft acceptance and pipelined refill ratio; neither bound has been measured directly.
+      </p>
+
+      <h2 id="bottlenecks"><span class="sec-num">6.</span> What limited throughput</h2>
+
+      <h3>SCTP <code>maxBurst: 0</code></h3>
+      <p>
+        The single biggest transport fix was in WebRTC's SCTP stack. By default, <code>libdatachannel</code> caps each send burst, forcing a 42&nbsp;KB single-token decode frame across several round trips. In a bare <code>node-datachannel</code> echo test over a 33&nbsp;ms link, a 42&nbsp;KB hop took <strong>100&nbsp;ms</strong> by default and <strong>35&nbsp;ms</strong> with <code>maxBurst: 0</code>. Congestion window, SACK delay, socket buffer sizes, and the congestion-control module changed nothing on their own. Setting <code>maxBurst: 0</code> dropped hops straight to their network latency (for example, <code>nl-b &rarr; fr-i</code> fell from 105–120&nbsp;ms to 22&nbsp;ms).
+      </p>
+
+      <h3>Geography and two slow links</h3>
+      <p>
+        Every cross-border hop added 24–74&nbsp;ms, while the Madrid boxes (<code>es-d &rarr; es-g &rarr; es-h</code>) talked in 3–5&nbsp;ms. Two hops remained persistently slow: <code>fr-entry &rarr; es-d</code> ran at 133–195&nbsp;ms against ~54&nbsp;ms of baseline network latency (a raw UDP test from <code>fr-entry</code> showed heavy packet loss), and <code>es-h &rarr; sk-j</code> climbed to 146&nbsp;ms median (343&nbsp;ms p90) under load.
+      </p>
+
+      <h3>CPU encode and V8 garbage-collection stalls</h3>
+      <p>
+        On RAM-offloaded boxes, <code>encode</code> includes the per-layer expert cut: a GPU round trip to read back routing indices followed by PCIe uploads of missed experts. That accounted for 328&nbsp;ms of the 457&nbsp;ms compute total under load.
+      </p>
+      <p>
+        In addition, expert boxes allocated roughly 100&nbsp;MB/s of short-lived objects (0.5–1&nbsp;s lifetime, matching a frame). Those survived young collections, got promoted to old space, and triggered 80–230&nbsp;ms stop-the-world full collections that showed up as 300–640&nbsp;ms pipeline stalls across every node behind them. Engram-only boxes never stalled. Passing <code>--max-semi-space-size=128</code> to Node made stalls rarer without eliminating them.
+      </p>
+
+      <h3>Operational lessons</h3>
+      <ul>
+        <li><strong>RAM mode vs. disk mode:</strong> Parking experts in RAM is stable on NVIDIA and much faster than disk offloading (on a laptop RTX 3060, 2.7&times; faster decode at 61–75% hit rate, 1.4&times; at 92%, and ~5&times; faster prefill). Measure host RAM with <code>MemAvailable</code>, not RSS: parked Dawn buffers cost 1.01–1.08&times; their size while RSS reads ~2&times; and cgroup limits omit them (the CLI now budgets 1.1&times; via <code>DAWN_UPLOAD_COST</code>).</li>
+        <li><strong>NAT traversal and peer IDs:</strong> STUN checks miss destination-dependent NATs; some pairs passed raw UDP yet failed WebRTC. Because the current signaling tie-breaker rejects offers from lower peer IDs (<code>web/net.js:1758</code>), restarting a box gives it a higher ID - requiring the entry node to be restarted last until symmetric offer handling lands.</li>
+        <li><strong>PCIe lanes and Engram restarts:</strong> Avoid PCIe x4 boxes when offloading experts to RAM, since every miss crosses PCIe. Engram nodes need at least 128&nbsp;GB of container RAM and take 12–30 minutes to re-download their 101.5&nbsp;GB table on restart.</li>
+      </ul>
+
+      <h2 id="comparison"><span class="sec-num">7.</span> Comparison with related systems</h2>
+
+      <p>
+        Even though both models carry "Flash" in the name, <strong>DeepSeek-V4.1-Flash (763B total, ~17B active)</strong> is a different, much larger model than the earlier <strong>DeepSeek-V4-Flash (284B total, 13B active)</strong> that Pluralis Research benchmarked at 76.4&nbsp;tok/s on <code>lampas</code>&nbsp;<a href="#ref-1">[1]</a>. Comparing 5.3&nbsp;tok/s directly against 76.4&nbsp;tok/s would therefore conflate two different model sizes.
+      </p>
+      <p>
+        That said, on raw serving speed ClusterChat is still far behind <code>lampas</code>, and geography is not what separates them - <code>lampas</code> also crossed seven European countries (reaching 17.8&nbsp;tok/s on the 1.6T DeepSeek V4 Pro). The gap is hardware memory hierarchy and runtime: ClusterChat runs WebGPU kernels with 12–19&nbsp;ms of CPU-side expert cuts per 6–7 blocks over PCIe from system RAM (with dense weights in q8 and KV pages in int8), whereas <code>lampas</code> runs native CUDA kernels at native checkpoint precision with all experts resident in 96&nbsp;GB of VRAM.
+      </p>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th></th>
+              <th>ClusterChat (this run)</th>
+              <th>lampas [1]</th>
+              <th>Petals [2]</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th>GPUs</th>
+              <td>8 &times; 3090 / 4090 (24 GB)</td>
+              <td>RTX PRO 6000 (96 GB)</td>
+              <td>Mixed</td>
+            </tr>
+            <tr>
+              <th>Where experts live</th>
+              <td>System RAM</td>
+              <td>GPU VRAM</td>
+              <td>-</td>
+            </tr>
+            <tr>
+              <th>Runtime</th>
+              <td>WebGPU (Dawn in Node; browser-compatible)</td>
+              <td>Native CUDA</td>
+              <td>PyTorch</td>
+            </tr>
+            <tr>
+              <th>Precision</th>
+              <td>MXFP4 experts, q8 dense, int8 KV</td>
+              <td>Native checkpoint</td>
+              <td>8-bit / fp16</td>
+            </tr>
+            <tr>
+              <th>DeepSeek-V4.1-Flash (763B)</th>
+              <td class="num">5.3 tok/s (best run, 5 countries)</td>
+              <td class="num">-</td>
+              <td class="num">-</td>
+            </tr>
+            <tr>
+              <th>DeepSeek-V4-Flash (284B)</th>
+              <td class="num">-</td>
+              <td class="num">76.4 tok/s (median)</td>
+              <td class="num">-</td>
+            </tr>
+            <tr>
+              <th>Largest model shown</th>
+              <td>V4.1-Flash (763B), 5.3 tok/s</td>
+              <td>V4 Pro (1.6T), 11 GPUs, 7 countries, 17.8 tok/s</td>
+              <td>BLOOM-176B, 0.83 tok/s</td>
+            </tr>
+            <tr>
+              <th>Who can join</th>
+              <td>Any WebGPU browser tab, or one CLI command</td>
+              <td>Operators</td>
+              <td>Volunteers running a server</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="table-note">
+        Figures for <code>lampas</code> and Petals are taken from Pluralis Research's published announcement&nbsp;<a href="#ref-1">[1]</a> and Borzunov et al.&nbsp;<a href="#ref-2">[2]</a> and were not independently benchmarked.
+      </p>
+
+      <p>
+        What sets ClusterChat apart is accessibility: commodity 24&nbsp;GB consumer cards that rent for a fraction of an RTX PRO 6000, experts in system RAM, and an engine built to run on browsers so anyone can join a cluster with a link. (I have not yet tested 16&nbsp;GB cards and do not claim 16&nbsp;GB support.)
+      </p>
+
+      <h2 id="projections"><span class="sec-num">8.</span> Projected gains and next steps</h2>
+
+      <p>
+        Scaling the best run's 30.5&nbsp;s for 165 tokens by lap time gives a rough estimate of what each engineering fix should add. None of these projected numbers have been measured yet:
+      </p>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Change</th>
+              <th class="num">Lap</th>
+              <th class="num">165 tokens</th>
+              <th class="num">Est. tok/s</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><th>Today (best measured run)</th><td class="num">290 ms</td><td class="num">30.5 s</td><td class="num">5.4</td></tr>
+            <tr><th>Fix GC stalls (reuse routing/planning buffers)</th><td class="num">290 ms</td><td class="num">27.5 s</td><td class="num">~6.0</td></tr>
+            <tr><th>+ Halve per-hop work (117 &rarr; 60 ms)</th><td class="num">233 ms</td><td class="num">~22 s</td><td class="num">~7.5</td></tr>
+            <tr><th>+ Better draft acceptance</th><td class="num">233 ms</td><td class="num">~19–20 s</td><td class="num">~8.5</td></tr>
+            <tr><th>All 8 boxes in one region, stalls unfixed</th><td class="num">~130 ms</td><td class="num">~15 s</td><td class="num">~11</td></tr>
+            <tr class="row-total"><th>All 8 boxes in one region, stalls fixed</th><td class="num">~130 ms</td><td class="num">~12 s</td><td class="num">~13</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>
+        Next steps: rent the next fleet in one region with links under 5&nbsp;ms (adding a pairwise WebRTC link check and Hugging Face download-speed test to <code>cli-peer.sh survey</code>); remove the ~4&nbsp;MB/frame allocation churn in expert planning and verify with <code>--trace-gc</code>; split <code>encode</code> profiling between routing readback, PCIe upload, and dispatch recording; ship symmetric WebRTC glare handling; measure a multi-prompt median instead of a single best run; and re-run the 4-chat benchmark with automated timing exports.
+      </p>
+
+      <h2 id="conclusion"><span class="sec-num">9.</span> Conclusion</h2>
+
+      <p>
+        Serving <code>DeepSeek-V4.1-Flash-1214</code> (763B) across eight rented 24&nbsp;GB consumer (3090 &amp; 4090) GPUs in five countries - on an engine built to run directly on browsers via WebGPU and WebRTC, with all routed experts and Engram tables in system RAM - reached <strong>5.3&nbsp;tok/s</strong> at ~$3.5–$4/hr. The network alone caps this cross-border ring at ~9.9&nbsp;tok/s even with zero compute time, while removing network travel puts the current compute pipeline near ~14.9&nbsp;tok/s. Eliminating V8 GC stalls, trimming per-hop CPU encode, and placing peers in one region points straight to 11–13&nbsp;tok/s on the same consumer cards, while keeping the engine portable enough to run in any browser tab.
+      </p>
+
+      <h2 id="references"><span class="sec-num">10.</span> References</h2>
+      <ol class="refs">
+        <li id="ref-1">Pluralis Research. <em>Decentralized Serving of 1T+ Models on Consumer Hardware</em>. <a href="https://pluralis.ai/blog/decentralized-serving-of-1t-models/" rel="noopener">pluralis.ai/blog/decentralized-serving-of-1t-models</a> · <a href="https://github.com/PluralisResearch/lampas" rel="noopener">github.com/PluralisResearch/lampas</a>.</li>
+        <li id="ref-2">A. Borzunov et al. <em>Petals: Collaborative Inference and Fine-tuning of Large Models</em>. ACL 2023 System Demonstrations.</li>
+        <li id="ref-3"><code>leyten/shard</code>. <em>Pipelined Speculative Decoding for DeepSeek V4 (<code>coordinate_dspark_pipelined</code>)</em>. Apache-2.0.</li>
+        <li id="ref-4">DeepSeek-AI. <em>DeepSeek-V4.1-Flash-1214</em> model weights, Engram architecture, and DSpark multi-token prediction head (MIT).</li>
+        <li id="ref-5">ClusterChat. Open-source WebGPU + WebRTC distributed inference engine (AGPL-3.0). <a href="https://github.com/l-wn/ClusterChat" rel="noopener">github.com/l-wn/ClusterChat</a>.</li>
+      </ol>
+
+      <h2 id="citation"><span class="sec-num">11.</span> Citation</h2>
+      <pre><code>@misc{clusterchat2026dsv41,
+  title  = {Peer-to-Peer Frontier Inference in the Browser},
+  author = {lwn},
+  year   = {2026},
+  month  = dec,
+  url    = {https://clusterchat.io/blog/deepseek-v41-consumer-wan}
+}</code></pre>
+
+      <h2 id="appendix"><span class="sec-num">Appendix.</span> Under-load per-hop profile</h2>
+      <p>
+        Measured across 560 passes (1,662 tokens) including concurrent chats. Per-pass times include queueing behind other chats' frames. Median pass time was 1,138&nbsp;ms (p90 1,806&nbsp;ms). Every box ran protocol&nbsp;8 with <code>--lend max --pipelined --no-relay</code> (all except the head also ran <code>--no-bridge</code>), and expert boxes ran Node with <code>--max-semi-space-size=128</code>.
+      </p>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Hop</th>
+              <th class="num">Work, median</th>
+              <th class="num">CPU encode</th>
+              <th class="num">GPU wait</th>
+              <th class="num">Link RTT, median (p90)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><th>0–3 (fr-entry)</th><td class="num">31 ms</td><td class="num">21 ms</td><td class="num">2 ms</td><td class="num">195 ms (424)</td></tr>
+            <tr><th>3–9 (es-d)</th><td class="num">51 ms</td><td class="num">43 ms</td><td class="num">4 ms</td><td class="num">12 ms (109)</td></tr>
+            <tr><th>9–15 (es-g)</th><td class="num">44 ms</td><td class="num">33 ms</td><td class="num">5 ms</td><td class="num">13 ms (115)</td></tr>
+            <tr><th>15–17 (es-h)</th><td class="num">23 ms</td><td class="num">16 ms</td><td class="num">1 ms</td><td class="num">146 ms (343)</td></tr>
+            <tr><th>17–24 (sk-j)</th><td class="num">68 ms</td><td class="num">54 ms</td><td class="num">5 ms</td><td class="num">66 ms (202)</td></tr>
+            <tr><th>24–31 (nl-b)</th><td class="num">51 ms</td><td class="num">40 ms</td><td class="num">5 ms</td><td class="num">72 ms (146)</td></tr>
+            <tr><th>31–38 (fr-i)</th><td class="num">62 ms</td><td class="num">48 ms</td><td class="num">5 ms</td><td class="num">75 ms (173)</td></tr>
+            <tr><th>38–42 (head)</th><td class="num">66 ms</td><td class="num">30 ms</td><td class="num">14 ms</td><td class="num">-</td></tr>
+            <tr class="row-total"><th>Sum</th><td class="num">457 ms</td><td class="num">328 ms</td><td class="num">46 ms</td><td class="num">738 ms</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <a class="brand foot-brand" href="/" aria-label="ClusterChat home">
+        <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        ClusterChat <span class="foot-by">· by lwn</span>
+      </a>
+      <nav aria-label="Footer">
+        <a href="https://github.com/l-wn/ClusterChat" rel="noopener">GitHub</a>
+        <a href="/about">About</a>
+        <a href="/privacy">Privacy</a>
+        <a href="/terms">Terms</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

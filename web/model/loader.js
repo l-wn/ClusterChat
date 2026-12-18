@@ -16,6 +16,8 @@
 // memory is one file plus the embedding table.
 
 import { uploadF32, uploadF16, uploadQ8, isQ8, q8Of, DIMS, MOE_EXPERTS_MAX } from './kernels.js';
+import { uploadMxfp4, isMxfp4, mxfp4Of } from './kernels-dsv41.js';
+import { dsDims, dsBlockShapes, dsDraftDims, dsDraftShapes } from './dsv41.js';
 import { DTYPE_BYTES, storedBytes, fileBytes, rowWidth } from '../split.js';
 
 import { isSource, openSource } from './sources.js';
@@ -205,7 +207,11 @@ export function dimsFromManifest(manifest) {
         // value-head repeat factor (nV/nK), not full-attention's GQA `group`.
         // The MTP draft head (tools/convert_hf.py export_mtp()): its file and
         // how many vocabulary rows it drafts over. Undefined without one.
-        mtp: manifest.mtp ? { file: manifest.mtp.file, draftVocab: manifest.mtp.draft_vocab } : undefined,
+        // DeepSeek V4.1's is the DSpark drafter instead (web/hf/dsv41.js
+        // describeDspark()): `dspark` carries its config, and its stages'
+        // routed experts are manifest.experts['mtp.<s>'].
+        mtp: manifest.mtp ? { file: manifest.mtp.file, draftVocab: manifest.mtp.draft_vocab,
+                              ...(manifest.mtp.dspark && { dspark: dsparkDims(manifest.mtp.dspark) }) } : undefined,
         // The MoE FFN's widths (docs/model.md, MoE FFN). `layers` is the set
         // of block indices whose FFN is routed — every block when the
         // manifest does not say (qwen3_moe's decoder_sparse_step can leave
@@ -260,6 +266,9 @@ export function dimsFromManifest(manifest) {
         // block carries the injection tensors), `embed_dim` and the conv
         // shape. The table file is the enqueuer's, never fetched here.
         ple: manifest.ple,
+        // DeepSeek V4.1 (model/dsv41.js): its attention, compressor, indexer
+        // and Engram settings. Its blocks are its own kind.
+        ds: dsDims(manifest),
     };
 }
 
@@ -282,7 +291,8 @@ export function checkManifest(manifest, d = dimsFromManifest(manifest)) {
 
     // A hybrid or qk_norm checkpoint's full-attention q width may differ
     // from hidden (Qwen3.8-27B: 6144 vs 5120; Qwen3-30B-A3B: 4096 vs 2048).
-    if (!d.hybrid && !d.qkNorm && d.n_heads * d.head_dim !== d.hidden)
+    // DeepSeek V4.1's attention is low-rank on both sides (wo_b maps back).
+    if (!d.hybrid && !d.qkNorm && !d.ds && d.n_heads * d.head_dim !== d.hidden)
         problems.push(`n_head*head_dim (${d.n_heads * d.head_dim}) != hidden (${d.hidden})`);
     if (d.linear && d.linear.nV % d.linear.nK !== 0)
         problems.push(`linear_num_value_heads (${d.linear.nV}) not divisible by `
@@ -799,6 +809,7 @@ export function destroyTensors(...buffers) {
     for (const buf of buffers) {
         if (!buf || typeof buf.destroy !== 'function') continue;
         if (isQ8(buf)) q8Of(buf).scales.destroy();
+        if (isMxfp4(buf)) mxfp4Of(buf).scales.destroy();
         buf.destroy();
     }
 }
@@ -868,6 +879,7 @@ function linearAttnBlockShapes(d) {
 // the two hyper-connection sites' tensors (tools/convert_hf.py's
 // hc_site_tensors / indexer_tensors).
 function blockShapes(d, kind = 'full_attention', index = null) {
+    if (d.ds) return dsBlockShapes(d, index);
     const shapes = kind === 'linear_attention' ? linearAttnBlockShapes(d) : fullAttnBlockShapes(d);
     const H = d.hidden;
     if (kind === 'indexed_attention') {
@@ -1017,9 +1029,26 @@ export function uploadExpertRecords(device, blob, desc, d) {
                 }
                 out[name] = uploadF32(device, data);
                 total += data.byteLength;
+            } else if (sl.dtype === 'mxfp4') {
+                // DeepSeek V4.1's experts, as the release packs them: nibbles,
+                // then one e8m0 byte per 32 (kernels-dsv41.js MXFP4 tables).
+                if (sl.size !== elems / 2 || sl.scales_size !== elems / 32 || sl.group !== 32)
+                    throw new Error(`${desc.file}:${name} mxfp4 sizes ${sl.size}/${sl.scales_size} `
+                        + `do not fit [${shape}]`);
+                if (sl.offset < 0 || sl.offset + sl.size > desc.record_bytes
+                    || sl.scales_offset < 0 || sl.scales_offset + sl.scales_size > desc.record_bytes)
+                    throw new Error(`${desc.file}:${name} mxfp4 slice exceeds record_bytes (${desc.record_bytes})`);
+                const data = new Uint8Array(n * sl.size), scales = new Uint8Array(n * sl.scales_size);
+                for (let e = 0; e < n; e++) {
+                    const at = e * desc.record_bytes;
+                    data.set(new Uint8Array(blob, at + sl.offset, sl.size), e * sl.size);
+                    scales.set(new Uint8Array(blob, at + sl.scales_offset, sl.scales_size), e * sl.scales_size);
+                }
+                out[name] = uploadMxfp4(device, data, scales);
+                total += data.byteLength + scales.byteLength;
             } else {
                 throw new Error(`${desc.file}:${name} dtype ${sl.dtype}: the MoE kernels `
-                    + `read f32 or q8 only`);
+                    + `read f32, q8 or mxfp4 only`);
             }
         }
     } catch (err) {
@@ -1096,6 +1125,55 @@ export async function loadBlock(device, { baseUrl, manifest, d, index,
     return Object.assign(uploaded, { kind });
 }
 
+// manifest.mtp.dspark (web/hf/dsv41.js describeDspark()) in loader.js's
+// spelling. Stage s's tensors are mtp.bin's entries named `prefix[s] + name`
+// (a window-only dsBlockShapes block, plus main_proj/main_norm on stage 0 and
+// norm/markov_embed/markov_head/confidence on the last); its routed experts
+// are manifest.experts[experts[s]], `nExp` records of the block layout.
+export function dsparkDims(x) {
+    return {
+        stages: x.stages, blockSize: x.block_size, noise: x.noise_token_id, targets: x.target_layers,
+        rank: x.markov_rank, nExp: x.n_routed_experts, K: x.top_k, window: x.window,
+        prefix: x.prefix, experts: x.experts,
+    };
+}
+
+// DeepSeek V4.1's DSpark drafter: mtp.bin's stages (dsv41.js dsDraftShapes,
+// each tensor named `prefix[s] + name`) and each stage's routed experts
+// (manifest.experts[experts[s]], stacked like a block's). Returns
+// { kind: 'dspark', stages: [weights of stage s, with .experts], bytes } for
+// dsv41.js makeDsDrafter.
+export async function loadDspark(device, { baseUrl, manifest, d, onBytes } = {}) {
+    baseUrl ??= await activeWeights();
+    const p = d.mtp?.dspark;
+    if (!p) throw new Error(`${manifest?.model ?? baseUrl} has no DSpark drafter`);
+    const fn = d.mtp.file;
+    const res = await loadBlob(baseUrl, fn, onBytes, { bytes: fileBytes(manifest, fn) });
+    const expected = {};
+    for (let s = 0; s < p.stages; s++) {
+        for (const [name, shape] of Object.entries(dsDraftShapes(d, s))) expected[p.prefix[s] + name] = shape;
+    }
+    const all = await uploadLoaded(device, res, baseUrl, manifest.files[fn], fn, expected,
+        dtypeOf(device, manifest, baseUrl));
+    const dd = dsDraftDims(d);
+    const stages = p.prefix.map((pre) => Object.fromEntries(Object.entries(all)
+        .filter(([k]) => k.startsWith(pre)).map(([k, v]) => [k.slice(pre.length), v])));
+    let bytes = all.bytes;
+    try {
+        for (let s = 0; s < p.stages; s++) {
+            const desc = manifest.experts?.[p.experts[s]];
+            if (!desc) throw new Error(`${fn}: manifest has no experts entry ${p.experts[s]}`);
+            const blob = await loadFile(baseUrl, desc.file, onBytes, { bytes: desc.size });
+            stages[s].experts = await uploadExpertRecords(device, blob, desc, dd);
+            bytes += stages[s].experts.bytes;
+        }
+    } catch (err) {
+        destroyTensors(...Object.values(all), ...stages.flatMap((w) => Object.values(w.experts ?? {})));
+        throw err;
+    }
+    return { kind: 'dspark', stages, bytes };
+}
+
 // mtp.bin: the MTP draft head (model.js mtpBlock()). Its full-attention layer
 // has a block's tensor names; `fc_e`/`fc_h` are the halves of its input
 // projection, `enorm`/`hnorm`/`mtp_norm` its norms, and `embed_draft`/
@@ -1103,6 +1181,7 @@ export async function loadBlock(device, { baseUrl, manifest, d, index,
 export async function loadMtp(device, { baseUrl, manifest, d, onBytes } = {}) {
     baseUrl ??= await activeWeights();
     if (!d.mtp) throw new Error(`${manifest?.model ?? baseUrl} has no MTP head`);
+    if (d.mtp.dspark) throw new Error(`${manifest?.model ?? baseUrl}: its draft head is DSpark, not an MTP head`);
     const fn = d.mtp.file, H = d.hidden, V = d.mtp.draftVocab;
     const res = await loadBlob(baseUrl, fn, onBytes, { bytes: fileBytes(manifest, fn) });
     const shapes = { ...fullAttnBlockShapes(d), enorm: [H], hnorm: [H], fc_e: [H, H], fc_h: [H, H],
